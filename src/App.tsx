@@ -27,6 +27,7 @@ import {
 } from './utils/storage';
 import {
   clearLocalAiPreferences,
+  getDefaultAiPreferences,
   loadLocalAiPreferences,
   saveLocalAiPreferences,
   type LocalAiPreferences,
@@ -34,13 +35,16 @@ import {
 import {
   buildCloudSyncPayload,
   clearLocalLibraryTouched,
+  getLastSyncedAccountUid,
   hasLocalLibraryEdits,
   loadDriveSyncState,
   markLocalLibraryTouched,
   mergeDocumentsForAccount,
+  prepareLocalDocsForAccount,
   purgeDriveFolioScanFolder,
   resolveSyncedAiPreferences,
   saveDriveSyncState,
+  setLastSyncedAccountUid,
 } from './utils/driveSync';
 import { postAiJson } from './utils/aiClient';
 import {
@@ -70,7 +74,7 @@ import {
 } from './context/DocumentTasksContext';
 
 function FolioScanApp() {
-  const { isAnyChatRunning, isDocTranslating } = useDocumentTasks();
+  const { isAnyChatRunning, isDocTranslating, resetAllTasks } = useDocumentTasks();
   const isOnline = useOnlineStatus();
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadTheme());
   const [docs, setDocs] = useState<ScannedDocument[]>(() => loadDocuments());
@@ -148,6 +152,39 @@ function FolioScanApp() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  const wipeLocalSessionState = useCallback(() => {
+    const cleanPrefs = getDefaultAiPreferences();
+    starterRectifiedRef.current = true;
+    lastReclusterSigRef.current = '';
+    resetAllTasks();
+    clearLocalLibraryTouched();
+    clearLocalAiPreferences();
+    setLastSyncedAccountUid(null);
+    try {
+      localStorage.setItem('folioscan_docs_v3', JSON.stringify([]));
+      localStorage.removeItem('folioscan_theme_v1');
+      localStorage.removeItem('folioscan_ai_preferences');
+    } catch {
+      // Ignore storage errors
+    }
+    docsRef.current = [];
+    themeRef.current = 'light';
+    aiPrefsRef.current = cleanPrefs;
+    setDocs([]);
+    setTheme('light');
+    setAiPrefs(cleanPrefs);
+    setCategory('Tous');
+    setSearch('');
+    setSemanticOrder(null);
+    setActiveDocId(null);
+    setEditorFromScanner(false);
+    setScannerOpen(false);
+    setPendingImportFiles([]);
+    setWorkspaceOpen(false);
+    setGalleryAssistantOpen(false);
+    setConfirmPurgeOpen(false);
+  }, [resetAllTasks]);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     saveTheme(theme);
@@ -215,12 +252,18 @@ function FolioScanApp() {
     let cancelled = false;
     setSyncStatus('syncing');
 
+    const prevUid = getLastSyncedAccountUid();
+    if (prevUid && prevUid !== user.uid) {
+      wipeLocalSessionState();
+    }
+    setLastSyncedAccountUid(user.uid);
+
     void (async () => {
       try {
         const cloud = await loadDriveSyncState(accessToken);
         if (cancelled) return;
 
-        let resolvedDocs = docsRef.current;
+        let resolvedDocs = prepareLocalDocsForAccount(docsRef.current, hasLocalLibraryEdits());
         let resolvedTheme = themeRef.current;
         let resolvedPrefs = aiPrefsRef.current;
 
@@ -245,7 +288,8 @@ function FolioScanApp() {
           setAiPrefs(resolvedPrefs);
           setLastSyncedAt(cloud.updatedAt || new Date().toISOString());
         } else {
-          // Initialize Drive FolioScan sync file on first connection
+          // Initialize Drive FolioScan sync file on first connection (never uploading starter demo docs)
+          setDocs(resolvedDocs);
           const initialPayload = await buildCloudSyncPayload({
             uid: user.uid,
             theme: resolvedTheme,
@@ -275,7 +319,7 @@ function FolioScanApp() {
     return () => {
       cancelled = true;
     };
-  }, [user, accessToken, isOnline, cloudHydratedUid]);
+  }, [user, accessToken, isOnline, cloudHydratedUid, wipeLocalSessionState]);
 
   // Debounced background sync to Google Drive whenever docs, theme, or encrypted AI config changes
   useEffect(() => {
@@ -352,6 +396,22 @@ function FolioScanApp() {
     try {
       const result = await signInWithGoogleWorkspace();
       if (!result) return;
+
+      const prevUid = getLastSyncedAccountUid();
+      if (prevUid && prevUid !== result.user.uid) {
+        wipeLocalSessionState();
+      } else {
+        // Strip demo documents immediately when connecting/creating a Google account
+        const accountLocalDocs = prepareLocalDocsForAccount(docsRef.current, hasLocalLibraryEdits());
+        if (accountLocalDocs.length !== docsRef.current.length) {
+          starterRectifiedRef.current = true;
+          docsRef.current = accountLocalDocs;
+          setDocs(accountLocalDocs);
+        }
+      }
+      setLastSyncedAccountUid(result.user.uid);
+
+      setCloudHydratedUid(null);
       setUser(result.user);
       setAccessToken(result.accessToken);
       setAuthError(null);
@@ -371,14 +431,20 @@ function FolioScanApp() {
   };
 
   const handleSignOut = async () => {
-    await signOutWorkspace();
-    setUser(null);
-    setAccessToken(null);
+    // Disarm Drive sync first so wiping local state never triggers an upload to the outgoing account
     setCloudHydratedUid(null);
+    setAccessToken(null);
+    setUser(null);
     setSyncStatus('idle');
     setLastSyncedAt(null);
     setAuthError(null);
     setAuthIsDomainError(false);
+    wipeLocalSessionState();
+    try {
+      await signOutWorkspace();
+    } catch {
+      // Ignore sign-out network errors once local session is wiped
+    }
     showToast('Compte Google déconnecté.');
   };
 
@@ -411,20 +477,10 @@ function FolioScanApp() {
         'error'
       );
     } finally {
-      try {
-        localStorage.removeItem('folioscan_docs_v3');
-        localStorage.setItem('folioscan_docs_v3', JSON.stringify([]));
-        localStorage.removeItem('folioscan_theme_v1');
-        localStorage.removeItem('folioscan_ai_preferences');
-      } catch {
-        // ignore
+      wipeLocalSessionState();
+      if (user) {
+        setLastSyncedAccountUid(user.uid);
       }
-      setDocs([]);
-      setActiveDocId(null);
-      setSemanticOrder(null);
-      clearLocalLibraryTouched();
-      clearLocalAiPreferences();
-      setAiPrefs(loadLocalAiPreferences());
       setLastSyncedAt(null);
       setSyncStatus('idle');
     }

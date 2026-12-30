@@ -8,7 +8,13 @@ import {
   maskApiKey,
   pickBestAvailableModel,
 } from './aiSettings';
-import { buildCloudSyncPayload, mergeDocumentsForAccount, resolveSyncedAiPreferences } from './driveSync';
+import {
+  buildCloudSyncPayload,
+  excludeStarterSampleDocs,
+  mergeDocumentsForAccount,
+  prepareLocalDocsForAccount,
+  resolveSyncedAiPreferences,
+} from './driveSync';
 
 function makeDoc(id: string, title: string, updatedAt: string): ScannedDocument {
   return {
@@ -68,6 +74,23 @@ test('mergeDocumentsForAccount replaces untouched starter docs with cloud librar
   const merged = mergeDocumentsForAccount(starter, cloud, false);
   assert.equal(merged.length, 1);
   assert.equal(merged[0].id, 'doc-user-99');
+});
+
+test('prepareLocalDocsForAccount and mergeDocumentsForAccount never seed starter demo docs into new or empty accounts', () => {
+  const starter = [
+    makeDoc('doc-invoice-luna', 'Starter 1', '2026-01-01T00:00:00.000Z'),
+    makeDoc('doc-notes-phase2', 'Starter 2', '2026-01-01T00:00:00.000Z'),
+  ];
+  assert.deepEqual(excludeStarterSampleDocs(starter), []);
+  assert.deepEqual(prepareLocalDocsForAccount(starter, false), []);
+  assert.deepEqual(prepareLocalDocsForAccount(starter, true), []);
+  assert.deepEqual(mergeDocumentsForAccount(starter, [], false), []);
+  assert.deepEqual(mergeDocumentsForAccount(starter, [], true), []);
+
+  const userScan = makeDoc('doc-custom-scan-1', 'Mon Passeport', '2026-06-01T12:00:00.000Z');
+  const prepared = prepareLocalDocsForAccount([...starter, userScan], true);
+  assert.equal(prepared.length, 1);
+  assert.equal(prepared[0].id, 'doc-custom-scan-1');
 });
 
 test('mergeDocumentsForAccount keeps newest updatedAt when merging across two active devices', () => {

@@ -69,6 +69,7 @@ export const AccountMenuPopover: React.FC<AccountMenuPopoverProps> = ({
 
   useEffect(() => {
     setDraftKey(aiPrefs.apiKey);
+    if (!aiPrefs.apiKey) setShowKey(false);
   }, [aiPrefs.apiKey]);
 
   useEffect(() => {

@@ -9,6 +9,14 @@ import {
 export const FOLIOSCAN_DRIVE_FOLDER_NAME = 'FolioScan';
 export const FOLIOSCAN_SYNC_FILENAME = 'folioscan-sync.json';
 const LOCAL_HAS_USER_EDITS_KEY = 'folioscan_user_modified_v1';
+const LAST_SYNCED_UID_KEY = 'folioscan_last_uid_v1';
+
+export const STARTER_DOC_IDS = new Set([
+  'doc-invoice-luna',
+  'doc-notes-phase2',
+  'doc-contract-service',
+  'doc-receipt-cafe',
+]);
 
 function isJsonResponse(res: Response): boolean {
   const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -47,6 +55,27 @@ export function clearLocalLibraryTouched(): void {
   }
 }
 
+export function getLastSyncedAccountUid(): string | null {
+  try {
+    const uid = localStorage.getItem(LAST_SYNCED_UID_KEY);
+    return uid && uid.trim() ? uid.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setLastSyncedAccountUid(uid: string | null): void {
+  try {
+    if (uid && uid.trim()) {
+      localStorage.setItem(LAST_SYNCED_UID_KEY, uid.trim());
+    } else {
+      localStorage.removeItem(LAST_SYNCED_UID_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
 export function compactDocumentsForSync(docs: readonly ScannedDocument[]): ScannedDocument[] {
   return docs.map((d) => ({
     ...d,
@@ -55,15 +84,27 @@ export function compactDocumentsForSync(docs: readonly ScannedDocument[]): Scann
   }));
 }
 
+export function excludeStarterSampleDocs(docs: readonly ScannedDocument[]): ScannedDocument[] {
+  return docs.filter((d) => d && typeof d.id === 'string' && !STARTER_DOC_IDS.has(d.id));
+}
+
 export function isStarterSampleOnly(docs: readonly ScannedDocument[]): boolean {
   if (docs.length === 0) return false;
-  const starterIds = new Set([
-    'doc-invoice-luna',
-    'doc-notes-phase2',
-    'doc-contract-service',
-    'doc-receipt-cafe',
-  ]);
-  return docs.every((d) => starterIds.has(d.id));
+  return docs.every((d) => STARTER_DOC_IDS.has(d.id));
+}
+
+/**
+ * Resolves which local documents may enter a Google-synced account:
+ * untouched guest state or starter demo samples are always removed so every
+ * newly connected account starts cleanly with 0 documents unless the user
+ * explicitly scanned/imported their own documents beforehand.
+ */
+export function prepareLocalDocsForAccount(
+  localDocs: readonly ScannedDocument[],
+  localEditedByUser: boolean
+): ScannedDocument[] {
+  if (!localEditedByUser) return [];
+  return compactDocumentsForSync(excludeStarterSampleDocs(localDocs));
 }
 
 export function mergeDocumentsForAccount(
@@ -71,13 +112,14 @@ export function mergeDocumentsForAccount(
   cloudDocs: readonly ScannedDocument[],
   localEditedByUser: boolean
 ): ScannedDocument[] {
+  const nonStarterLocalDocs = excludeStarterSampleDocs(localDocs);
   if (cloudDocs.length === 0) {
-    return compactDocumentsForSync(localDocs);
+    return localEditedByUser ? compactDocumentsForSync(nonStarterLocalDocs) : [];
   }
-  if (localDocs.length === 0) {
+  if (nonStarterLocalDocs.length === 0) {
     return compactDocumentsForSync(cloudDocs);
   }
-  // Fresh device with untouched starter samples -> load the signed-in account's real cloud documents cleanly
+  // Fresh device with untouched local docs -> load the signed-in account's real cloud documents cleanly
   if (!localEditedByUser && isStarterSampleOnly(localDocs)) {
     return compactDocumentsForSync(cloudDocs);
   }
@@ -88,7 +130,7 @@ export function mergeDocumentsForAccount(
       byId.set(doc.id, doc);
     }
   }
-  for (const doc of localDocs) {
+  for (const doc of nonStarterLocalDocs) {
     if (!doc || typeof doc.id !== 'string') continue;
     const existing = byId.get(doc.id);
     if (!existing) {

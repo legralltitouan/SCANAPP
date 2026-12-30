@@ -78,6 +78,7 @@ interface DocumentTasksContextValue {
   finishTranslationReveal: (docId: string, pageId: string) => void;
   clearTranslationError: (docId: string, pageId: string) => void;
   isDocTranslating: (docId: string) => boolean;
+  resetAllTasks: () => void;
 }
 
 const DocumentTasksContext = createContext<DocumentTasksContextValue | null>(null);
@@ -700,6 +701,24 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
 
+  const resetAllTasks = useCallback(() => {
+    for (const id of Object.values(chatWatchdogRefs.current)) {
+      window.clearTimeout(id);
+    }
+    chatWatchdogRefs.current = {};
+    for (const controller of Object.values(chatAbortRefs.current)) {
+      controller.abort();
+    }
+    chatAbortRefs.current = {};
+    for (const controller of Object.values(transAbortRefs.current)) {
+      controller.abort();
+    }
+    transAbortRefs.current = {};
+    chatMessagesRefs.current = {};
+    setChats({});
+    setTranslations({});
+  }, []);
+
   return (
     <DocumentTasksContext.Provider
       value={{
@@ -715,6 +734,7 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
         finishTranslationReveal,
         clearTranslationError,
         isDocTranslating,
+        resetAllTasks,
       }}
     >
       {children}

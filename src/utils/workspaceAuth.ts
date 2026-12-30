@@ -22,6 +22,7 @@ const provider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
   provider.addScope(scope);
 }
+provider.setCustomParameters({ prompt: 'select_account' });
 
 // Keep access token strictly in memory — never in localStorage or sessionStorage
 let isSigningIn = false;
