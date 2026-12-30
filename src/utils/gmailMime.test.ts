@@ -57,8 +57,8 @@ test('buildRawMimeEmail produces valid RFC 2822 multipart MIME with attachment',
 
 test('buildGmailDraftOpenUrl binds authuser when signed-in email is present and targets #inbox?compose=', () => {
   assert.equal(
-    buildGmailDraftOpenUrl('190f123abc', 'legralltitouan@gmail.com'),
-    'https://mail.google.com/mail/?authuser=legralltitouan%40gmail.com#inbox?compose=190f123abc'
+    buildGmailDraftOpenUrl('190f123abc', 'test.user@example.com'),
+    'https://mail.google.com/mail/?authuser=test.user%40example.com#inbox?compose=190f123abc'
   );
   assert.equal(
     buildGmailDraftOpenUrl('190f123abc'),
