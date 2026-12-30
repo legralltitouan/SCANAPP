@@ -231,17 +231,23 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({
                   </div>
                   <div className="max-w-sm mx-auto space-y-2">
                     <h3 className="text-base font-semibold text-[#141413] dark:text-[#F5F4F0]">
-                      Connectez votre espace Google
+                      {user ? 'Renouvelez l’accès Google Drive' : 'Connectez votre espace Google'}
                     </h3>
                     <p className="text-sm leading-relaxed text-[#57534E] dark:text-[#A8A29E]">
-                      Connectez-vous pour enregistrer vos PDF dans <strong>Google Drive</strong>, consulter vos fichiers récents et envoyer vos scans par e-mail via <strong>Gmail</strong>.
+                      {user
+                        ? `Session active (${user.email}). Cliquez ci-dessous pour réautoriser l’accès Google Drive et Gmail en un geste.`
+                        : <>Connectez-vous pour enregistrer vos PDF dans <strong>Google Drive</strong>, consulter vos fichiers récents et envoyer vos scans par e-mail via <strong>Gmail</strong>.</>}
                     </p>
                   </div>
                   {authError && (
                     <AuthDiagnosticCard error={authError} isDomainError={authIsDomainError} />
                   )}
                   <div>
-                    <GoogleSignInButton onClick={onSignIn} loading={isSigningIn} />
+                    <GoogleSignInButton
+                      onClick={onSignIn}
+                      loading={isSigningIn}
+                      label={user ? 'Réautoriser Google Drive' : 'Sign in with Google'}
+                    />
                   </div>
                 </div>
               ) : (

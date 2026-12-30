@@ -15,57 +15,178 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/gmail.compose',
 ];
 
+const WORKSPACE_SESSION_TOKEN_KEY = 'folioscan_ws_token_v1';
+export const WORKSPACE_TOKEN_TTL_MS = 50 * 60 * 1000;
+
+export interface CachedSessionTokenRecord {
+  uid: string;
+  accessToken: string;
+  expiresAt: number;
+}
+
+export function serializeSessionTokenRecord(
+  uid: string,
+  accessToken: string,
+  now = Date.now(),
+  ttlMs = WORKSPACE_TOKEN_TTL_MS
+): string {
+  const record: CachedSessionTokenRecord = {
+    uid: uid.trim(),
+    accessToken,
+    expiresAt: now + ttlMs,
+  };
+  return JSON.stringify(record);
+}
+
+export function parseValidSessionTokenRecord(
+  raw: string | null,
+  expectedUid: string,
+  now = Date.now()
+): string | null {
+  if (!raw || !expectedUid) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<CachedSessionTokenRecord>;
+    if (
+      typeof parsed?.uid !== 'string' ||
+      typeof parsed?.accessToken !== 'string' ||
+      typeof parsed?.expiresAt !== 'number'
+    ) {
+      return null;
+    }
+    if (parsed.uid !== expectedUid.trim()) return null;
+    if (!parsed.accessToken.trim()) return null;
+    if (parsed.expiresAt <= now) return null;
+    return parsed.accessToken;
+  } catch {
+    return null;
+  }
+}
+
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 
-const provider = new GoogleAuthProvider();
-for (const scope of WORKSPACE_SCOPES) {
-  provider.addScope(scope);
+function buildGoogleWorkspaceProvider(loginHint?: string | null): GoogleAuthProvider {
+  const p = new GoogleAuthProvider();
+  for (const scope of WORKSPACE_SCOPES) {
+    p.addScope(scope);
+  }
+  const cleanHint = typeof loginHint === 'string' ? loginHint.trim() : '';
+  if (cleanHint) {
+    p.setCustomParameters({
+      login_hint: cleanHint,
+      prompt: 'consent',
+    });
+  } else {
+    p.setCustomParameters({ prompt: 'select_account' });
+  }
+  return p;
 }
-provider.setCustomParameters({ prompt: 'select_account' });
 
-// Keep access token strictly in memory — never in localStorage or sessionStorage
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
+let cachedTokenUid: string | null = null;
+let cachedTokenExpiresAt = 0;
+
+function writeSessionToken(uid: string, accessToken: string): void {
+  const now = Date.now();
+  cachedAccessToken = accessToken;
+  cachedTokenUid = uid;
+  cachedTokenExpiresAt = now + WORKSPACE_TOKEN_TTL_MS;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(
+        WORKSPACE_SESSION_TOKEN_KEY,
+        serializeSessionTokenRecord(uid, accessToken, now, WORKSPACE_TOKEN_TTL_MS)
+      );
+    }
+  } catch {
+    // Ignore restricted sessionStorage contexts
+  }
+}
+
+function readValidTokenForUid(uid: string): string | null {
+  const now = Date.now();
+  if (
+    cachedAccessToken &&
+    cachedTokenUid === uid &&
+    cachedTokenExpiresAt > now
+  ) {
+    return cachedAccessToken;
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const restored = parseValidSessionTokenRecord(
+        sessionStorage.getItem(WORKSPACE_SESSION_TOKEN_KEY),
+        uid,
+        now
+      );
+      if (restored) {
+        cachedAccessToken = restored;
+        cachedTokenUid = uid;
+        cachedTokenExpiresAt = now + WORKSPACE_TOKEN_TTL_MS;
+        return restored;
+      }
+    }
+  } catch {
+    // Ignore sessionStorage errors
+  }
+  return null;
+}
 
 export function initWorkspaceAuth(
-  onSuccess: (user: User, token: string) => void,
+  onAuthResolved: (user: User, token: string | null) => void,
   onSignedOut: () => void
 ) {
   return onAuthStateChanged(auth, (user) => {
-    if (user && cachedAccessToken) {
-      onSuccess(user, cachedAccessToken);
+    if (user) {
+      const token = readValidTokenForUid(user.uid);
+      onAuthResolved(user, token);
     } else if (!isSigningIn) {
-      cachedAccessToken = null;
+      clearCachedWorkspaceToken();
       onSignedOut();
     }
   });
 }
 
-export async function signInWithGoogleWorkspace(): Promise<{
+export async function signInWithGoogleWorkspace(options?: {
+  loginHint?: string | null;
+}): Promise<{
   user: User;
   accessToken: string;
 } | null> {
   try {
     isSigningIn = true;
+    const provider = buildGoogleWorkspaceProvider(options?.loginHint);
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error("Impossible d'obtenir le jeton d'accès Google.");
     }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
+    writeSessionToken(result.user.uid, credential.accessToken);
+    return { user: result.user, accessToken: credential.accessToken };
   } finally {
     isSigningIn = false;
   }
 }
 
 export function getCachedWorkspaceToken(): string | null {
+  if (!cachedAccessToken || Date.now() >= cachedTokenExpiresAt) {
+    return null;
+  }
   return cachedAccessToken;
 }
 
 export function clearCachedWorkspaceToken(): void {
   cachedAccessToken = null;
+  cachedTokenUid = null;
+  cachedTokenExpiresAt = 0;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(WORKSPACE_SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore
+  }
 }
 
 export function isUnauthorizedDomainError(err: unknown): boolean {
@@ -96,6 +217,6 @@ export function formatFirebaseAuthError(err: unknown): string {
 }
 
 export async function signOutWorkspace(): Promise<void> {
+  clearCachedWorkspaceToken();
   await auth.signOut();
-  cachedAccessToken = null;
 }

@@ -61,6 +61,7 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
 }) => {
   const [stage, setStage] = useState<RetakeStage>('idle');
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraReady, setCameraReady] = useState(false);
   const [liveQuad, setLiveQuad] = useState<Quad>(DEFAULT_QUAD);
   const [candidate, setCandidate] = useState<RetakeReplacementPayload | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
@@ -70,6 +71,16 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
   const detectTimerRef = useRef<number | null>(null);
   const liveQuadRef = useRef<Quad>(DEFAULT_QUAD);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (stage !== 'camera') return;
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (video && stream && video.srcObject !== stream) {
+      video.srcObject = stream;
+      video.play().catch(() => undefined);
+    }
+  }, [stage, cameraReady]);
 
   const stopCameraStream = useCallback(() => {
     if (detectTimerRef.current !== null) {
@@ -103,11 +114,11 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
           quad,
           look: 'auto',
           rotation: 0,
-          maxEdge: 2200,
+          maxEdge: 2100,
         });
         await decodeAndPreloadImage(rendered.dataUrl);
 
-        const { base64 } = await toJpegDataUrl(rendered.dataUrl, 1280);
+        const { base64 } = await toJpegDataUrl(rendered.dataUrl, 1800);
         const data = await postAiJson<{
           result?: {
             blocks?: OcrBlock[];
@@ -168,8 +179,10 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
   );
 
   const startCameraPreview = async () => {
+    stopCameraStream();
     setCameraError(null);
     setAnalyzeError(null);
+    setCameraReady(false);
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError('Caméra indisponible sur cet appareil. Importez une photo nette.');
       setStage('camera');
@@ -177,39 +190,88 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
     }
     setStage('camera');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => undefined);
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 2560 }, height: { ideal: 1920 } },
+          audio: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
       }
+      streamRef.current = stream;
+      const vid = videoRef.current;
+      if (vid) {
+        vid.srcObject = stream;
+        await new Promise<void>((resolve) => {
+          if (vid.readyState >= 1 && vid.videoWidth > 0) {
+            resolve();
+            return;
+          }
+          const done = () => {
+            vid.removeEventListener('loadedmetadata', done);
+            vid.removeEventListener('canplay', done);
+            resolve();
+          };
+          vid.addEventListener('loadedmetadata', done);
+          vid.addEventListener('canplay', done);
+          window.setTimeout(done, 2500);
+        });
+        await vid.play().catch(() => undefined);
+      }
+      setCameraReady(true);
 
       const canvas = document.createElement('canvas');
       detectTimerRef.current = window.setInterval(() => {
-        const vid = videoRef.current;
-        if (!vid || vid.videoWidth < 64 || vid.videoHeight < 64) return;
-        const w = 160;
-        const h = Math.max(90, Math.round((vid.videoHeight / vid.videoWidth) * w));
+        const curVid = videoRef.current;
+        if (!curVid || curVid.videoWidth < 64 || curVid.videoHeight < 64) return;
+        const w = 220;
+        const h = Math.max(100, Math.round((curVid.videoHeight / curVid.videoWidth) * w));
         canvas.width = w;
         canvas.height = h;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) return;
-        ctx.drawImage(vid, 0, 0, w, h);
+        ctx.drawImage(curVid, 0, 0, w, h);
         const imgData = ctx.getImageData(0, 0, w, h);
         const res = detectDocumentQuad(imgData.data, w, h);
-        const smoothed = lerpQuad(liveQuadRef.current, res.quad, 0.35);
+        const smoothed = lerpQuad(liveQuadRef.current, res.quad, 0.32);
         liveQuadRef.current = smoothed;
         setLiveQuad(smoothed);
-      }, 180);
+      }, 170);
     } catch {
+      stopCameraStream();
       setCameraError('Accès caméra refusé ou indisponible. Vous pouvez importer une photo.');
     }
   };
 
   const handleCaptureFrame = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    const ImageCaptureCtor = (
+      window as unknown as {
+        ImageCapture?: new (track: MediaStreamTrack) => { takePhoto: () => Promise<Blob> };
+      }
+    ).ImageCapture;
+
+    if (track && ImageCaptureCtor) {
+      try {
+        const ic = new ImageCaptureCtor(track);
+        const blob = await ic.takePhoto();
+        if (blob && blob.size > 1024) {
+          const dataUrl = await decodeImageFileToDataUrl(
+            new File([blob], 'retake.jpg', { type: blob.type || 'image/jpeg' }),
+            3200
+          );
+          await processAndAnalyzeSource(dataUrl, liveQuadRef.current);
+          return;
+        }
+      } catch {
+        // Fall through smoothly to canvas video frame capture
+      }
+    }
+
     const vid = videoRef.current;
     if (!vid || vid.videoWidth < 64) return;
     const canvas = document.createElement('canvas');
@@ -218,7 +280,7 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.96);
     await processAndAnalyzeSource(dataUrl, liveQuadRef.current);
   };
 
@@ -227,7 +289,7 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
     e.target.value = '';
     if (!file) return;
     try {
-      const dataUrl = await decodeImageFileToDataUrl(file, 2200);
+      const dataUrl = await decodeImageFileToDataUrl(file, 3200);
       await processAndAnalyzeSource(dataUrl);
     } catch (err) {
       setAnalyzeError(err instanceof Error ? err.message : 'Fichier image illisible.');
@@ -325,7 +387,7 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
 
       {stage === 'camera' && (
         <div className="space-y-2">
-          <div className="relative w-full aspect-[4/3] rounded-xl overflow-hidden bg-black border border-black/20">
+          <div className="relative w-full min-h-[190px] flex items-center justify-center rounded-xl overflow-hidden bg-black border border-black/20">
             {cameraError ? (
               <div className="w-full h-full flex flex-col items-center justify-center gap-2.5 p-4 text-center text-white/85">
                 <Camera className="w-6 h-6 text-[#F59E0B]" />
@@ -340,32 +402,45 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
                 </button>
               </div>
             ) : (
-              <>
+              <div className="relative inline-flex items-center justify-center max-w-full max-h-72">
                 <video
                   ref={videoRef}
                   autoPlay
                   playsInline
                   muted
-                  className="w-full h-full object-cover"
+                  className={`block w-auto h-auto max-w-full max-h-72 object-contain transition-opacity ${
+                    cameraReady ? 'opacity-100' : 'opacity-0'
+                  }`}
                 />
-                <svg
-                  viewBox="0 0 100 100"
-                  preserveAspectRatio="none"
-                  className="absolute inset-0 w-full h-full pointer-events-none"
-                >
-                  <polygon
-                    points={liveQuad
-                      .map((p) => `${(p.x * 100).toFixed(1)},${(p.y * 100).toFixed(1)}`)
-                      .join(' ')}
-                    fill="rgba(217, 65, 38, 0.10)"
-                    stroke="#FF6B4A"
-                    strokeWidth="1.2"
-                  />
-                </svg>
-                <span className="absolute top-2 left-2 rounded-lg bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
-                  Cadrez bien {request.totalPages > 1 ? `la page ${request.pageNumber}` : 'le document'}
-                </span>
-              </>
+                {!cameraReady && (
+                  <div className="absolute inset-0 flex items-center justify-center gap-2 text-white/80">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#D94126]" />
+                    <span className="text-[11px]">Activation de la caméra…</span>
+                  </div>
+                )}
+                {cameraReady && (
+                  <>
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="absolute inset-0 w-full h-full pointer-events-none"
+                    >
+                      <polygon
+                        points={liveQuad
+                          .map((p) => `${(p.x * 100).toFixed(1)},${(p.y * 100).toFixed(1)}`)
+                          .join(' ')}
+                        fill="rgba(217, 65, 38, 0.10)"
+                        stroke="#FF6B4A"
+                        strokeWidth="1.2"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    </svg>
+                    <span className="absolute top-2 left-2 rounded-lg bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                      Cadrez bien {request.totalPages > 1 ? `la page ${request.pageNumber}` : 'le document'}
+                    </span>
+                  </>
+                )}
+              </div>
             )}
           </div>
 
@@ -373,8 +448,9 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
             {!cameraError && (
               <button
                 type="button"
+                disabled={!cameraReady}
                 onClick={() => void handleCaptureFrame()}
-                className="flex-1 h-10 rounded-xl bg-[#D94126] hover:bg-[#BE351D] text-white font-semibold inline-flex items-center justify-center gap-2 transition cursor-pointer"
+                className="flex-1 h-10 rounded-xl bg-[#D94126] hover:bg-[#BE351D] text-white font-semibold inline-flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
               >
                 <Camera className="w-3.5 h-3.5" />
                 <span>Capturer et analyser</span>

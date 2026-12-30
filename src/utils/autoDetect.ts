@@ -68,8 +68,159 @@ export function lerpQuad(current: Quad, target: Quad, alpha = 0.28): Quad {
 }
 
 /**
+ * 3x3 morphological binary dilation + erosion (closing) so dark text headers,
+ * photos, or table bars inside a white page never dent or fracture the page mask.
+ */
+function closeBinaryMask(src: Uint8Array, width: number, height: number): Uint8Array {
+  const total = width * height;
+  const dilated = new Uint8Array(total);
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const idx = row + x;
+      if (
+        src[idx] ||
+        src[idx - 1] ||
+        src[idx + 1] ||
+        src[idx - width] ||
+        src[idx + width] ||
+        src[idx - width - 1] ||
+        src[idx - width + 1] ||
+        src[idx + width - 1] ||
+        src[idx + width + 1]
+      ) {
+        dilated[idx] = 1;
+      }
+    }
+  }
+  const closed = new Uint8Array(total);
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const idx = row + x;
+      if (
+        dilated[idx] &&
+        dilated[idx - 1] &&
+        dilated[idx + 1] &&
+        dilated[idx - width] &&
+        dilated[idx + width]
+      ) {
+        closed[idx] = 1;
+      }
+    }
+  }
+  return closed;
+}
+
+/**
+ * Refine rough extreme corners [TL, TR, BR, BL] by fitting robust straight lines
+ * to the clean outer perimeter segments of the component and intersecting them.
+ * Eliminates rounded corner bevels and staircase jitter without pulling onto table clutter.
+ */
+function refineQuadByEdgeLines(
+  edgePoints: Array<{ x: number; y: number }>,
+  roughQuad: Quad
+): Quad {
+  if (edgePoints.length < 24) return roughQuad;
+
+  const projectT = (p: Point2D, a: Point2D, b: Point2D): { t: number; dist: number } => {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-6) return { t: -1, dist: 99 };
+    const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq;
+    const px = a.x + t * dx;
+    const py = a.y + t * dy;
+    const dist = Math.hypot(p.x - px, p.y - py);
+    return { t, dist };
+  };
+
+  type LineCoeffs = { nx: number; ny: number; c: number } | null;
+
+  // Fit line nx*x + ny*y = c via TLS on near-side edge points (excluding noisy 12% corner zones)
+  const fitSideLine = (a: Point2D, b: Point2D): LineCoeffs => {
+    const pts: Point2D[] = [];
+    for (const ep of edgePoints) {
+      const { t, dist } = projectT(ep, a, b);
+      if (t >= 0.14 && t <= 0.86 && dist <= 0.045) {
+        pts.push(ep);
+      }
+    }
+    if (pts.length < 6) return null;
+
+    let mx = 0;
+    let my = 0;
+    for (const p of pts) {
+      mx += p.x;
+      my += p.y;
+    }
+    mx /= pts.length;
+    my /= pts.length;
+
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    for (const p of pts) {
+      const dx = p.x - mx;
+      const dy = p.y - my;
+      sxx += dx * dx;
+      syy += dy * dy;
+      sxy += dx * dy;
+    }
+    // Direction eigenvector corresponding to largest variance
+    const trace = sxx + syy;
+    const det = sxx * syy - sxy * sxy;
+    const disc = Math.sqrt(Math.max(0, trace * trace * 0.25 - det));
+    const lambda = trace * 0.5 + disc;
+    let vx = sxy;
+    let vy = lambda - sxx;
+    if (Math.hypot(vx, vy) < 1e-8) {
+      vx = lambda - syy;
+      vy = sxy;
+    }
+    const norm = Math.hypot(vx, vy);
+    if (norm < 1e-8) return null;
+    vx /= norm;
+    vy /= norm;
+    // Normal perpendicular to line
+    const nx = -vy;
+    const ny = vx;
+    const c = nx * mx + ny * my;
+    return { nx, ny, c };
+  };
+
+  const intersect = (l1: LineCoeffs, l2: LineCoeffs, fallback: Point2D): Point2D => {
+    if (!l1 || !l2) return fallback;
+    const det = l1.nx * l2.ny - l2.nx * l1.ny;
+    if (Math.abs(det) < 0.25) return fallback; // nearly parallel lines -> reject
+    const x = (l1.c * l2.ny - l2.c * l1.ny) / det;
+    const y = (l1.nx * l2.c - l2.nx * l1.c) / det;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return fallback;
+    if (Math.hypot(x - fallback.x, y - fallback.y) > 0.09) return fallback;
+    return {
+      x: Math.max(0.01, Math.min(0.99, x)),
+      y: Math.max(0.01, Math.min(0.99, y)),
+    };
+  };
+
+  const [tl0, tr0, br0, bl0] = roughQuad;
+  const topLine = fitSideLine(tl0, tr0);
+  const rightLine = fitSideLine(tr0, br0);
+  const botLine = fitSideLine(br0, bl0);
+  const leftLine = fitSideLine(bl0, tl0);
+
+  return [
+    intersect(leftLine, topLine, tl0),
+    intersect(topLine, rightLine, tr0),
+    intersect(rightLine, botLine, br0),
+    intersect(botLine, leftLine, bl0),
+  ];
+}
+
+/**
  * Detect the dominant paper document quadrilateral from raw RGBA pixel buffer.
- * Fast enough (~4-8ms on 160x120) to run continuously on live camera frames.
+ * Uses brightness + low saturation scoring, morphological hole closing,
+ * and straight-edge line intersection for crisp geometric framing.
  */
 export function detectDocumentQuad(
   rgba: Uint8ClampedArray,
@@ -98,11 +249,12 @@ export function detectDocumentQuad(
 
   const threshold = computeOtsuThreshold(paperScore);
 
-  // Binary mask + simple 3x3 morphological cleanup via neighbor vote
-  const mask = new Uint8Array(total);
+  const rawMask = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
-    mask[i] = paperScore[i] >= threshold ? 1 : 0;
+    rawMask[i] = paperScore[i] >= threshold ? 1 : 0;
   }
+  // Closing bridges dark printed headers / signatures / figures inside paper cleanly
+  const mask = closeBinaryMask(rawMask, width, height);
 
   // Find largest 4-connected component (ignoring tiny noise)
   const visited = new Uint8Array(total);
@@ -153,7 +305,7 @@ export function detectDocumentQuad(
   }
 
   const areaRatio = bestCount / total;
-  if (bestCount < total * 0.08 || areaRatio > 0.96) {
+  if (bestCount < total * 0.08 || areaRatio > 0.935) {
     return { quad: DEFAULT_QUAD, confidence: 0.15, areaRatio };
   }
 
@@ -167,18 +319,18 @@ export function detectDocumentQuad(
   let tr: Point2D = { x: 0.9, y: 0.1 };
   let bl: Point2D = { x: 0.1, y: 0.9 };
 
-  // Build fast lookup for the winning component
   const inComp = new Uint8Array(total);
   for (let i = 0; i < bestComponent.length; i++) {
     inComp[bestComponent[i]] = 1;
   }
 
+  const edgePoints: Point2D[] = [];
   let borderTouching = 0;
   for (let i = 0; i < bestComponent.length; i++) {
     const idx = bestComponent[i];
     const x = idx % width;
     const y = (idx - x) / width;
-    if (x <= 1 || x >= width - 2 || y <= 1 || y >= height - 2) {
+    if (x <= 2 || x >= width - 3 || y <= 2 || y >= height - 3) {
       borderTouching++;
     }
     const isEdge =
@@ -193,9 +345,9 @@ export function detectDocumentQuad(
 
     if (!isEdge) continue;
 
-    // Slight inward inset (0.5%) to avoid capturing desk wood slivers
     const nx = x / (width - 1);
     const ny = y / (height - 1);
+    edgePoints.push({ x: nx, y: ny });
     const s = nx + ny;
     const d = nx - ny;
 
@@ -217,15 +369,17 @@ export function detectDocumentQuad(
     }
   }
 
-  // Slight inset toward centroid (1.5%) guarantees crisp white edges without wooden slivers
-  const cx = (tl.x + tr.x + br.x + bl.x) / 4;
-  const cy = (tl.y + tr.y + br.y + bl.y) / 4;
+  const refined = refineQuadByEdgeLines(edgePoints, [tl, tr, br, bl]);
+
+  // Slight inset toward centroid (1.2%) guarantees clean white edges without background slivers
+  const cx = (refined[0].x + refined[1].x + refined[2].x + refined[3].x) / 4;
+  const cy = (refined[0].y + refined[1].y + refined[2].y + refined[3].y) / 4;
   const inset = (p: Point2D): Point2D => ({
-    x: Math.max(0.01, Math.min(0.99, p.x + (cx - p.x) * 0.018)),
-    y: Math.max(0.01, Math.min(0.99, p.y + (cy - p.y) * 0.018)),
+    x: Math.max(0.01, Math.min(0.99, p.x + (cx - p.x) * 0.012)),
+    y: Math.max(0.01, Math.min(0.99, p.y + (cy - p.y) * 0.012)),
   });
 
-  const quad: Quad = [inset(tl), inset(tr), inset(br), inset(bl)];
+  const quad: Quad = [inset(refined[0]), inset(refined[1]), inset(refined[2]), inset(refined[3])];
 
   // Guard against ultra-thin slivers or wildly skewed partial fragments
   const topW = Math.hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y);
@@ -240,7 +394,6 @@ export function detectDocumentQuad(
     return { quad: FULL_FRAME_QUAD, confidence: 0.12, areaRatio };
   }
 
-  // Compute quadrilateral area ratio using shoelace formula
   const polyArea =
     Math.abs(
       (quad[0].x * quad[1].y - quad[1].x * quad[0].y) +
@@ -252,7 +405,7 @@ export function detectDocumentQuad(
   const solidity = polyArea > 0 ? Math.min(1, areaRatio / polyArea) : 0;
   const borderRatio = borderTouching / Math.max(1, bestComponent.length);
   const borderPenalty = borderRatio > 0.08 ? 0.35 : borderRatio > 0.04 ? 0.16 : 0;
-  // Require meaningful brightness separation between paper and surroundings
+
   let inSum = 0;
   let outSum = 0;
   let outCount = 0;
@@ -266,7 +419,11 @@ export function detectDocumentQuad(
   }
   const meanIn = inSum / Math.max(1, bestComponent.length);
   const meanOut = outCount > 0 ? outSum / outCount : meanIn;
-  const contrastPenalty = meanIn - meanOut < 32 ? 0.38 : 0;
+  const contrastDelta = meanIn - meanOut;
+  if (contrastDelta < 16) {
+    return { quad: FULL_FRAME_QUAD, confidence: 0.12, areaRatio };
+  }
+  const contrastPenalty = contrastDelta < 22 ? 0.4 : contrastDelta < 32 ? 0.14 : 0;
 
   const confidence = Math.max(
     0,

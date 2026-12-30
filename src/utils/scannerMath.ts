@@ -138,6 +138,264 @@ export function applyHomography(h: number[], x: number, y: number): Point2D {
 }
 
 /**
+ * Compose two flat 3x3 homographies: result(p) = a(b(p)).
+ */
+export function multiplyHomographies3x3(a: number[], b: number[]): number[] {
+  const out = new Array<number>(9);
+  for (let r = 0; r < 3; r++) {
+    const r3 = r * 3;
+    for (let c = 0; c < 3; c++) {
+      out[r3 + c] =
+        a[r3] * b[c] +
+        a[r3 + 1] * b[3 + c] +
+        a[r3 + 2] * b[6 + c];
+    }
+  }
+  const scale = out[8];
+  if (Math.abs(scale) > 1e-10 && scale !== 1) {
+    for (let i = 0; i < 9; i++) {
+      out[i] /= scale;
+    }
+  }
+  return out;
+}
+
+/**
+ * Build an inverse 3x3 homography mapping output deskewed/fit-scaled coordinates (x, y)
+ * back into pre-deskew coordinates (u, v) centered on (width/2, height/2).
+ * Positive deskewDegCW indicates the document rotated CCW by -deskewDegCW forward,
+ * so the inverse samples source by +deskewDegCW / fitScale.
+ */
+export function buildCenterRotationInverseHomography(
+  width: number,
+  height: number,
+  deskewDegCW: number,
+  fitScale = 1
+): number[] {
+  const safeScale = Math.max(0.1, fitScale);
+  const rad = (deskewDegCW * Math.PI) / 180;
+  const c = Math.cos(rad) / safeScale;
+  const s = Math.sin(rad) / safeScale;
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  return [
+    c,
+    -s,
+    cx - cx * c + cy * s,
+    s,
+    c,
+    cy - cx * s - cy * c,
+    0,
+    0,
+    1,
+  ];
+}
+
+function catmullRomWeight(t: number): number {
+  const a = Math.abs(t);
+  if (a <= 1) return (1.5 * a - 2.5) * a * a + 1;
+  if (a < 2) return ((-0.5 * a + 2.5) * a - 4) * a + 2;
+  return 0;
+}
+
+/**
+ * High-precision Catmull-Rom 4x4 bicubic sampler for text & fine stroke preservation.
+ * Clamps overshoot to the local 2x2 neighborhood min/max so fine ink gains crispness
+ * with zero white/dark ringing halos.
+ */
+export function sampleBicubicPixel(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x: number,
+  y: number
+): [number, number, number] {
+  const cx = clamp(x, 0, Math.max(0, width - 1));
+  const cy = clamp(y, 0, Math.max(0, height - 1));
+  const ix = Math.floor(cx);
+  const iy = Math.floor(cy);
+  const fx = cx - ix;
+  const fy = cy - iy;
+
+  const wx0 = catmullRomWeight(-1 - fx);
+  const wx1 = catmullRomWeight(-fx);
+  const wx2 = catmullRomWeight(1 - fx);
+  const wx3 = catmullRomWeight(2 - fx);
+  const wy0 = catmullRomWeight(-1 - fy);
+  const wy1 = catmullRomWeight(-fy);
+  const wy2 = catmullRomWeight(1 - fy);
+  const wy3 = catmullRomWeight(2 - fy);
+
+  const wxs = [wx0, wx1, wx2, wx3];
+  const wys = [wy0, wy1, wy2, wy3];
+
+  let sr = 0;
+  let sg = 0;
+  let sb = 0;
+  let minR = 255;
+  let minG = 255;
+  let minB = 255;
+  let maxR = 0;
+  let maxG = 0;
+  let maxB = 0;
+
+  for (let j = 0; j < 4; j++) {
+    const sy = Math.max(0, Math.min(height - 1, iy + j - 1));
+    const wy = wys[j];
+    const rowOff = sy * width;
+    for (let i = 0; i < 4; i++) {
+      const sx = Math.max(0, Math.min(width - 1, ix + i - 1));
+      const idx = (rowOff + sx) * 4;
+      const r = rgba[idx];
+      const g = rgba[idx + 1];
+      const b = rgba[idx + 2];
+      const w = wxs[i] * wy;
+      sr += r * w;
+      sg += g * w;
+      sb += b * w;
+
+      if ((j === 1 || j === 2) && (i === 1 || i === 2)) {
+        if (r < minR) minR = r;
+        if (r > maxR) maxR = r;
+        if (g < minG) minG = g;
+        if (g > maxG) maxG = g;
+        if (b < minB) minB = b;
+        if (b > maxB) maxB = b;
+      }
+    }
+  }
+
+  return [
+    Math.round(clamp(sr, minR, maxR)),
+    Math.round(clamp(sg, minG, maxG)),
+    Math.round(clamp(sb, minB, maxB)),
+  ];
+}
+
+/**
+ * Edge-aware dual-scale unsharp mask tuned for scanned printed text:
+ * - Zero amplification inside flat low-variance paper backgrounds (paper stays #FFFFFF).
+ * - Clamped overshoot (±46) around text & fine lines for crisp serif/sans legibility without halos.
+ */
+export function applyEdgeAwareTextCrispen(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  strength = 0.72
+): void {
+  if (width < 4 || height < 4 || strength <= 0) return;
+  const copy = new Uint8ClampedArray(data);
+  const rowStride = width * 4;
+
+  for (let y = 1; y < height - 1; y++) {
+    const rowOff = y * rowStride;
+    for (let x = 1; x < width - 1; x++) {
+      const i = rowOff + x * 4;
+
+      // Skip spotless pure white paper pixels surrounded by pure white quickly
+      if (copy[i] >= 253 && copy[i + 1] >= 253 && copy[i + 2] >= 253) {
+        const lAvg =
+          copy[i - 4] +
+          copy[i + 4] +
+          copy[i - rowStride] +
+          copy[i + rowStride];
+        if (lAvg >= 1004) continue;
+      }
+
+      for (let c = 0; c < 3; c++) {
+        const center = copy[i + c];
+        const up = copy[i - rowStride + c];
+        const down = copy[i + rowStride + c];
+        const left = copy[i - 4 + c];
+        const right = copy[i + 4 + c];
+        const ul = copy[i - rowStride - 4 + c];
+        const ur = copy[i - rowStride + 4 + c];
+        const dl = copy[i + rowStride - 4 + c];
+        const dr = copy[i + rowStride + 4 + c];
+
+        // 3x3 Gaussian-weighted neighborhood blur (sum weights = 16)
+        const blur = (center * 4 + (up + down + left + right) * 2 + ul + ur + dl + dr) / 16;
+        const diff = center - blur;
+
+        // Protect smooth paper texture from micro sensor grain
+        const localMin = Math.min(center, up, down, left, right);
+        const localMax = Math.max(center, up, down, left, right);
+        const contrast = localMax - localMin;
+        if (contrast < 8 || Math.abs(diff) < 2.2) continue;
+
+        // Adaptive gain scales gently with edge strength, overshoot-capped
+        const gain = strength * clamp(contrast / 28, 0.35, 1.35);
+        const delta = clamp(diff * gain, -46, 46);
+        data[i + c] = Math.round(clamp(center + delta, 0, 255));
+      }
+    }
+  }
+}
+
+/**
+ * Lossless 90/180/270 degree orthogonal pixel buffer rotation (zero resampling blur).
+ */
+export function rotateRgbaOrthogonal(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  degCW: number
+): { data: Uint8ClampedArray; width: number; height: number } {
+  const norm = ((Math.round(degCW) % 360) + 360) % 360;
+  if (norm === 0) {
+    return { data: rgba, width, height };
+  }
+  const out = new Uint8ClampedArray(width * height * 4);
+  if (norm === 90) {
+    const outW = height;
+    const outH = width;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const srcIdx = (y * width + x) * 4;
+        const dstX = height - 1 - y;
+        const dstY = x;
+        const dstIdx = (dstY * outW + dstX) * 4;
+        out[dstIdx] = rgba[srcIdx];
+        out[dstIdx + 1] = rgba[srcIdx + 1];
+        out[dstIdx + 2] = rgba[srcIdx + 2];
+        out[dstIdx + 3] = rgba[srcIdx + 3];
+      }
+    }
+    return { data: out, width: outW, height: outH };
+  }
+  if (norm === 180) {
+    const total = width * height;
+    for (let i = 0; i < total; i++) {
+      const srcIdx = i * 4;
+      const dstIdx = (total - 1 - i) * 4;
+      out[dstIdx] = rgba[srcIdx];
+      out[dstIdx + 1] = rgba[srcIdx + 1];
+      out[dstIdx + 2] = rgba[srcIdx + 2];
+      out[dstIdx + 3] = rgba[srcIdx + 3];
+    }
+    return { data: out, width, height };
+  }
+  if (norm === 270) {
+    const outW = height;
+    const outH = width;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const srcIdx = (y * width + x) * 4;
+        const dstX = y;
+        const dstY = width - 1 - x;
+        const dstIdx = (dstY * outW + dstX) * 4;
+        out[dstIdx] = rgba[srcIdx];
+        out[dstIdx + 1] = rgba[srcIdx + 1];
+        out[dstIdx + 2] = rgba[srcIdx + 2];
+        out[dstIdx + 3] = rgba[srcIdx + 3];
+      }
+    }
+    return { data: out, width: outW, height: outH };
+  }
+  return { data: rgba, width, height };
+}
+
+/**
  * True flatbed-scanner pixel normalization using capped local illumination division.
  * Removes uneven shadows, corner folds & horizontal creases so paper becomes spotless white
  * while thin ink strokes stay crisp and colored stamps/logos stay vibrant.

@@ -556,7 +556,7 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
         let baseMetaUpdate: Partial<ScannedDocument> = {};
 
         if (needsOcr) {
-          const { base64 } = await toJpegDataUrl(baseImage, 1280);
+          const { base64 } = await toJpegDataUrl(baseImage, 1800);
           if (controller.signal.aborted) return;
 
           const ocrData = await postAiJson<{

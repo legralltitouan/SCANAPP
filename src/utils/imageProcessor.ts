@@ -9,7 +9,9 @@ import {
   type ExportImageFormat,
 } from './fileFormats';
 import {
+  applyEdgeAwareTextCrispen,
   applyHomography,
+  buildCenterRotationInverseHomography,
   clamp,
   clampOcrAngle,
   computeDeskewFitScale,
@@ -18,11 +20,13 @@ import {
   estimateKeystoneQuad,
   estimateOutputDimensions,
   estimateSkewAngle,
+  multiplyHomographies3x3,
   normalizeFlatbedPixel,
   parseInlineBoldRuns,
   resolveBlockTypography,
   resolveConsensusTextAngle,
   rotateNormalizedBox,
+  rotateRgbaOrthogonal,
   sanitizeFilename,
   type InlineTextRun,
 } from './scannerMath';
@@ -53,12 +57,12 @@ export async function decodeAndPreloadImage(src: string): Promise<HTMLImageEleme
 }
 
 /**
- * Run automatic paper edge detection on any image URL/dataUrl.
+ * Run automatic paper edge detection on any image URL/dataUrl at 320px analysis width.
  */
 export async function detectQuadFromImage(sourceUrl: string): Promise<DetectionResult> {
   const img = await loadImage(sourceUrl);
-  const w = 160;
-  const h = Math.max(90, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * w));
+  const w = 320;
+  const h = Math.max(120, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * w));
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -197,30 +201,9 @@ function buildIlluminationMap(
 }
 
 /**
- * Mild unsharp mask to give ink razor-sharp flatbed scanner crispness without ringing.
- */
-function sharpenImageBuffer(data: Uint8ClampedArray, width: number, height: number, amount = 0.28): void {
-  const copy = new Uint8ClampedArray(data);
-  const rowStride = width * 4;
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
-      const i = y * rowStride + x * 4;
-      for (let c = 0; c < 3; c++) {
-        const center = copy[i + c];
-        const neighbors =
-          (copy[i - 4 + c] + copy[i + 4 + c] + copy[i - rowStride + c] + copy[i + rowStride + c]) * 0.25;
-        const diff = center - neighbors;
-        // Skip tiny sensor noise so paper stays spotless pure white
-        if (Math.abs(diff) < 3) continue;
-        data[i + c] = Math.round(clamp(center + diff * amount, 0, 255));
-      }
-    }
-  }
-}
-
-/**
- * Warp a perspective quad into a rectified flatbed scan with automatic illumination
- * normalization (shadow removal, pure white paper, sharp ink).
+ * Warp a perspective quad into a rectified flatbed scan with single-pass Catmull-Rom
+ * bicubic resampling (composing keystone + micro-deskew directly into the source homography),
+ * automatic illumination normalization, edge-aware text crispening, and lossless 90° rotation.
  */
 export async function renderPerspectiveScan(options: {
   sourceUrl: string;
@@ -229,12 +212,12 @@ export async function renderPerspectiveScan(options: {
   rotation?: number;
   maxEdge?: number;
 }): Promise<{ dataUrl: string; width: number; height: number; byteSize: number }> {
-  const { sourceUrl, quad, look = 'auto', rotation = 0, maxEdge = 2200 } = options;
+  const { sourceUrl, quad, look = 'auto', rotation = 0, maxEdge = 2100 } = options;
   const isHd = maxEdge >= 1650;
 
   const img = await loadImage(sourceUrl);
   const srcCanvas = document.createElement('canvas');
-  const srcMax = isHd ? 2400 : 1600;
+  const srcMax = isHd ? 2800 : 1400;
   const srcScale = Math.min(1, srcMax / Math.max(img.naturalWidth, img.naturalHeight));
   const sw = Math.max(1, Math.round(img.naturalWidth * srcScale));
   const sh = Math.max(1, Math.round(img.naturalHeight * srcScale));
@@ -244,16 +227,9 @@ export async function renderPerspectiveScan(options: {
   if (!sctx) throw new Error('Canvas 2D indisponible');
   sctx.drawImage(img, 0, 0, sw, sh);
   const srcData = sctx.getImageData(0, 0, sw, sh).data;
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
 
   const { width: dw, height: dh } = estimateOutputDimensions(quad, sw, sh, maxEdge);
-
-  const dstCanvas = document.createElement('canvas');
-  dstCanvas.width = dw;
-  dstCanvas.height = dh;
-  const dctx = dstCanvas.getContext('2d');
-  if (!dctx) throw new Error('Canvas 2D indisponible');
-  const dstImg = dctx.createImageData(dw, dh);
-  const dstData = dstImg.data;
 
   const srcPts: [
     { x: number; y: number },
@@ -279,63 +255,359 @@ export async function renderPerspectiveScan(options: {
     { x: 0, y: dh - 1 },
   ];
 
-  const h = computeHomography(dstPts, srcPts);
-  if (!h) {
-    dctx.drawImage(srcCanvas, 0, 0, dw, dh);
-    const fallbackData = dctx.getImageData(0, 0, dw, dh);
-    dstData.set(fallbackData.data);
-  } else {
-    // Pass 1: pure bilinear perspective rectification
-    for (let y = 0; y < dh; y++) {
-      for (let x = 0; x < dw; x++) {
-        const mapped = applyHomography(h, x, y);
-        const u = Math.max(0, Math.min(sw - 1.001, mapped.x));
-        const v = Math.max(0, Math.min(sh - 1.001, mapped.y));
-        const x0 = Math.floor(u);
-        const y0 = Math.floor(v);
-        const dx = u - x0;
-        const dy = v - y0;
+  const hBase = computeHomography(dstPts, srcPts);
 
-        const i00 = (y0 * sw + x0) * 4;
-        const i10 = (y0 * sw + x0 + 1) * 4;
-        const i01 = ((y0 + 1) * sw + x0) * 4;
-        const i11 = ((y0 + 1) * sw + x0 + 1) * 4;
+  // Compose keystone + micro-deskew inverse homographies on a fast preview pass so full-resolution
+  // output pixels are only resampled ONCE via Catmull-Rom bicubic from crisp camera sensor pixels.
+  let outToRectH: number[] = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 
-        const w00 = (1 - dx) * (1 - dy);
-        const w10 = dx * (1 - dy);
-        const w01 = (1 - dx) * dy;
-        const w11 = dx * dy;
+  if (hBase && isHd) {
+    const prevMax = 760;
+    const prevScale = Math.min(1, prevMax / Math.max(dw, dh));
+    const pw = Math.max(120, Math.round(dw * prevScale));
+    const ph = Math.max(120, Math.round(dh * prevScale));
+    const pDstPts: [
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+    ] = [
+      { x: 0, y: 0 },
+      { x: pw - 1, y: 0 },
+      { x: pw - 1, y: ph - 1 },
+      { x: 0, y: ph - 1 },
+    ];
+    const hPrev = computeHomography(pDstPts, srcPts);
+    if (hPrev) {
+      const prevBuf = new Uint8ClampedArray(pw * ph * 4);
+      for (let y = 0; y < ph; y++) {
+        for (let x = 0; x < pw; x++) {
+          const mapped = applyHomography(hPrev, x, y);
+          const u = Math.max(0, Math.min(sw - 1.001, mapped.x));
+          const v = Math.max(0, Math.min(sh - 1.001, mapped.y));
+          const x0 = Math.floor(u);
+          const y0 = Math.floor(v);
+          const dx = u - x0;
+          const dy = v - y0;
+          const i00 = (y0 * sw + x0) * 4;
+          const i10 = (y0 * sw + x0 + 1) * 4;
+          const i01 = ((y0 + 1) * sw + x0) * 4;
+          const i11 = ((y0 + 1) * sw + x0 + 1) * 4;
+          const w00 = (1 - dx) * (1 - dy);
+          const w10 = dx * (1 - dy);
+          const w01 = (1 - dx) * dy;
+          const w11 = dx * dy;
+          const oi = (y * pw + x) * 4;
+          prevBuf[oi] = srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
+          prevBuf[oi + 1] =
+            srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11;
+          prevBuf[oi + 2] =
+            srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11;
+          prevBuf[oi + 3] = 255;
+        }
+      }
 
-        const outIdx = (y * dw + x) * 4;
-        dstData[outIdx] = srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
-        dstData[outIdx + 1] =
-          srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11;
-        dstData[outIdx + 2] =
-          srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11;
-        dstData[outIdx + 3] = 255;
+      // Normalize preview brightness briefly so faint printed rules stand out for keystone/skew detectors
+      const pIllum = buildIlluminationMap(prevBuf, pw, ph, 12, 16);
+      for (let y = 0; y < ph; y++) {
+        const gy = clamp(((y + 0.5) / ph) * pIllum.rows - 0.5, 0, pIllum.rows - 1.001);
+        const gy0 = Math.floor(gy);
+        const fy = gy - gy0;
+        for (let x = 0; x < pw; x++) {
+          const gx = clamp(((x + 0.5) / pw) * pIllum.cols - 0.5, 0, pIllum.cols - 1.001);
+          const gx0 = Math.floor(gx);
+          const fx = gx - gx0;
+          const i00 = gy0 * pIllum.cols + gx0;
+          const lr =
+            pIllum.bgR[i00] * (1 - fx) * (1 - fy) +
+            pIllum.bgR[i00 + 1] * fx * (1 - fy) +
+            pIllum.bgR[i00 + pIllum.cols] * (1 - fx) * fy +
+            pIllum.bgR[i00 + pIllum.cols + 1] * fx * fy;
+          const lg =
+            pIllum.bgG[i00] * (1 - fx) * (1 - fy) +
+            pIllum.bgG[i00 + 1] * fx * (1 - fy) +
+            pIllum.bgG[i00 + pIllum.cols] * (1 - fx) * fy +
+            pIllum.bgG[i00 + pIllum.cols + 1] * fx * fy;
+          const lb =
+            pIllum.bgB[i00] * (1 - fx) * (1 - fy) +
+            pIllum.bgB[i00 + 1] * fx * (1 - fy) +
+            pIllum.bgB[i00 + pIllum.cols] * (1 - fx) * fy +
+            pIllum.bgB[i00 + pIllum.cols + 1] * fx * fy;
+          const oi = (y * pw + x) * 4;
+          const [er, eg, eb] = normalizeFlatbedPixel(
+            prevBuf[oi],
+            prevBuf[oi + 1],
+            prevBuf[oi + 2],
+            lr,
+            lg,
+            lb,
+            'auto'
+          );
+          prevBuf[oi] = er;
+          prevBuf[oi + 1] = eg;
+          prevBuf[oi + 2] = eb;
+        }
+      }
+
+      // Step 1: Keystone detection on normalized preview
+      const keystone = estimateKeystoneQuad(prevBuf, pw, ph);
+      if (keystone) {
+        const kSrc: [
+          { x: number; y: number },
+          { x: number; y: number },
+          { x: number; y: number },
+          { x: number; y: number },
+        ] = [
+          { x: keystone.quad[0].x * (dw - 1), y: keystone.quad[0].y * (dh - 1) },
+          { x: keystone.quad[1].x * (dw - 1), y: keystone.quad[1].y * (dh - 1) },
+          { x: keystone.quad[2].x * (dw - 1), y: keystone.quad[2].y * (dh - 1) },
+          { x: keystone.quad[3].x * (dw - 1), y: keystone.quad[3].y * (dh - 1) },
+        ];
+        const khFull = computeHomography(dstPts, kSrc);
+        if (khFull) {
+          outToRectH = khFull;
+        }
+        // Warp normalized preview cleanly so skew estimation runs on keystone-straight lines
+        const kPrevSrc: [
+          { x: number; y: number },
+          { x: number; y: number },
+          { x: number; y: number },
+          { x: number; y: number },
+        ] = [
+          { x: keystone.quad[0].x * (pw - 1), y: keystone.quad[0].y * (ph - 1) },
+          { x: keystone.quad[1].x * (pw - 1), y: keystone.quad[1].y * (ph - 1) },
+          { x: keystone.quad[2].x * (pw - 1), y: keystone.quad[2].y * (ph - 1) },
+          { x: keystone.quad[3].x * (pw - 1), y: keystone.quad[3].y * (ph - 1) },
+        ];
+        const khPrev = computeHomography(pDstPts, kPrevSrc);
+        if (khPrev) {
+          const prevCopy = new Uint8ClampedArray(prevBuf);
+          for (let y = 0; y < ph; y++) {
+            for (let x = 0; x < pw; x++) {
+              const mp = applyHomography(khPrev, x, y);
+              const oi = (y * pw + x) * 4;
+              if (mp.x < 0 || mp.x >= pw - 1 || mp.y < 0 || mp.y >= ph - 1) {
+                prevBuf[oi] = 255;
+                prevBuf[oi + 1] = 255;
+                prevBuf[oi + 2] = 255;
+              } else {
+                const x0 = Math.floor(mp.x);
+                const y0 = Math.floor(mp.y);
+                const si = (y0 * pw + x0) * 4;
+                prevBuf[oi] = prevCopy[si];
+                prevBuf[oi + 1] = prevCopy[si + 1];
+                prevBuf[oi + 2] = prevCopy[si + 2];
+              }
+            }
+          }
+        }
+      }
+
+      // Step 2: Uniform micro-deskew estimation
+      const skewDeg = estimateSkewAngle(prevBuf, pw, ph);
+      if (Math.abs(skewDeg) >= 0.22) {
+        const fitScale = computeDeskewFitScale(dw, dh, skewDeg);
+        const hSkew = buildCenterRotationInverseHomography(dw, dh, skewDeg, fitScale);
+        outToRectH = multiplyHomographies3x3(outToRectH, hSkew);
       }
     }
   }
 
-  // Pass 2: fine local illumination division to flatten folds, creases & shadows cleanly
+  const dstCanvas = document.createElement('canvas');
+  dstCanvas.width = dw;
+  dstCanvas.height = dh;
+  const dctx = dstCanvas.getContext('2d', { willReadFrequently: true });
+  if (!dctx) throw new Error('Canvas 2D indisponible');
+  const dstImg = dctx.createImageData(dw, dh);
+  const dstData = dstImg.data;
+
+  if (!hBase) {
+    dctx.drawImage(srcCanvas, 0, 0, dw, dh);
+    const fallbackData = dctx.getImageData(0, 0, dw, dh);
+    dstData.set(fallbackData.data);
+  } else {
+    const hTotal = multiplyHomographies3x3(hBase, outToRectH);
+    const o0 = outToRectH[0], o1 = outToRectH[1], o2 = outToRectH[2];
+    const o3 = outToRectH[3], o4 = outToRectH[4], o5 = outToRectH[5];
+    const o6 = outToRectH[6], o7 = outToRectH[7], o8 = outToRectH[8];
+
+    const h0 = hTotal[0], h1 = hTotal[1], h2 = hTotal[2];
+    const h3 = hTotal[3], h4 = hTotal[4], h5 = hTotal[5];
+    const h6 = hTotal[6], h7 = hTotal[7], h8 = hTotal[8];
+
+    const swMax = sw - 1;
+    const shMax = sh - 1;
+    const swBilin = sw - 1.001;
+    const shBilin = sh - 1.001;
+
+    // Zero-allocation single-pass Catmull-Rom bicubic (HD) or bilinear (preview) warp
+    for (let y = 0; y < dh; y++) {
+      const oRowX = o1 * y + o2;
+      const oRowY = o4 * y + o5;
+      const oRowD = o7 * y + o8;
+      const hRowX = h1 * y + h2;
+      const hRowY = h4 * y + h5;
+      const hRowD = h7 * y + h8;
+
+      for (let x = 0; x < dw; x++) {
+        const outIdx = (y * dw + x) * 4;
+        const rDenom = o6 * x + oRowD;
+        if (Math.abs(rDenom) < 1e-10) {
+          dstData[outIdx] = 255;
+          dstData[outIdx + 1] = 255;
+          dstData[outIdx + 2] = 255;
+          dstData[outIdx + 3] = 255;
+          continue;
+        }
+        const rx = (o0 * x + oRowX) / rDenom;
+        const ry = (o3 * x + oRowY) / rDenom;
+        if (rx < -1 || rx > dw || ry < -1 || ry > dh) {
+          dstData[outIdx] = 255;
+          dstData[outIdx + 1] = 255;
+          dstData[outIdx + 2] = 255;
+          dstData[outIdx + 3] = 255;
+          continue;
+        }
+
+        const mDenom = h6 * x + hRowD;
+        const mx = Math.abs(mDenom) < 1e-10 ? 0 : (h0 * x + hRowX) / mDenom;
+        const my = Math.abs(mDenom) < 1e-10 ? 0 : (h3 * x + hRowY) / mDenom;
+
+        if (isHd) {
+          const cx = mx < 0 ? 0 : mx > swMax ? swMax : mx;
+          const cy = my < 0 ? 0 : my > shMax ? shMax : my;
+          const ix = Math.floor(cx);
+          const iy = Math.floor(cy);
+          const fx = cx - ix;
+          const fy = cy - iy;
+
+          // Inline Catmull-Rom cubic spline weights
+          const t0 = 1 + fx;
+          const wx0 = ((-0.5 * t0 + 2.5) * t0 - 4) * t0 + 2;
+          const wx1 = (1.5 * fx - 2.5) * fx * fx + 1;
+          const t2 = 1 - fx;
+          const wx2 = (1.5 * t2 - 2.5) * t2 * t2 + 1;
+          const t3 = 2 - fx;
+          const wx3 = ((-0.5 * t3 + 2.5) * t3 - 4) * t3 + 2;
+
+          const s0 = 1 + fy;
+          const wy0 = ((-0.5 * s0 + 2.5) * s0 - 4) * s0 + 2;
+          const wy1 = (1.5 * fy - 2.5) * fy * fy + 1;
+          const s2 = 1 - fy;
+          const wy2 = (1.5 * s2 - 2.5) * s2 * s2 + 1;
+          const s3 = 2 - fy;
+          const wy3 = ((-0.5 * s3 + 2.5) * s3 - 4) * s3 + 2;
+
+          const sx0 = ix - 1 < 0 ? 0 : ix - 1 > swMax ? swMax : ix - 1;
+          const sx1 = ix < 0 ? 0 : ix > swMax ? swMax : ix;
+          const sx2 = ix + 1 < 0 ? 0 : ix + 1 > swMax ? swMax : ix + 1;
+          const sx3 = ix + 2 < 0 ? 0 : ix + 2 > swMax ? swMax : ix + 2;
+
+          const sy0 = iy - 1 < 0 ? 0 : iy - 1 > shMax ? shMax : iy - 1;
+          const sy1 = iy < 0 ? 0 : iy > shMax ? shMax : iy;
+          const sy2 = iy + 1 < 0 ? 0 : iy + 1 > shMax ? shMax : iy + 1;
+          const sy3 = iy + 2 < 0 ? 0 : iy + 2 > shMax ? shMax : iy + 2;
+
+          let sr = 0, sg = 0, sb = 0;
+
+          // Row 0
+          let rowOff = sy0 * sw;
+          let p0 = (rowOff + sx0) * 4, p1 = (rowOff + sx1) * 4, p2 = (rowOff + sx2) * 4, p3 = (rowOff + sx3) * 4;
+          sr += (srcData[p0] * wx0 + srcData[p1] * wx1 + srcData[p2] * wx2 + srcData[p3] * wx3) * wy0;
+          sg += (srcData[p0 + 1] * wx0 + srcData[p1 + 1] * wx1 + srcData[p2 + 1] * wx2 + srcData[p3 + 1] * wx3) * wy0;
+          sb += (srcData[p0 + 2] * wx0 + srcData[p1 + 2] * wx1 + srcData[p2 + 2] * wx2 + srcData[p3 + 2] * wx3) * wy0;
+
+          // Row 1 (tracks 2x2 overshoot bounds)
+          rowOff = sy1 * sw;
+          p0 = (rowOff + sx0) * 4; p1 = (rowOff + sx1) * 4; p2 = (rowOff + sx2) * 4; p3 = (rowOff + sx3) * 4;
+          sr += (srcData[p0] * wx0 + srcData[p1] * wx1 + srcData[p2] * wx2 + srcData[p3] * wx3) * wy1;
+          sg += (srcData[p0 + 1] * wx0 + srcData[p1 + 1] * wx1 + srcData[p2 + 1] * wx2 + srcData[p3 + 1] * wx3) * wy1;
+          sb += (srcData[p0 + 2] * wx0 + srcData[p1 + 2] * wx1 + srcData[p2 + 2] * wx2 + srcData[p3 + 2] * wx3) * wy1;
+
+          const r11 = srcData[p1], g11 = srcData[p1 + 1], b11 = srcData[p1 + 2];
+          const r21 = srcData[p2], g21 = srcData[p2 + 1], b21 = srcData[p2 + 2];
+
+          // Row 2 (tracks 2x2 overshoot bounds)
+          rowOff = sy2 * sw;
+          p0 = (rowOff + sx0) * 4; p1 = (rowOff + sx1) * 4; p2 = (rowOff + sx2) * 4; p3 = (rowOff + sx3) * 4;
+          sr += (srcData[p0] * wx0 + srcData[p1] * wx1 + srcData[p2] * wx2 + srcData[p3] * wx3) * wy2;
+          sg += (srcData[p0 + 1] * wx0 + srcData[p1 + 1] * wx1 + srcData[p2 + 1] * wx2 + srcData[p3 + 1] * wx3) * wy2;
+          sb += (srcData[p0 + 2] * wx0 + srcData[p1 + 2] * wx1 + srcData[p2 + 2] * wx2 + srcData[p3 + 2] * wx3) * wy2;
+
+          const r12 = srcData[p1], g12 = srcData[p1 + 1], b12 = srcData[p1 + 2];
+          const r22 = srcData[p2], g22 = srcData[p2 + 1], b22 = srcData[p2 + 2];
+
+          // Row 3
+          rowOff = sy3 * sw;
+          p0 = (rowOff + sx0) * 4; p1 = (rowOff + sx1) * 4; p2 = (rowOff + sx2) * 4; p3 = (rowOff + sx3) * 4;
+          sr += (srcData[p0] * wx0 + srcData[p1] * wx1 + srcData[p2] * wx2 + srcData[p3] * wx3) * wy3;
+          sg += (srcData[p0 + 1] * wx0 + srcData[p1 + 1] * wx1 + srcData[p2 + 1] * wx2 + srcData[p3 + 1] * wx3) * wy3;
+          sb += (srcData[p0 + 2] * wx0 + srcData[p1 + 2] * wx1 + srcData[p2 + 2] * wx2 + srcData[p3 + 2] * wx3) * wy3;
+
+          const minR = Math.min(r11, r21, r12, r22), maxR = Math.max(r11, r21, r12, r22);
+          const minG = Math.min(g11, g21, g12, g22), maxG = Math.max(g11, g21, g12, g22);
+          const minB = Math.min(b11, b21, b12, b22), maxB = Math.max(b11, b21, b12, b22);
+
+          dstData[outIdx] = Math.round(sr < minR ? minR : sr > maxR ? maxR : sr);
+          dstData[outIdx + 1] = Math.round(sg < minG ? minG : sg > maxG ? maxG : sg);
+          dstData[outIdx + 2] = Math.round(sb < minB ? minB : sb > maxB ? maxB : sb);
+          dstData[outIdx + 3] = 255;
+        } else {
+          const u = mx < 0 ? 0 : mx > swBilin ? swBilin : mx;
+          const v = my < 0 ? 0 : my > shBilin ? shBilin : my;
+          const x0 = Math.floor(u);
+          const y0 = Math.floor(v);
+          const dx = u - x0;
+          const dy = v - y0;
+          const i00 = (y0 * sw + x0) * 4;
+          const i10 = (y0 * sw + x0 + 1) * 4;
+          const i01 = ((y0 + 1) * sw + x0) * 4;
+          const i11 = ((y0 + 1) * sw + x0 + 1) * 4;
+          const w00 = (1 - dx) * (1 - dy);
+          const w10 = dx * (1 - dy);
+          const w01 = (1 - dx) * dy;
+          const w11 = dx * dy;
+          dstData[outIdx] = srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
+          dstData[outIdx + 1] =
+            srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11;
+          dstData[outIdx + 2] =
+            srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11;
+          dstData[outIdx + 3] = 255;
+        }
+      }
+    }
+  }
+
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+
+  // Pass 2: zero-allocation fine local illumination division + tone mapping
   const { bgR, bgG, bgB, cols, rows } = buildIlluminationMap(dstData, dw, dh);
+  const colsSub = cols - 1.001;
+  const rowsSub = rows - 1.001;
+  const isBw = look === 'bw';
+
   for (let y = 0; y < dh; y++) {
-    const gy = clamp(((y + 0.5) / dh) * rows - 0.5, 0, rows - 1.001);
+    const gyRaw = ((y + 0.5) / dh) * rows - 0.5;
+    const gy = gyRaw < 0 ? 0 : gyRaw > rowsSub ? rowsSub : gyRaw;
     const gy0 = Math.floor(gy);
     const fy = gy - gy0;
+    const oneMinusFy = 1 - fy;
+
     for (let x = 0; x < dw; x++) {
-      const gx = clamp(((x + 0.5) / dw) * cols - 0.5, 0, cols - 1.001);
+      const gxRaw = ((x + 0.5) / dw) * cols - 0.5;
+      const gx = gxRaw < 0 ? 0 : gxRaw > colsSub ? colsSub : gxRaw;
       const gx0 = Math.floor(gx);
       const fx = gx - gx0;
+      const oneMinusFx = 1 - fx;
 
       const i00 = gy0 * cols + gx0;
-      const i10 = gy0 * cols + gx0 + 1;
-      const i01 = (gy0 + 1) * cols + gx0;
-      const i11 = (gy0 + 1) * cols + gx0 + 1;
+      const i10 = i00 + 1;
+      const i01 = i00 + cols;
+      const i11 = i01 + 1;
 
-      const w00 = (1 - fx) * (1 - fy);
-      const w10 = fx * (1 - fy);
-      const w01 = (1 - fx) * fy;
+      const w00 = oneMinusFx * oneMinusFy;
+      const w10 = fx * oneMinusFy;
+      const w01 = oneMinusFx * fy;
       const w11 = fx * fy;
 
       const lr = bgR[i00] * w00 + bgR[i10] * w10 + bgR[i01] * w01 + bgR[i11] * w11;
@@ -343,23 +615,65 @@ export async function renderPerspectiveScan(options: {
       const lb = bgB[i00] * w00 + bgB[i10] * w10 + bgB[i01] * w01 + bgB[i11] * w11;
 
       const outIdx = (y * dw + x) * 4;
-      const [er, eg, eb] = normalizeFlatbedPixel(
-        dstData[outIdx],
-        dstData[outIdx + 1],
-        dstData[outIdx + 2],
-        lr,
-        lg,
-        lb,
-        look
-      );
+      const gainR = Math.min(2.05, 254 / (lr > 55 ? lr : 55));
+      const gainG = Math.min(2.05, 254 / (lg > 55 ? lg : 55));
+      const gainB = Math.min(2.05, 254 / (lb > 55 ? lb : 55));
+
+      let nr = dstData[outIdx] * gainR;
+      let ng = dstData[outIdx + 1] * gainG;
+      let nb = dstData[outIdx + 2] * gainB;
+      if (nr > 255) nr = 255;
+      if (ng > 255) ng = 255;
+      if (nb > 255) nb = 255;
+
+      const luma = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+
+      let er: number, eg: number, eb: number;
+      if (isBw) {
+        const tRaw = (luma - 122) / 84;
+        const t = tRaw < 0 ? 0 : tRaw > 1 ? 1 : tRaw;
+        const smooth = t * t * (3 - 2 * t);
+        const out = Math.round(smooth > 0.68 ? 255 : smooth * 224);
+        er = out;
+        eg = out;
+        eb = out;
+      } else {
+        const maxC = nr > ng ? (nr > nb ? nr : nb) : ng > nb ? ng : nb;
+        const minC = nr < ng ? (nr < nb ? nr : nb) : ng < nb ? ng : nb;
+        const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
+
+        let whiteSnap = 0;
+        if (sat < 0.16 && luma > 196) {
+          const wRaw = (luma - 196) / 30;
+          whiteSnap = wRaw > 1 ? 1 : wRaw;
+        } else if (luma > 224) {
+          const wRaw = (luma - 224) / 28;
+          whiteSnap = wRaw > 1 ? 1 : wRaw;
+        }
+
+        const inkDeepen = luma < 180 ? 0.66 + (luma / 180) * 0.34 : 1;
+        const satBoost = luma < 216 ? 1.14 : 0.65;
+
+        const dr = ((nr - luma) * satBoost + luma) * inkDeepen;
+        const dg = ((ng - luma) * satBoost + luma) * inkDeepen;
+        const db = ((nb - luma) * satBoost + luma) * inkDeepen;
+
+        const wr = dr + whiteSnap * (255 - dr);
+        const wg = dg + whiteSnap * (255 - dg);
+        const wb = db + whiteSnap * (255 - db);
+
+        er = Math.round(wr < 0 ? 0 : wr > 255 ? 255 : wr);
+        eg = Math.round(wg < 0 ? 0 : wg > 255 ? 255 : wg);
+        eb = Math.round(wb < 0 ? 0 : wb > 255 ? 255 : wb);
+      }
+
       if (isHd) {
-        // Extra crisp ink micro-contrast in HD mode: deepen faint printed letters without dirtying pure white paper
         const lum = 0.299 * er + 0.587 * eg + 0.114 * eb;
-        if (lum < 210) {
-          const factor = 0.72 + (lum / 210) * 0.28;
-          dstData[outIdx] = Math.round(clamp(er * factor, 0, 255));
-          dstData[outIdx + 1] = Math.round(clamp(eg * factor, 0, 255));
-          dstData[outIdx + 2] = Math.round(clamp(eb * factor, 0, 255));
+        if (lum < 216) {
+          const factor = 0.68 + (lum / 216) * 0.32;
+          dstData[outIdx] = Math.round(er * factor);
+          dstData[outIdx + 1] = Math.round(eg * factor);
+          dstData[outIdx + 2] = Math.round(eb * factor);
         } else {
           dstData[outIdx] = er;
           dstData[outIdx + 1] = eg;
@@ -385,144 +699,27 @@ export async function renderPerspectiveScan(options: {
       dstData[i + 1] = 255;
       dstData[i + 2] = 255;
     } else {
-      // Soft blend along the 1px seam edge so transition into spotless white is invisible
       dstData[i] = Math.round(dstData[i] * 0.25 + 255 * 0.75);
       dstData[i + 1] = Math.round(dstData[i + 1] * 0.25 + 255 * 0.75);
       dstData[i + 2] = Math.round(dstData[i + 2] * 0.25 + 255 * 0.75);
     }
   }
 
-  // Pass 3: crisp flatbed sharpening (noticeably sharper dual-strength pass in HD mode)
-  if (isHd) {
-    sharpenImageBuffer(dstData, dw, dh, look === 'bw' ? 0.52 : 0.62);
-  } else {
-    sharpenImageBuffer(dstData, dw, dh, look === 'bw' ? 0.18 : 0.24);
-  }
-  dctx.putImageData(dstImg, 0, 0);
+  // Pass 3: edge-aware text crispening (zero background noise, crisp thin letterforms)
+  applyEdgeAwareTextCrispen(dstData, dw, dh, isHd ? (look === 'bw' ? 0.65 : 0.78) : 0.28);
 
-  // Automatic keystone homography rectification + two-pass micro-deskew so off-axis forms sit razor flat (0.0 deg)
-  let straightCanvas = dstCanvas;
-  let workingPixels: Uint8ClampedArray = dstData;
-  const applyKeystoneWarp = (source: HTMLCanvasElement, kQuad: Quad): HTMLCanvasElement => {
-    const kCanvas = document.createElement('canvas');
-    const kw = source.width;
-    const kh = source.height;
-    kCanvas.width = kw;
-    kCanvas.height = kh;
-    const kctx = kCanvas.getContext('2d', { willReadFrequently: true });
-    const srcCtx = source.getContext('2d', { willReadFrequently: true });
-    if (!kctx || !srcCtx) return source;
-    const sImg = srcCtx.getImageData(0, 0, kw, kh).data;
-    const outImg = kctx.createImageData(kw, kh);
-    const outData = outImg.data;
-    const dstRect: [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }] = [
-      { x: 0, y: 0 },
-      { x: kw - 1, y: 0 },
-      { x: kw - 1, y: kh - 1 },
-      { x: 0, y: kh - 1 },
-    ];
-    const srcTrap: [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }] = [
-      { x: kQuad[0].x * (kw - 1), y: kQuad[0].y * (kh - 1) },
-      { x: kQuad[1].x * (kw - 1), y: kQuad[1].y * (kh - 1) },
-      { x: kQuad[2].x * (kw - 1), y: kQuad[2].y * (kh - 1) },
-      { x: kQuad[3].x * (kw - 1), y: kQuad[3].y * (kh - 1) },
-    ];
-    const khom = computeHomography(dstRect, srcTrap);
-    if (!khom) return source;
-
-    for (let y = 0; y < kh; y++) {
-      for (let x = 0; x < kw; x++) {
-        const mapped = applyHomography(khom, x, y);
-        const outIdx = (y * kw + x) * 4;
-        if (mapped.x < 0 || mapped.x >= kw - 1 || mapped.y < 0 || mapped.y >= kh - 1) {
-          outData[outIdx] = 255;
-          outData[outIdx + 1] = 255;
-          outData[outIdx + 2] = 255;
-          outData[outIdx + 3] = 255;
-          continue;
-        }
-        const x0 = Math.floor(mapped.x);
-        const y0 = Math.floor(mapped.y);
-        const dx = mapped.x - x0;
-        const dy = mapped.y - y0;
-        const i00 = (y0 * kw + x0) * 4;
-        const i10 = (y0 * kw + x0 + 1) * 4;
-        const i01 = ((y0 + 1) * kw + x0) * 4;
-        const i11 = ((y0 + 1) * kw + x0 + 1) * 4;
-        const w00 = (1 - dx) * (1 - dy);
-        const w10 = dx * (1 - dy);
-        const w01 = (1 - dx) * dy;
-        const w11 = dx * dy;
-        outData[outIdx] = sImg[i00] * w00 + sImg[i10] * w10 + sImg[i01] * w01 + sImg[i11] * w11;
-        outData[outIdx + 1] =
-          sImg[i00 + 1] * w00 + sImg[i10 + 1] * w10 + sImg[i01 + 1] * w01 + sImg[i11 + 1] * w11;
-        outData[outIdx + 2] =
-          sImg[i00 + 2] * w00 + sImg[i10 + 2] * w10 + sImg[i01 + 2] * w01 + sImg[i11 + 2] * w11;
-        outData[outIdx + 3] = 255;
-      }
-    }
-    kctx.putImageData(outImg, 0, 0);
-    return kCanvas;
-  };
-
-  // Step 1: Correct vertical keystone fan (e.g. top -0.7°, bottom +2.0° from off-axis camera tilt)
-  const keystone = estimateKeystoneQuad(workingPixels, dw, dh);
-  if (keystone) {
-    straightCanvas = applyKeystoneWarp(straightCanvas, keystone.quad);
-    const kctx = straightCanvas.getContext('2d', { willReadFrequently: true });
-    if (kctx) {
-      workingPixels = kctx.getImageData(0, 0, straightCanvas.width, straightCanvas.height).data;
-    }
-  }
-
-  const applyDeskewRotation = (source: HTMLCanvasElement, angleDeg: number): HTMLCanvasElement => {
-    const sCanvas = document.createElement('canvas');
-    sCanvas.width = source.width;
-    sCanvas.height = source.height;
-    const sctx = sCanvas.getContext('2d', { willReadFrequently: true });
-    if (!sctx) return source;
-    const fitScale = computeDeskewFitScale(source.width, source.height, angleDeg);
-    sctx.fillStyle = '#FFFFFF';
-    sctx.fillRect(0, 0, source.width, source.height);
-    sctx.translate(source.width / 2, source.height / 2);
-    sctx.rotate((-angleDeg * Math.PI) / 180);
-    sctx.scale(fitScale, fitScale);
-    sctx.drawImage(source, -source.width / 2, -source.height / 2);
-    return sCanvas;
-  };
-
-  // Step 2: Two-pass uniform micro-deskew lock
-  const skewDeg = estimateSkewAngle(workingPixels, straightCanvas.width, straightCanvas.height);
-  if (Math.abs(skewDeg) >= 0.22) {
-    straightCanvas = applyDeskewRotation(straightCanvas, skewDeg);
-    if (Math.abs(skewDeg) >= 0.4) {
-      const checkCtx = straightCanvas.getContext('2d', { willReadFrequently: true });
-      if (checkCtx) {
-        const checkPixels = checkCtx.getImageData(0, 0, straightCanvas.width, straightCanvas.height).data;
-        const residual = estimateSkewAngle(checkPixels, straightCanvas.width, straightCanvas.height);
-        if (Math.abs(residual) >= 0.22 && Math.abs(residual) <= 5.0) {
-          straightCanvas = applyDeskewRotation(straightCanvas, residual);
-        }
-      }
-    }
-  }
-
-  // Apply rotation
-  let finalCanvas = straightCanvas;
+  // Pass 4: exact lossless 90/180/270° orthogonal pixel rotation (no resampling blur)
   const normRot = ((rotation % 360) + 360) % 360;
-  if (normRot !== 0) {
-    const rCanvas = document.createElement('canvas');
-    const swapped = normRot === 90 || normRot === 270;
-    rCanvas.width = swapped ? dh : dw;
-    rCanvas.height = swapped ? dw : dh;
-    const rctx = rCanvas.getContext('2d');
-    if (rctx) {
-      rctx.translate(rCanvas.width / 2, rCanvas.height / 2);
-      rctx.rotate((normRot * Math.PI) / 180);
-      rctx.drawImage(straightCanvas, -dw / 2, -dh / 2);
-      finalCanvas = rCanvas;
-    }
-  }
+  const rotated = rotateRgbaOrthogonal(dstData, dw, dh, normRot);
+
+  const finalCanvas = document.createElement('canvas');
+  finalCanvas.width = rotated.width;
+  finalCanvas.height = rotated.height;
+  const fctx = finalCanvas.getContext('2d');
+  if (!fctx) throw new Error('Canvas 2D indisponible');
+  const finalImg = fctx.createImageData(rotated.width, rotated.height);
+  finalImg.data.set(rotated.data);
+  fctx.putImageData(finalImg, 0, 0);
 
   const quality = isHd ? 0.96 : 0.9;
   const dataUrl = finalCanvas.toDataURL('image/jpeg', quality);

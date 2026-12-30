@@ -20,9 +20,12 @@ import {
   signOutWorkspace,
 } from './utils/workspaceAuth';
 import {
+  clearDocumentsFromIdb,
   loadDocuments,
+  loadDocumentsFromIdb,
   loadTheme,
   saveDocuments,
+  saveDocumentsToIdb,
   saveTheme,
 } from './utils/storage';
 import {
@@ -58,7 +61,7 @@ import {
   inferMimeType,
   isImageFile,
 } from './utils/fileFormats';
-import { renderPerspectiveScan } from './utils/imageProcessor';
+import { decodeAndPreloadImage, renderPerspectiveScan } from './utils/imageProcessor';
 import { AccountMenuPopover, type DriveSyncStatus } from './components/AccountMenuPopover';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ScannerView } from './components/ScannerView';
@@ -152,7 +155,11 @@ function FolioScanApp() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  const idbMutationSeqRef = useRef(0);
+  const idbHydratedRef = useRef(false);
+
   const wipeLocalSessionState = useCallback(() => {
+    idbMutationSeqRef.current += 1;
     const cleanPrefs = getDefaultAiPreferences();
     starterRectifiedRef.current = true;
     lastReclusterSigRef.current = '';
@@ -167,6 +174,7 @@ function FolioScanApp() {
     } catch {
       // Ignore storage errors
     }
+    void clearDocumentsFromIdb();
     docsRef.current = [];
     themeRef.current = 'light';
     aiPrefsRef.current = cleanPrefs;
@@ -188,10 +196,33 @@ function FolioScanApp() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     saveTheme(theme);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', theme === 'dark' ? '#101012' : '#F7F6F3');
+    }
   }, [theme]);
+
+  // Hydrate full HD documents from IndexedDB on startup when not already superseded by user actions or cloud sync
+  useEffect(() => {
+    let cancelled = false;
+    const initialSeq = idbMutationSeqRef.current;
+    void loadDocumentsFromIdb().then((idbDocs) => {
+      idbHydratedRef.current = true;
+      if (cancelled || idbDocs === null) return;
+      if (idbMutationSeqRef.current !== initialSeq) return;
+      docsRef.current = idbDocs;
+      setDocs(idbDocs);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     saveDocuments(docs);
+    if (idbHydratedRef.current || docs.length > 0) {
+      void saveDocumentsToIdb(docs);
+    }
   }, [docs]);
 
   useEffect(() => {
@@ -244,6 +275,23 @@ function FolioScanApp() {
     []
   );
 
+  useEffect(() => {
+    if (!user) return;
+    idbMutationSeqRef.current += 1;
+    const prevUid = getLastSyncedAccountUid();
+    if (prevUid && prevUid !== user.uid) {
+      wipeLocalSessionState();
+    } else if (!hasLocalLibraryEdits()) {
+      const cleaned = prepareLocalDocsForAccount(docsRef.current, false);
+      if (cleaned.length !== docsRef.current.length) {
+        starterRectifiedRef.current = true;
+        docsRef.current = cleaned;
+        setDocs(cleaned);
+      }
+    }
+    setLastSyncedAccountUid(user.uid);
+  }, [user, wipeLocalSessionState]);
+
   // Hydrate full per-account state from Google Drive `FolioScan/folioscan-sync.json` upon login
   useEffect(() => {
     if (!user || !accessToken || !isOnline) return;
@@ -252,17 +300,12 @@ function FolioScanApp() {
     let cancelled = false;
     setSyncStatus('syncing');
 
-    const prevUid = getLastSyncedAccountUid();
-    if (prevUid && prevUid !== user.uid) {
-      wipeLocalSessionState();
-    }
-    setLastSyncedAccountUid(user.uid);
-
     void (async () => {
       try {
         const cloud = await loadDriveSyncState(accessToken);
         if (cancelled) return;
 
+        idbMutationSeqRef.current += 1;
         let resolvedDocs = prepareLocalDocsForAccount(docsRef.current, hasLocalLibraryEdits());
         let resolvedTheme = themeRef.current;
         let resolvedPrefs = aiPrefsRef.current;
@@ -359,6 +402,8 @@ function FolioScanApp() {
             maxEdge: 1000,
           });
           if (cancelled) break;
+          await decodeAndPreloadImage(rendered.dataUrl);
+          if (cancelled) break;
           setDocs((prev) =>
             prev.map((d) =>
               d.id === docItem.id
@@ -394,10 +439,13 @@ function FolioScanApp() {
     setAuthError(null);
     setAuthIsDomainError(false);
     try {
-      const result = await signInWithGoogleWorkspace();
+      const result = await signInWithGoogleWorkspace(
+        user && !accessToken && user.email ? { loginHint: user.email } : undefined
+      );
       if (!result) return;
 
       const prevUid = getLastSyncedAccountUid();
+      idbMutationSeqRef.current += 1;
       if (prevUid && prevUid !== result.user.uid) {
         wipeLocalSessionState();
       } else {
@@ -575,6 +623,7 @@ function FolioScanApp() {
   }, [docs, existingCategories, isOnline, showToast]);
 
   const handleSaveNewDoc = (doc: ScannedDocument) => {
+    idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     // Mount DocumentEditorModal immediately underneath ScannerView so the crossfade never flashes the home screen
     setDocs((prev) => [doc, ...prev]);
@@ -588,16 +637,19 @@ function FolioScanApp() {
   };
 
   const handleUpdateDoc = (updated: ScannedDocument) => {
+    idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
   };
 
   const handlePatchDoc = (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => {
+    idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     setDocs((prev) => prev.map((d) => (d.id === docId ? updater(d) : d)));
   };
 
   const handleDeleteDoc = (id: string) => {
+    idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     setDocs((prev) => prev.filter((d) => d.id !== id));
     setActiveDocId(null);
@@ -1005,7 +1057,6 @@ function FolioScanApp() {
                       <img
                         src={cover}
                         alt={doc.title}
-                        loading="lazy"
                         decoding="async"
                         className="w-full h-full object-cover group-hover:scale-[1.035] transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]"
                       />

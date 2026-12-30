@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyEdgeAwareTextCrispen,
   applyHomography,
+  buildCenterRotationInverseHomography,
   clampOcrAngle,
   computeBlockRectPercent,
   computeCalibratedOcrMetrics,
@@ -16,6 +18,7 @@ import {
   hasInlineBoldMarkers,
   isSafeHttpUrl,
   mimeToShortLabel,
+  multiplyHomographies3x3,
   normalizeCategoryTag,
   normalizeFlatbedPixel,
   orderQuadPoints,
@@ -23,6 +26,8 @@ import {
   resolveBlockTypography,
   resolveConsensusTextAngle,
   rotateNormalizedBox,
+  rotateRgbaOrthogonal,
+  sampleBicubicPixel,
   sanitizeFilename,
   stripBoldMarkers,
 } from './scannerMath';
@@ -377,4 +382,119 @@ test('parseInlineBoldRuns and stripBoldMarkers preserve word-level bold runs acc
     { text: 'Plain line', bold: true },
   ]);
 });
+
+test('multiplyHomographies3x3 & buildCenterRotationInverseHomography compose without drift', () => {
+  const dst = [
+    { x: 0, y: 0 },
+    { x: 200, y: 0 },
+    { x: 200, y: 300 },
+    { x: 0, y: 300 },
+  ] as const;
+  const src = [
+    { x: 20, y: 15 },
+    { x: 225, y: 20 },
+    { x: 230, y: 315 },
+    { x: 15, y: 310 },
+  ] as const;
+  const hBase = computeHomography([...dst], [...src]);
+  assert.ok(hBase !== null);
+
+  const rotH = buildCenterRotationInverseHomography(200, 300, 0, 1);
+  const composedIdentity = multiplyHomographies3x3(hBase!, rotH);
+  dst.forEach((p, idx) => {
+    const m = applyHomography(composedIdentity, p.x, p.y);
+    assert.ok(Math.abs(m.x - src[idx].x) < 1e-4);
+    assert.ok(Math.abs(m.y - src[idx].y) < 1e-4);
+  });
+
+  // 90 deg rotation test at canvas center: center stays pinned, offsets rotate cleanly
+  const rot90 = buildCenterRotationInverseHomography(200, 200, 90, 1);
+  const ctr = applyHomography(rot90, 100, 100);
+  assert.ok(Math.abs(ctr.x - 100) < 1e-5 && Math.abs(ctr.y - 100) < 1e-5);
+  const pt = applyHomography(rot90, 150, 100);
+  assert.ok(Math.abs(pt.x - 100) < 1e-5 && Math.abs(pt.y - 150) < 1e-5);
+});
+
+test('sampleBicubicPixel preserves high-contrast edges without overshoot ringing halos', () => {
+  const w = 8;
+  const h = 8;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < 4; x++) {
+      const i = (y * w + x) * 4;
+      rgba[i] = 20;
+      rgba[i + 1] = 20;
+      rgba[i + 2] = 20;
+    }
+  }
+  const [r, g, b] = sampleBicubicPixel(rgba, w, h, 3.5, 4.0);
+  assert.ok(r >= 20 && r <= 255);
+  assert.ok(g >= 20 && g <= 255);
+  assert.ok(b >= 20 && b <= 255);
+
+  const [wr, wg, wb] = sampleBicubicPixel(rgba, w, h, 6.25, 4.25);
+  assert.equal(wr, 255);
+  assert.equal(wg, 255);
+  assert.equal(wb, 255);
+});
+
+test('applyEdgeAwareTextCrispen leaves flat white paper at #FFFFFF while crispening text edges', () => {
+  const w = 12;
+  const h = 12;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+  // Draw soft anti-aliased glyph column at x=5..6
+  for (let y = 3; y <= 8; y++) {
+    const grayIdx = (y * w + 5) * 4;
+    rgba[grayIdx] = 160;
+    rgba[grayIdx + 1] = 160;
+    rgba[grayIdx + 2] = 160;
+    const darkIdx = (y * w + 6) * 4;
+    rgba[darkIdx] = 30;
+    rgba[darkIdx + 1] = 30;
+    rgba[darkIdx + 2] = 30;
+  }
+  applyEdgeAwareTextCrispen(rgba, w, h, 0.72);
+
+  // Far background pure white paper stays spotless 255,255,255
+  const bgIdx = (2 * w + 2) * 4;
+  assert.equal(rgba[bgIdx], 255);
+  assert.equal(rgba[bgIdx + 1], 255);
+  assert.equal(rgba[bgIdx + 2], 255);
+
+  // Dark edge pixel crisps deeper dark instead of blurring lighter
+  const edgeDarkIdx = (5 * w + 6) * 4;
+  assert.ok(rgba[edgeDarkIdx] < 30, `expected crisper dark ink < 30, got ${rgba[edgeDarkIdx]}`);
+});
+
+test('rotateRgbaOrthogonal performs lossless 90/180/270 rotations with exact pixel fidelity', () => {
+  // 2x3 image with unique TL pixel (red) and BR pixel (blue)
+  const w = 2;
+  const h = 3;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+  rgba[0] = 220;
+  rgba[1] = 10;
+  rgba[2] = 10;
+  const last = (w * h - 1) * 4;
+  rgba[last] = 10;
+  rgba[last + 1] = 20;
+  rgba[last + 2] = 230;
+
+  const r90 = rotateRgbaOrthogonal(rgba, w, h, 90);
+  assert.equal(r90.width, 3);
+  assert.equal(r90.height, 2);
+  // Original TL (0,0) moves to TR (dstX=h-1-0=2, dstY=0) -> idx = 2*4
+  assert.equal(r90.data[2 * 4], 220);
+
+  const r180 = rotateRgbaOrthogonal(rgba, w, h, 180);
+  assert.equal(r180.width, 2);
+  assert.equal(r180.height, 3);
+  // Original BR moves to TL
+  assert.equal(r180.data[2], 230);
+
+  const r270 = rotateRgbaOrthogonal(r90.data, r90.width, r90.height, 270);
+  assert.equal(r270.width, w);
+  assert.equal(r270.height, h);
+  assert.deepEqual(r270.data, rgba);
+});
+
 

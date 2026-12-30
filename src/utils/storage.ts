@@ -290,25 +290,120 @@ MODE: CARTE`,
   ];
 }
 
+const IDB_DB_NAME = 'folioscan_db_v1';
+const IDB_STORE_NAME = 'library';
+const IDB_DOCS_KEY = 'docs';
+
+export function normalizeStoredDocuments(parsed: unknown): ScannedDocument[] {
+  if (!Array.isArray(parsed)) return [];
+  return (parsed as ScannedDocument[]).map((doc) => ({
+    ...doc,
+    category:
+      typeof doc.category === 'string' && doc.category.trim() ? doc.category.trim() : 'Autre',
+    pages: Array.isArray(doc.pages)
+      ? doc.pages.map((p) => ({
+          ...p,
+          rawDataUrl: LEGACY_SAMPLE_URL_MAP[p.rawDataUrl] || p.rawDataUrl,
+          processedDataUrl: LEGACY_SAMPLE_URL_MAP[p.processedDataUrl] || p.processedDataUrl,
+          look: p.look === 'bw' ? 'bw' : 'auto',
+        }))
+      : [],
+  }));
+}
+
+function openLibraryDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+          db.createObjectStore(IDB_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function loadDocumentsFromIdb(): Promise<ScannedDocument[] | null> {
+  const db = await openLibraryDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, 'readonly');
+      const store = tx.objectStore(IDB_STORE_NAME);
+      const req = store.get(IDB_DOCS_KEY);
+      req.onsuccess = () => {
+        db.close();
+        if (req.result === undefined || req.result === null) {
+          resolve(null);
+          return;
+        }
+        resolve(normalizeStoredDocuments(req.result));
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(null);
+    }
+  });
+}
+
+export async function saveDocumentsToIdb(docs: ScannedDocument[]): Promise<boolean> {
+  const db = await openLibraryDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(IDB_STORE_NAME);
+      store.put(docs, IDB_DOCS_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(false);
+    }
+  });
+}
+
+export async function clearDocumentsFromIdb(): Promise<void> {
+  await saveDocumentsToIdb([]);
+}
+
 export function loadDocuments(): ScannedDocument[] {
   try {
     const raw = localStorage.getItem(DOCS_KEY);
     if (!raw) return createInitialDocuments();
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return createInitialDocuments();
-    return (parsed as ScannedDocument[]).map((doc) => ({
-      ...doc,
-      category:
-        typeof doc.category === 'string' && doc.category.trim() ? doc.category.trim() : 'Autre',
-      pages: Array.isArray(doc.pages)
-        ? doc.pages.map((p) => ({
-            ...p,
-            rawDataUrl: LEGACY_SAMPLE_URL_MAP[p.rawDataUrl] || p.rawDataUrl,
-            processedDataUrl: LEGACY_SAMPLE_URL_MAP[p.processedDataUrl] || p.processedDataUrl,
-            look: p.look === 'bw' ? 'bw' : 'auto',
-          }))
-        : [],
-    }));
+    return normalizeStoredDocuments(parsed);
   } catch {
     return createInitialDocuments();
   }
@@ -319,10 +414,19 @@ export function saveDocuments(docs: ScannedDocument[]): boolean {
     localStorage.setItem(DOCS_KEY, JSON.stringify(docs));
     return true;
   } catch {
+    // Mobile Safari / Chrome enforce a ~5 MB localStorage cap; strip heavy raw backups
+    // from localStorage while IndexedDB retains full raw+processed HD buffers.
     try {
       const compact = docs.map((d) => ({
         ...d,
         originalBase64: undefined,
+        pages: d.pages.map((p) => ({
+          ...p,
+          rawDataUrl:
+            p.rawDataUrl && p.rawDataUrl.length > 180_000
+              ? p.processedDataUrl || p.rawDataUrl
+              : p.rawDataUrl,
+        })),
       }));
       localStorage.setItem(DOCS_KEY, JSON.stringify(compact));
       return true;

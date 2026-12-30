@@ -6,10 +6,13 @@ import {
   ChevronLeft,
   ChevronRight,
   Crop,
+  Flashlight,
   ImagePlus,
   Loader2,
   Plus,
+  RefreshCw,
   RotateCw,
+  SwitchCamera,
   Trash2,
   X,
 } from 'lucide-react';
@@ -85,21 +88,6 @@ function quadToPointsAttr(quad: Quad): string {
   return quad.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ');
 }
 
-function measureImageAspect(src: string): Promise<number> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-        resolve(img.naturalWidth / img.naturalHeight);
-      } else {
-        resolve(3 / 4);
-      }
-    };
-    img.onerror = () => resolve(3 / 4);
-    img.src = src;
-  });
-}
-
 export const ScannerView: React.FC<ScannerViewProps> = ({
   onClose,
   onSaveDocument,
@@ -127,8 +115,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [stage, setStage] = useState<Stage>(initialFiles.length > 0 ? 'processing' : 'capture');
   const [cameraState, setCameraState] = useState<'loading' | 'live' | 'unavailable'>('loading');
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [cameraAttempt, setCameraAttempt] = useState(0);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [capturingShot, setCapturingShot] = useState(false);
   const [sampleIdx, setSampleIdx] = useState(0);
-  const [mediaAspect, setMediaAspect] = useState<number>(3 / 4);
 
   // Live auto-detection quad state
   const [liveQuad, setLiveQuad] = useState<Quad>(DEFAULT_QUAD);
@@ -163,7 +155,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   // Manual corner adjustment state
   const [adjustQuad, setAdjustQuad] = useState<Quad>(DEFAULT_QUAD);
-  const [adjustAspect, setAdjustAspect] = useState<number>(3 / 4);
   const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
   const adjustContainerRef = useRef<HTMLDivElement>(null);
 
@@ -171,6 +162,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const detectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const nativeCameraInputRef = useRef<HTMLInputElement>(null);
 
   const activeSample = SAMPLE_SCAN_SOURCES[sampleIdx];
   const activePage = pages[activeIdx] ?? null;
@@ -180,6 +172,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setTorchOn(false);
+    setTorchSupported(false);
   }, []);
 
   // Fast background OCR layout extraction (with rotation angleDeg) — never blocks UI
@@ -188,7 +185,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       if (!isOnline) return;
       setOcrStatus('running');
       try {
-        const { base64 } = await toJpegDataUrl(processedDataUrl, 1280);
+        const { base64 } = await toJpegDataUrl(processedDataUrl, 1800);
         const data = await postAiJson<{
           result?: {
             title?: string;
@@ -302,7 +299,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setStage('processing');
 
       const builtPages: ScanPage[] = [];
-      let lastAspect = 3 / 4;
 
       try {
         for (let i = 0; i < items.length; i++) {
@@ -310,18 +306,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           setBatchProgress({ current: i + 1, total: items.length });
           setProcessingPreview(item.sourceUrl);
 
-          const [rendered, aspect] = await Promise.all([
-            renderPerspectiveScan({
-              sourceUrl: item.sourceUrl,
-              quad: item.quad,
-              look: item.look,
-              rotation: 0,
-              maxEdge: 2200,
-            }),
-            measureImageAspect(item.sourceUrl),
-          ]);
+          const rendered = await renderPerspectiveScan({
+            sourceUrl: item.sourceUrl,
+            quad: item.quad,
+            look: item.look,
+            rotation: 0,
+            maxEdge: 2100,
+          });
           await decodeAndPreloadImage(rendered.dataUrl);
-          lastAspect = aspect;
 
           builtPages.push({
             id: `pg-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
@@ -338,7 +330,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           });
         }
 
-        setAdjustAspect(lastAspect);
         setBatchProgress(null);
 
         const hadPagesBefore = pagesCountRef.current > 0;
@@ -348,11 +339,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           return next;
         });
 
-        // Kick off OCR on the primary page (and subsequent pages sequentially in background)
-        const ocrTarget = hadPagesBefore ? builtPages[builtPages.length - 1] : builtPages[0];
-        if (ocrTarget) {
-          void runBackgroundOcr(ocrTarget.id, ocrTarget.processedDataUrl);
-        }
+        // Kick off OCR sequentially across all newly added pages in background
+        void (async () => {
+          const orderedTargets = hadPagesBefore
+            ? [builtPages[builtPages.length - 1], ...builtPages.slice(0, -1)]
+            : builtPages;
+          for (const target of orderedTargets) {
+            if (target) {
+              await runBackgroundOcr(target.id, target.processedDataUrl);
+            }
+          }
+        })();
         setStage('review');
       } catch (err) {
         setBatchProgress(null);
@@ -383,19 +380,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setStage('processing');
 
       try {
-        const [rendered, aspect] = await Promise.all([
-          renderPerspectiveScan({
-            sourceUrl,
-            quad: initialQuad,
-            look: initialLook,
-            rotation: 0,
-            maxEdge: 2200,
-          }),
-          measureImageAspect(sourceUrl),
-        ]);
+        const rendered = await renderPerspectiveScan({
+          sourceUrl,
+          quad: initialQuad,
+          look: initialLook,
+          rotation: 0,
+          maxEdge: 2100,
+        });
 
         await decodeAndPreloadImage(rendered.dataUrl);
-        setAdjustAspect(aspect);
         setProcessedRevealUrl(rendered.dataUrl);
         const pageId = `pg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const newPage: ScanPage = {
@@ -424,7 +417,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         setStage('capture');
       }
     },
-    [finalizeRevealIntoReview, runBackgroundOcr, runFastBatchPipeline]
+    [appendMode, finalizeRevealIntoReview, runBackgroundOcr, runFastBatchPipeline]
   );
 
   // Unified single or multi-image file importer
@@ -502,7 +495,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
   }, [initialFiles, processImageFiles]);
 
-  // Open camera whenever entering capture stage
+  // Open camera whenever entering capture stage — always keep <video> mounted until permanently unavailable
   useEffect(() => {
     if (stage !== 'capture') {
       stopCamera();
@@ -512,77 +505,164 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     let cancelled = false;
     setCameraState('loading');
     setCameraError(null);
+    setTorchOn(false);
+    setTorchSupported(false);
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraState('unavailable');
+      setCameraError('Caméra directe non supportée par ce navigateur. Utilisez Photo ou Importer.');
       return;
     }
 
-    navigator.mediaDevices
-      .getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1440 },
-        },
-        audio: false,
-      })
-      .then((stream) => {
-        if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
+    const acquireStream = async () => {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 2560 },
+            height: { ideal: 1920 },
+          },
+          audio: false,
+        });
+      } catch {
+        // Fallback with looser video constraints for older Android/iOS WebViews
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facingMode } },
+          audio: false,
+        });
+      }
+
+      if (cancelled) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      streamRef.current = stream;
+
+      // Inspect track capabilities for torch toggle & continuous autofocus
+      const track = stream.getVideoTracks()[0];
+      if (track && typeof track.getCapabilities === 'function') {
+        try {
+          const caps = track.getCapabilities() as MediaTrackCapabilities & {
+            torch?: boolean;
+            focusMode?: string[];
+          };
+          setTorchSupported(Boolean(caps.torch));
+          if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+            void track
+              .applyConstraints({
+                advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+              })
+              .catch(() => {});
+          }
+        } catch {
+          // Ignore unsupported constraints
         }
-        streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => {});
+      }
+
+      const attachToVideo = async (): Promise<void> => {
+        const video = videoRef.current;
+        if (!video) return;
+        if (video.srcObject !== stream) {
+          video.srcObject = stream;
         }
+        await new Promise<void>((resolve) => {
+          if (video.readyState >= 1 && video.videoWidth > 0) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            video.removeEventListener('loadedmetadata', finish);
+            video.removeEventListener('canplay', finish);
+            resolve();
+          };
+          video.addEventListener('loadedmetadata', finish);
+          video.addEventListener('canplay', finish);
+          window.setTimeout(finish, 2600);
+        });
+        await video.play().catch(() => {});
+      };
+
+      await attachToVideo();
+      if (!cancelled) {
         setCameraState('live');
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setCameraState('unavailable');
-          setCameraError('Aperçu démo — cliquez OK ou importez une photo');
-        }
-      });
+      }
+    };
+
+    acquireStream().catch(() => {
+      if (!cancelled) {
+        stopCamera();
+        setCameraState('unavailable');
+        setCameraError('Caméra bloquée ou indisponible — utilisez Photo, Importer ou un exemple.');
+      }
+    });
 
     return () => {
       cancelled = true;
       stopCamera();
     };
-  }, [stage, stopCamera]);
+  }, [stage, facingMode, cameraAttempt, stopCamera]);
 
-  // Run live auto-crop quadrilateral detection on video stream
+  // Safety re-sync in case React re-mounted the <video> node after stream acquisition
+  useEffect(() => {
+    if (stage !== 'capture' || cameraState === 'unavailable') return;
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (video && stream && video.srcObject !== stream) {
+      video.srcObject = stream;
+      video.play().catch(() => {});
+    }
+  }, [stage, cameraState]);
+
+  const handleToggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: next } as MediaTrackConstraintSet],
+      });
+      setTorchOn(next);
+    } catch {
+      setStatusError('Le flash n’est pas contrôlable sur cet appareil.');
+    }
+  };
+
+  // Run proportional live auto-crop quadrilateral detection on active video stream
   useEffect(() => {
     if (stage !== 'capture' || cameraState !== 'live') return;
     const canvas = detectCanvasRef.current || document.createElement('canvas');
     detectCanvasRef.current = canvas;
-    canvas.width = 160;
-    canvas.height = 120;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
 
     const id = window.setInterval(() => {
       const video = videoRef.current;
-      if (!video || video.readyState < 2 || !video.videoWidth) return;
-      const ratio = video.videoWidth / video.videoHeight;
-      if (Math.abs(ratio - mediaAspect) > 0.05) {
-        setMediaAspect(ratio);
+      if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+      const detectW = 240;
+      const detectH = Math.max(120, Math.round((video.videoHeight / video.videoWidth) * detectW));
+      if (canvas.width !== detectW || canvas.height !== detectH) {
+        canvas.width = detectW;
+        canvas.height = detectH;
       }
-      ctx.drawImage(video, 0, 0, 160, 120);
-      const data = ctx.getImageData(0, 0, 160, 120).data;
-      const result = detectDocumentQuad(data, 160, 120);
+      ctx.drawImage(video, 0, 0, detectW, detectH);
+      const data = ctx.getImageData(0, 0, detectW, detectH).data;
+      const result = detectDocumentQuad(data, detectW, detectH);
       const smoothed =
         result.confidence >= 0.34
-          ? lerpQuad(liveQuadRef.current, result.quad, 0.28)
+          ? lerpQuad(liveQuadRef.current, result.quad, 0.3)
           : lerpQuad(liveQuadRef.current, DEFAULT_QUAD, 0.14);
       liveQuadRef.current = smoothed;
       setLiveQuad(smoothed);
       setConfidence(result.confidence);
-    }, 140);
+    }, 160);
 
     return () => window.clearInterval(id);
-  }, [stage, cameraState, mediaAspect]);
+  }, [stage, cameraState]);
 
   useEffect(() => {
     if (stage !== 'capture' || cameraState !== 'unavailable') return;
@@ -591,22 +671,75 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setConfidence(0.92);
   }, [stage, cameraState, activeSample]);
 
-  const handleCapture = async () => {
-    sourceTypeRef.current = 'scan';
-    if (cameraState === 'live' && videoRef.current && videoRef.current.videoWidth > 0) {
-      const video = videoRef.current;
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.drawImage(video, 0, 0);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-      const quad = confidence >= 0.34 ? liveQuadRef.current : FULL_FRAME_QUAD;
-      await runAutoPipeline(dataUrl, quad, 'auto');
-    } else {
-      await runAutoPipeline(activeSample.imageUrl, activeSample.quad, 'auto');
+  const captureFromVideoElement = async (): Promise<string | null> => {
+    const stream = streamRef.current;
+    const track = stream?.getVideoTracks()[0];
+
+    // Prefer full-sensor hardware ImageCapture when available (Android Chrome / modern browsers)
+    const ImageCaptureCtor = (
+      window as unknown as {
+        ImageCapture?: new (track: MediaStreamTrack) => { takePhoto: () => Promise<Blob> };
+      }
+    ).ImageCapture;
+
+    if (track && ImageCaptureCtor) {
+      try {
+        const ic = new ImageCaptureCtor(track);
+        const photoBlob = await ic.takePhoto();
+        if (photoBlob && photoBlob.size > 1024) {
+          const dataUrl = await decodeImageFileToDataUrl(
+            new File([photoBlob], 'capture.jpg', { type: photoBlob.type || 'image/jpeg' }),
+            3200
+          );
+          return dataUrl;
+        }
+      } catch {
+        // Fall through smoothly to high-res canvas video capture
+      }
     }
+
+    const video = videoRef.current;
+    if (!video || video.videoWidth < 64 || video.videoHeight < 64) {
+      return null;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.96);
+  };
+
+  const handleCapture = async () => {
+    if (capturingShot) return;
+    sourceTypeRef.current = 'scan';
+
+    // NEVER substitute demo sample image when camera is initializing or active
+    if (cameraState === 'loading') {
+      setStatusError('Patientez 1 seconde pendant l’activation de la caméra ou utilisez « Photo ».');
+      return;
+    }
+
+    if (cameraState === 'live') {
+      setCapturingShot(true);
+      setStatusError(null);
+      try {
+        const dataUrl = await captureFromVideoElement();
+        if (!dataUrl) {
+          setStatusError('Flux vidéo non prêt — essayez de réactiver la caméra ou utilisez « Photo ».');
+          return;
+        }
+        const quad = confidence >= 0.34 ? liveQuadRef.current : FULL_FRAME_QUAD;
+        await runAutoPipeline(dataUrl, quad, 'auto');
+      } finally {
+        setCapturingShot(false);
+      }
+      return;
+    }
+
+    // Explicit demo fallback ONLY when hardware camera is genuinely unavailable
+    await runAutoPipeline(activeSample.imageUrl, activeSample.quad, 'auto');
   };
 
   const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -629,7 +762,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         quad: nextQuad,
         look: nextLook,
         rotation: nextRot,
-        maxEdge: 2200,
+        maxEdge: 2100,
       });
       await decodeAndPreloadImage(rendered.dataUrl);
       setPages((prev) =>
@@ -660,10 +793,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
   };
 
-  const openAdjust = async () => {
+  const openAdjust = () => {
     if (!activePage) return;
-    const aspect = await measureImageAspect(activePage.rawDataUrl);
-    setAdjustAspect(aspect);
     setAdjustQuad(activePage.quad);
     setStage('adjust');
   };
@@ -815,6 +946,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         className="hidden"
         onChange={handleFilePick}
       />
+      <input
+        ref={nativeCameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={handleFilePick}
+      />
 
       {/* Minimal Top Bar (smoothly hidden during choreographed processing sequence, glides in on review) */}
       <motion.div
@@ -838,7 +977,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
         <div className="text-sm font-medium tracking-tight text-white/95">
           {stage === 'capture' &&
-            (appendMode
+            (cameraState === 'loading'
+              ? 'Activation de la caméra…'
+              : appendMode
               ? `Ajouter une page${pages.length > 0 ? ` (${pages.length} prête${pages.length > 1 ? 's' : ''})` : ''}`
               : pages.length > 0
               ? `Ajout rapide · Page ${pages.length + 1}`
@@ -856,7 +997,30 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               : 'Vérifier & ajuster')}
         </div>
 
-        <div className="min-w-[44px] flex justify-end" aria-hidden="true" />
+        <div className="min-w-[44px] flex items-center justify-end gap-1.5">
+          {stage === 'capture' && cameraState === 'live' && torchSupported && (
+            <button
+              type="button"
+              onClick={() => void handleToggleTorch()}
+              aria-label={torchOn ? 'Éteindre le flash' : 'Allumer le flash'}
+              className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full transition cursor-pointer ${
+                torchOn ? 'bg-[#F59E0B] text-black' : 'bg-white/10 hover:bg-white/20 text-white'
+              }`}
+            >
+              <Flashlight className="w-4 h-4" />
+            </button>
+          )}
+          {stage === 'capture' && cameraState === 'live' && (
+            <button
+              type="button"
+              onClick={() => setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
+              aria-label="Changer de caméra"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 text-white transition cursor-pointer"
+            >
+              <SwitchCamera className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </motion.div>
 
       {/* Main Focused Stage */}
@@ -869,81 +1033,105 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.96 }}
               transition={{ duration: 0.22 }}
-              className="relative max-h-full max-w-full flex items-center justify-center"
+              className="relative w-full h-full flex items-center justify-center"
             >
-              <div
-                style={{ aspectRatio: String(mediaAspect) }}
-                className="relative h-full max-h-[calc(100vh-14.5rem)] max-w-full rounded-3xl overflow-hidden bg-[#161618] border border-white/12 shadow-2xl"
-              >
-                {cameraState === 'live' ? (
-                  <video
-                    ref={videoRef}
-                    playsInline
-                    muted
-                    autoPlay
-                    className="w-full h-full object-fill"
-                  />
+              <div className="relative inline-flex items-center justify-center max-w-full max-h-[calc(100dvh-14.5rem)] rounded-3xl overflow-hidden bg-[#161618] border border-white/12 shadow-2xl">
+                {cameraState !== 'unavailable' ? (
+                  <>
+                    <video
+                      ref={videoRef}
+                      playsInline
+                      muted
+                      autoPlay
+                      data-testid="scanner-live-video"
+                      className={`block w-auto h-auto max-w-full max-h-[calc(100dvh-14.5rem)] object-contain transition-opacity duration-200 ${
+                        cameraState === 'live' ? 'opacity-100' : 'opacity-0'
+                      }`}
+                    />
+                    {cameraState === 'loading' && (
+                      <div className="absolute inset-0 min-w-[260px] min-h-[340px] flex flex-col items-center justify-center gap-3 px-6 text-center bg-[#161618]">
+                        <Loader2 className="w-7 h-7 animate-spin text-[#D94126]" />
+                        <p className="text-xs font-medium text-white/85">
+                          Ouverture de l’appareil photo…
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => nativeCameraInputRef.current?.click()}
+                          className="mt-1 h-9 px-3.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>Utiliser l’appareil photo natif</span>
+                        </button>
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <img
                     src={activeSample.imageUrl}
                     alt={activeSample.title}
-                    onLoad={(e) => {
-                      const img = e.currentTarget;
-                      if (img.naturalWidth && img.naturalHeight) {
-                        setMediaAspect(img.naturalWidth / img.naturalHeight);
-                      }
-                    }}
-                    className="w-full h-full object-fill"
+                    className="block w-auto h-auto max-w-full max-h-[calc(100dvh-14.5rem)] object-contain"
                   />
                 )}
 
-                <svg
-                  viewBox="0 0 100 100"
-                  preserveAspectRatio="none"
-                  className="absolute inset-0 w-full h-full pointer-events-none"
-                  aria-hidden="true"
-                >
-                  <defs>
-                    <mask id="scan-cutout-mask">
-                      <rect width="100" height="100" fill="white" />
-                      <polygon points={quadToPointsAttr(liveQuad)} fill="black" />
-                    </mask>
-                  </defs>
-                  <rect
-                    width="100"
-                    height="100"
-                    fill="rgba(0,0,0,0.42)"
-                    mask="url(#scan-cutout-mask)"
-                  />
-                  <polygon
-                    points={quadToPointsAttr(liveQuad)}
-                    fill={isLocked ? 'rgba(16,185,129,0.08)' : 'rgba(224,90,62,0.10)'}
-                    stroke={strokeColor}
-                    strokeWidth="0.65"
-                    vectorEffect="non-scaling-stroke"
-                    style={{ transition: 'stroke 220ms ease, fill 220ms ease' }}
-                  />
-                  {liveQuad.map((p, idx) => (
-                    <circle
-                      key={idx}
-                      cx={p.x * 100}
-                      cy={p.y * 100}
-                      r="1.7"
-                      fill={strokeColor}
-                      stroke="#FFFFFF"
-                      strokeWidth="0.5"
+                {cameraState !== 'loading' && (
+                  <svg
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    className="absolute inset-0 w-full h-full pointer-events-none"
+                    aria-hidden="true"
+                  >
+                    <defs>
+                      <mask id="scan-cutout-mask">
+                        <rect width="100" height="100" fill="white" />
+                        <polygon points={quadToPointsAttr(liveQuad)} fill="black" />
+                      </mask>
+                    </defs>
+                    <rect
+                      width="100"
+                      height="100"
+                      fill="rgba(0,0,0,0.42)"
+                      mask="url(#scan-cutout-mask)"
                     />
-                  ))}
-                </svg>
+                    <polygon
+                      points={quadToPointsAttr(liveQuad)}
+                      fill={isLocked ? 'rgba(16,185,129,0.08)' : 'rgba(224,90,62,0.10)'}
+                      stroke={strokeColor}
+                      strokeWidth="0.65"
+                      vectorEffect="non-scaling-stroke"
+                      style={{ transition: 'stroke 220ms ease, fill 220ms ease' }}
+                    />
+                    {liveQuad.map((p, idx) => (
+                      <circle
+                        key={idx}
+                        cx={p.x * 100}
+                        cy={p.y * 100}
+                        r="1.7"
+                        fill={strokeColor}
+                        stroke="#FFFFFF"
+                        strokeWidth="0.5"
+                      />
+                    ))}
+                  </svg>
+                )}
 
                 {cameraState === 'unavailable' && (
-                  <div className="absolute top-3 left-1/2 -translate-x-1/2 max-w-[92%] rounded-full bg-black/65 backdrop-blur-md px-3.5 py-1 text-[11px] text-white/90 text-center whitespace-nowrap">
-                    {cameraError || 'Aperçu de détection automatique'}
+                  <div className="absolute top-3 inset-x-3 flex flex-wrap items-center justify-center gap-1.5">
+                    <div className="max-w-full rounded-full bg-black/70 backdrop-blur-md px-3 py-1 text-[11px] text-white/90 text-center truncate">
+                      {cameraError || 'Aperçu exemple'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCameraAttempt((n) => n + 1)}
+                      className="rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md px-2.5 py-1 text-[11px] font-medium text-white inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Réessayer</span>
+                    </button>
                   </div>
                 )}
 
                 {statusError && (
-                  <div className="absolute bottom-3 left-3 right-3 rounded-xl bg-[#991B1B]/95 px-4 py-2.5 text-xs text-white text-center">
+                  <div className="absolute bottom-3 left-3 right-3 rounded-xl bg-[#991B1B]/95 px-4 py-2.5 text-xs text-white text-center shadow-lg">
                     {statusError}
                   </div>
                 )}
@@ -957,56 +1145,68 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               initial={{ opacity: 0, scale: 0.97 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0 }}
-              ref={adjustContainerRef}
-              style={{ aspectRatio: String(adjustAspect) }}
-              className="relative h-full max-h-[calc(100vh-12rem)] max-w-full rounded-2xl overflow-hidden bg-[#161618] touch-none shadow-2xl"
+              className="relative w-full h-full flex items-center justify-center"
             >
-              <img
-                src={activePage.rawDataUrl}
-                alt="Ajuster les bords"
-                className="w-full h-full object-fill pointer-events-none"
-              />
-              <svg
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                className="absolute inset-0 w-full h-full pointer-events-none"
+              <div
+                ref={adjustContainerRef}
+                className="relative inline-flex items-center justify-center max-w-full max-h-[calc(100dvh-12rem)] rounded-2xl overflow-hidden bg-[#161618] touch-none shadow-2xl"
               >
-                <defs>
-                  <mask id="adjust-cutout-mask">
-                    <rect width="100" height="100" fill="white" />
-                    <polygon points={quadToPointsAttr(adjustQuad)} fill="black" />
-                  </mask>
-                </defs>
-                <rect
-                  width="100"
-                  height="100"
-                  fill="rgba(0,0,0,0.45)"
-                  mask="url(#adjust-cutout-mask)"
+                <img
+                  src={activePage.rawDataUrl}
+                  alt="Ajuster les bords"
+                  className="block w-auto h-auto max-w-full max-h-[calc(100dvh-12rem)] object-contain pointer-events-none select-none"
                 />
-                <polygon
-                  points={quadToPointsAttr(adjustQuad)}
-                  fill="rgba(217,65,38,0.12)"
-                  stroke="#E05A3E"
-                  strokeWidth="0.8"
-                  vectorEffect="non-scaling-stroke"
-                />
-              </svg>
-              {adjustQuad.map((p, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  aria-label={`Déplacer le coin ${idx + 1}`}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    (e.currentTarget as HTMLButtonElement).setPointerCapture(e.pointerId);
-                    setDraggingCorner(idx);
-                  }}
-                  style={{ left: `${p.x * 100}%`, top: `${p.y * 100}%` }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 w-11 h-11 rounded-full flex items-center justify-center cursor-grab active:cursor-grabbing"
+                <svg
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  className="absolute inset-0 w-full h-full pointer-events-none"
                 >
-                  <span className="w-5 h-5 rounded-full bg-[#D94126] border-2 border-white shadow-lg ring-4 ring-[#D94126]/25" />
-                </button>
-              ))}
+                  <defs>
+                    <mask id="adjust-cutout-mask">
+                      <rect width="100" height="100" fill="white" />
+                      <polygon points={quadToPointsAttr(adjustQuad)} fill="black" />
+                    </mask>
+                  </defs>
+                  <rect
+                    width="100"
+                    height="100"
+                    fill="rgba(0,0,0,0.45)"
+                    mask="url(#adjust-cutout-mask)"
+                  />
+                  <polygon
+                    points={quadToPointsAttr(adjustQuad)}
+                    fill="rgba(217,65,38,0.12)"
+                    stroke="#E05A3E"
+                    strokeWidth="0.8"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </svg>
+                {adjustQuad.map((p, idx) => {
+                  const isDragging = draggingCorner === idx;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      aria-label={`Déplacer le coin ${idx + 1}`}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        (e.currentTarget as HTMLButtonElement).setPointerCapture(e.pointerId);
+                        setDraggingCorner(idx);
+                      }}
+                      style={{ left: `${p.x * 100}%`, top: `${p.y * 100}%` }}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 w-12 h-12 rounded-full flex items-center justify-center cursor-grab active:cursor-grabbing"
+                    >
+                      <span
+                        className={`rounded-full border-2 border-white shadow-lg transition-transform ${
+                          isDragging
+                            ? 'w-7 h-7 bg-[#E05A3E] ring-8 ring-[#E05A3E]/30 scale-110'
+                            : 'w-5 h-5 bg-[#D94126] ring-4 ring-[#D94126]/25'
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
             </motion.div>
           )}
 
@@ -1161,27 +1361,41 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="Importer une photo"
-                className="min-h-[48px] min-w-[48px] flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition cursor-pointer"
+                className="min-h-[48px] min-w-[48px] px-3 flex flex-col items-center justify-center gap-0.5 rounded-2xl bg-white/10 hover:bg-white/20 transition cursor-pointer"
               >
                 <ImagePlus className="w-5 h-5" />
+                <span className="text-[10px] text-white/75">Galerie</span>
               </button>
 
               <motion.button
                 type="button"
                 whileTap={{ scale: 0.91 }}
                 whileHover={{ scale: 1.04 }}
-                onClick={handleCapture}
+                onClick={() => void handleCapture()}
+                disabled={capturingShot || cameraState === 'loading'}
+                data-testid="scanner-shutter-button"
                 aria-label="Capturer et recadrer automatiquement"
-                className="w-[74px] h-[74px] rounded-full border-4 border-white flex items-center justify-center bg-[#D94126] hover:bg-[#E04D33] shadow-[0_0_36px_rgba(217,65,38,0.5)] cursor-pointer transition"
+                className="w-[74px] h-[74px] rounded-full border-4 border-white flex items-center justify-center bg-[#D94126] hover:bg-[#E04D33] shadow-[0_0_36px_rgba(217,65,38,0.5)] cursor-pointer transition disabled:opacity-55"
               >
-                {cameraState === 'live' ? (
+                {capturingShot || cameraState === 'loading' ? (
+                  <Loader2 className="w-6 h-6 text-white animate-spin" />
+                ) : cameraState === 'live' ? (
                   <Camera className="w-7 h-7 text-white" />
                 ) : (
-                  <span className="text-base font-semibold tracking-tight text-white">OK</span>
+                  <span className="text-sm font-semibold tracking-tight text-white">Démo</span>
                 )}
               </motion.button>
 
-              <div className="min-w-[48px] text-right">
+              <div className="min-w-[48px] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => nativeCameraInputRef.current?.click()}
+                  aria-label="Appareil photo natif"
+                  className="min-h-[48px] min-w-[48px] px-3 flex flex-col items-center justify-center gap-0.5 rounded-2xl bg-white/10 hover:bg-white/20 transition cursor-pointer"
+                >
+                  <Camera className="w-5 h-5" />
+                  <span className="text-[10px] text-white/75">Photo</span>
+                </button>
                 {pages.length > 0 && (
                   <button
                     type="button"

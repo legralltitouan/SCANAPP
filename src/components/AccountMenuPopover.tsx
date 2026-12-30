@@ -193,24 +193,36 @@ export const AccountMenuPopover: React.FC<AccountMenuPopoverProps> = ({
                   </div>
                 </div>
 
-                {/* Sync indicator + Refresh / Sign Out */}
+                {/* Sync indicator + Refresh / Reconnect / Sign Out */}
                 <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#E5E2DB] dark:border-white/10">
                   <button
                     type="button"
-                    onClick={onManualSync}
-                    disabled={!accessToken || syncStatus === 'syncing'}
-                    className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#57534E] dark:text-[#D4D4D8] hover:text-[#141413] dark:hover:text-white cursor-pointer disabled:opacity-60"
+                    onClick={() => {
+                      if (!accessToken) {
+                        onSignIn();
+                      } else {
+                        onManualSync();
+                      }
+                    }}
+                    disabled={syncStatus === 'syncing' || isSigningIn}
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer disabled:opacity-60 transition ${
+                      !accessToken
+                        ? 'text-[#D94126] dark:text-[#FF8A65] font-semibold hover:underline'
+                        : 'text-[#57534E] dark:text-[#D4D4D8] hover:text-[#141413] dark:hover:text-white'
+                    }`}
                   >
-                    {syncStatus === 'syncing' ? (
+                    {syncStatus === 'syncing' || isSigningIn ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9B72CB]" />
                     ) : (
-                      <Cloud className={`w-3.5 h-3.5 ${accessToken ? 'text-[#10B981]' : 'text-[#A8A29E]'}`} />
+                      <Cloud className={`w-3.5 h-3.5 ${accessToken ? 'text-[#10B981]' : 'text-[#D94126]'}`} />
                     )}
                     <span className="truncate">
-                      {syncStatus === 'syncing'
+                      {isSigningIn
+                        ? 'Connexion…'
+                        : syncStatus === 'syncing'
                         ? 'Sync Drive…'
                         : !accessToken
-                        ? 'Reconnectez Drive'
+                        ? 'Reconnecter Drive'
                         : lastSyncedAt
                         ? 'Synchronisé sur Drive'
                         : 'Drive prêt'}

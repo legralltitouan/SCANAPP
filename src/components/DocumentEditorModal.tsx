@@ -49,8 +49,10 @@ import {
   generateDocumentPdf,
   getSupportedExportFormats,
   renderPerspectiveScan,
+  toJpegDataUrl,
   triggerBlobDownload,
 } from '../utils/imageProcessor';
+import { postAiJson } from '../utils/aiClient';
 import type { ExportImageFormat } from '../utils/fileFormats';
 import {
   clamp,
@@ -126,21 +128,6 @@ function quadToPointsAttr(quad: Quad): string {
   return quad.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ');
 }
 
-function measureImageAspect(src: string): Promise<number> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-        resolve(img.naturalWidth / img.naturalHeight);
-      } else {
-        resolve(3 / 4);
-      }
-    };
-    img.onerror = () => resolve(3 / 4);
-    img.src = src;
-  });
-}
-
 interface DocumentEditorModalProps {
   doc: ScannedDocument;
   allDocs?: ScannedDocument[];
@@ -214,7 +201,6 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   const [reprocessing, setReprocessing] = useState(false);
   const [adjustingEdges, setAdjustingEdges] = useState(false);
   const [adjustQuad, setAdjustQuad] = useState<Quad>(DEFAULT_QUAD);
-  const [adjustAspect, setAdjustAspect] = useState(3 / 4);
   const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
   const adjustContainerRef = useRef<HTMLDivElement>(null);
 
@@ -362,7 +348,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
         quad: nextQuad,
         look: nextLook,
         rotation: nextRot,
-        maxEdge: 2200,
+        maxEdge: 2100,
       });
 
       // Pre-decode so Original <-> N&B swaps cleanly with zero white flash
@@ -400,6 +386,41 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       docRef.current = updatedDoc;
       onUpdate(updatedDoc);
       setShowTranslated(false);
+
+      // Refresh OCR layout in background when crop or rotation changes
+      if (geometryChanged && typeof navigator !== 'undefined' && navigator.onLine) {
+        const targetDocId = currentDoc.id;
+        const targetPageId = currentPage.id;
+        void (async () => {
+          try {
+            const { base64 } = await toJpegDataUrl(rendered.dataUrl, 1800);
+            const ocrRes = await postAiJson<{
+              result?: { blocks?: OcrBlock[]; ocrText?: string };
+            }>('ocr-layout', {
+              imageBase64: base64,
+              mimeType: 'image/jpeg',
+              existingCategories,
+              galleryContext,
+            });
+            const blocks = Array.isArray(ocrRes.result?.blocks) ? ocrRes.result.blocks : [];
+            if (blocks.length === 0) return;
+            onPatchDocument(targetDocId, (prev) => ({
+              ...prev,
+              pages: prev.pages.map((p) =>
+                p.id === targetPageId
+                  ? { ...p, ocrBlocks: blocks, ocrSource: 'ai' as const }
+                  : p
+              ),
+              ocrText:
+                ocrRes.result?.ocrText && prev.pages.length === 1
+                  ? ocrRes.result.ocrText
+                  : prev.ocrText,
+            }));
+          } catch {
+            // Silent fallback when offline or API unavailable
+          }
+        })();
+      }
       return true;
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erreur de retouche.', 'error');
@@ -409,10 +430,8 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     }
   };
 
-  const openEdgeAdjust = async () => {
+  const openEdgeAdjust = () => {
     if (!activePage) return;
-    const aspect = await measureImageAspect(activePage.rawDataUrl);
-    setAdjustAspect(aspect);
     setAdjustQuad(activePage.quad || DEFAULT_QUAD);
     setDrawer('none');
     setAdjustingEdges(true);
@@ -1222,7 +1241,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               quad: pg.quad,
               look: targetLook,
               rotation: targetRot,
-              maxEdge: 2200,
+              maxEdge: 2100,
             });
             await decodeAndPreloadImage(rendered.dataUrl);
             nextPages[idx] = {
@@ -2114,13 +2133,12 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
           <div className="flex flex-col items-center gap-4 w-full h-full justify-center">
             <div
               ref={adjustContainerRef}
-              style={{ aspectRatio: String(adjustAspect) }}
-              className="relative h-full max-h-[calc(100vh-14.5rem)] max-w-full rounded-2xl overflow-hidden bg-[#161618] touch-none shadow-2xl"
+              className="relative inline-flex items-center justify-center max-w-full max-h-[calc(100dvh-14.5rem)] rounded-2xl overflow-hidden bg-[#161618] touch-none shadow-2xl"
             >
               <img
                 src={activePage.rawDataUrl}
                 alt="Ajuster les bords"
-                className="w-full h-full object-fill pointer-events-none"
+                className="block w-auto h-auto max-w-full max-h-[calc(100dvh-14.5rem)] object-contain pointer-events-none select-none"
               />
               <svg
                 viewBox="0 0 100 100"
@@ -2147,22 +2165,31 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                   vectorEffect="non-scaling-stroke"
                 />
               </svg>
-              {adjustQuad.map((p, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  aria-label={`Déplacer le coin ${idx + 1}`}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    (e.currentTarget as HTMLButtonElement).setPointerCapture(e.pointerId);
-                    setDraggingCorner(idx);
-                  }}
-                  style={{ left: `${p.x * 100}%`, top: `${p.y * 100}%` }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 w-11 h-11 rounded-full flex items-center justify-center cursor-grab active:cursor-grabbing"
-                >
-                  <span className="w-5 h-5 rounded-full bg-[#D94126] border-2 border-white shadow-lg ring-4 ring-[#D94126]/25" />
-                </button>
-              ))}
+              {adjustQuad.map((p, idx) => {
+                const isDragging = draggingCorner === idx;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    aria-label={`Déplacer le coin ${idx + 1}`}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      (e.currentTarget as HTMLButtonElement).setPointerCapture(e.pointerId);
+                      setDraggingCorner(idx);
+                    }}
+                    style={{ left: `${p.x * 100}%`, top: `${p.y * 100}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 w-12 h-12 rounded-full flex items-center justify-center cursor-grab active:cursor-grabbing"
+                  >
+                    <span
+                      className={`rounded-full border-2 border-white shadow-lg transition-transform ${
+                        isDragging
+                          ? 'w-7 h-7 bg-[#E05A3E] ring-8 ring-[#E05A3E]/30 scale-110'
+                          : 'w-5 h-5 bg-[#D94126] ring-4 ring-[#D94126]/25'
+                      }`}
+                    />
+                  </button>
+                );
+              })}
             </div>
             <div className="flex items-center gap-3 shrink-0">
               <button
@@ -2376,14 +2403,14 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 onClick={() => setDrawer('none')}
-                className="fixed inset-x-0 top-14 sm:top-16 bottom-[64px] z-40 bg-black/26 backdrop-blur-[4px]"
+                className="fixed inset-x-0 top-14 sm:top-16 bottom-[64px] z-40 bg-black/32"
               />
               <motion.div
                 initial={{ y: '100%' }}
                 animate={{ y: 0 }}
                 exit={{ y: '100%' }}
                 transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-                className="fixed inset-x-0 bottom-[64px] z-40 mx-auto max-w-xl rounded-t-3xl bg-white/94 dark:bg-[#17171B]/95 backdrop-blur-xl border-t border-x border-[#E5E2DB] dark:border-white/10 shadow-[0_-18px_48px_rgba(0,0,0,0.24)] max-h-[74vh] flex flex-col overflow-hidden"
+                className="fixed inset-x-0 bottom-[64px] z-40 mx-auto max-w-xl rounded-t-3xl bg-white/[0.98] dark:bg-[#17171B]/[0.98] border-t border-x border-[#E5E2DB] dark:border-white/10 shadow-[0_-18px_48px_rgba(0,0,0,0.24)] max-h-[74vh] flex flex-col overflow-hidden"
               >
                 <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#E5E2DB]/80 dark:border-white/10 shrink-0">
                   <h3 className="text-sm font-semibold text-[#141413] dark:text-[#F5F4F0] flex items-center gap-2">
@@ -3060,12 +3087,18 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                         {!user || !accessToken ? (
                           <div className="flex flex-col items-center gap-3 py-2 text-center">
                             <p className="text-xs text-[#78716C] dark:text-[#A1A1AA]">
-                              Connectez votre compte Google pour choisir un dossier Drive ou ouvrir un brouillon Gmail.
+                              {user
+                                ? `Compte connecté (${user.email}) — réautorisez l’accès Drive / Gmail en 1 clic.`
+                                : 'Connectez votre compte Google pour choisir un dossier Drive ou ouvrir un brouillon Gmail.'}
                             </p>
                             {authError && (
                               <AuthDiagnosticCard error={authError} isDomainError={authIsDomainError} />
                             )}
-                            <GoogleSignInButton onClick={onSignIn} loading={isSigningIn} />
+                            <GoogleSignInButton
+                              onClick={onSignIn}
+                              loading={isSigningIn}
+                              label={user ? 'Réautoriser Drive & Gmail' : 'Sign in with Google'}
+                            />
                           </div>
                         ) : (
                           <>
