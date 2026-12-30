@@ -8,6 +8,8 @@ This contains everything you need to run your app locally.
 
 View your app in AI Studio: https://ai.studio/apps/9d39adcd-fdef-4579-985e-22013fd66517
 
+View your app in WebBrowser: https://legralltitouan.github.io/SCANAPP/
+
 ## Run Locally
 
 **Prerequisites:**  Node.js
