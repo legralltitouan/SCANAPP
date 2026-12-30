@@ -3,6 +3,8 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   Camera,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Crop,
   ImagePlus,
   Loader2,
@@ -23,23 +25,42 @@ import type {
 } from '../types';
 import { DEFAULT_QUAD, FULL_FRAME_QUAD, detectDocumentQuad, lerpQuad } from '../utils/autoDetect';
 import {
+  decodeAndPreloadImage,
   decodeImageFileToDataUrl,
   detectQuadFromImage,
   renderPerspectiveScan,
   toJpegDataUrl,
 } from '../utils/imageProcessor';
+import { postAiJson } from '../utils/aiClient';
 import { IMAGE_ACCEPT_ATTR } from '../utils/fileFormats';
 import { clamp, normalizeCategoryTag, orderQuadPoints } from '../utils/scannerMath';
 import { SAMPLE_SCAN_SOURCES } from '../utils/storage';
+import { removePageAtIndex } from '../utils/touchGestures';
+import type { GalleryDocSummary } from '../context/DocumentTasksContext';
+import { PageStripBar } from './PageStripBar';
 import { ScanRevealSequence } from './ScanRevealSequence';
+import { ZoomablePageStage } from './ZoomablePageStage';
+
+export interface AppendPagesOcrMeta {
+  ocrText: string;
+  summary: string;
+  keyFields: ExtractedField[];
+  actionItems: string[];
+}
 
 interface ScannerViewProps {
   onClose: () => void;
-  onSaveDocument: (doc: ScannedDocument) => void;
+  onSaveDocument?: (doc: ScannedDocument) => void;
   onPatchDocument: (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => void;
   isOnline: boolean;
   existingCategories?: string[];
+  galleryContext?: GalleryDocSummary[];
+  onPromotedDocs?: (category: string, promotedDocIds: string[]) => void;
   initialImportFile?: File | null;
+  initialImportFiles?: File[];
+  appendMode?: boolean;
+  appendTargetDocId?: string;
+  onAppendPages?: (newPages: ScanPage[], ocrMeta: AppendPagesOcrMeta) => void;
 }
 
 type Stage = 'capture' | 'processing' | 'adjust' | 'review';
@@ -85,9 +106,25 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   onPatchDocument,
   isOnline,
   existingCategories = [],
+  galleryContext = [],
+  onPromotedDocs,
   initialImportFile = null,
+  initialImportFiles = [],
+  appendMode = false,
+  appendTargetDocId,
+  onAppendPages,
 }) => {
-  const [stage, setStage] = useState<Stage>(initialImportFile ? 'processing' : 'capture');
+  const initialFiles = React.useMemo(
+    () =>
+      initialImportFiles.length > 0
+        ? initialImportFiles
+        : initialImportFile
+        ? [initialImportFile]
+        : [],
+    [initialImportFile, initialImportFiles]
+  );
+
+  const [stage, setStage] = useState<Stage>(initialFiles.length > 0 ? 'processing' : 'capture');
   const [cameraState, setCameraState] = useState<'loading' | 'live' | 'unavailable'>('loading');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [sampleIdx, setSampleIdx] = useState(0);
@@ -100,12 +137,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   // Captured / imported pages state
   const [pages, setPages] = useState<ScanPage[]>([]);
+  const pagesCountRef = useRef(0);
+  pagesCountRef.current = pages.length;
   const [activeIdx, setActiveIdx] = useState(0);
+  const activeIdxRef = useRef(0);
+  activeIdxRef.current = activeIdx;
   const [ocrMeta, setOcrMeta] = useState<PendingScanResult | null>(null);
   const [ocrStatus, setOcrStatus] = useState<'idle' | 'running' | 'done'>('idle');
+  const [revealOcrBlocks, setRevealOcrBlocks] = useState<OcrBlock[]>([]);
   const [processingPreview, setProcessingPreview] = useState<string | null>(null);
   const [processedRevealUrl, setProcessedRevealUrl] = useState<string | null>(null);
   const [revealQuad, setRevealQuad] = useState<Quad>(DEFAULT_QUAD);
+  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number } | null>(null);
   const revealAnimDoneRef = useRef(false);
   const pendingPageReadyRef = useRef<ScanPage | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -115,8 +158,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   // Hold doc ID if user finishes before background OCR returns
   const savedDocIdRef = useRef<string | null>(null);
   const initialImportHandledRef = useRef(false);
-  const sourceTypeRef = useRef<'scan' | 'upload'>(initialImportFile ? 'upload' : 'scan');
-  const originalFileNameRef = useRef<string | undefined>(initialImportFile?.name);
+  const sourceTypeRef = useRef<'scan' | 'upload'>(initialFiles.length > 0 ? 'upload' : 'scan');
+  const originalFileNameRef = useRef<string | undefined>(initialFiles[0]?.name);
 
   // Manual corner adjustment state
   const [adjustQuad, setAdjustQuad] = useState<Quad>(DEFAULT_QUAD);
@@ -146,23 +189,36 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setOcrStatus('running');
       try {
         const { base64 } = await toJpegDataUrl(processedDataUrl, 1280);
-        const res = await fetch('/api/ai/ocr-layout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64: base64,
-            mimeType: 'image/jpeg',
-            existingCategories,
-          }),
+        const data = await postAiJson<{
+          result?: {
+            title?: string;
+            category?: string;
+            language?: string;
+            summary?: string;
+            ocrText?: string;
+            blocks?: OcrBlock[];
+            promotedDocIds?: string[];
+            keyFields?: ExtractedField[];
+            actionItems?: string[];
+            tags?: string[];
+          };
+        }>('ocr-layout', {
+          imageBase64: base64,
+          mimeType: 'image/jpeg',
+          existingCategories,
+          galleryContext,
         });
-        const data = await res.json();
-        if (!res.ok || !data?.result) {
+        if (!data?.result) {
           setOcrStatus('idle');
           return;
         }
         const r = data.result;
         const blocks: OcrBlock[] = Array.isArray(r.blocks) ? r.blocks : [];
         const detectedCat = normalizeCategoryTag(r.category);
+        const promotedIds: string[] = Array.isArray(r.promotedDocIds) ? r.promotedDocIds : [];
+        if (promotedIds.length > 0 && detectedCat !== 'Autre') {
+          onPromotedDocs?.(detectedCat, promotedIds);
+        }
 
         if (savedDocIdRef.current) {
           const targetId = savedDocIdRef.current;
@@ -205,12 +261,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           actionItems: prev?.actionItems?.length ? prev.actionItems : r.actionItems || [],
           tags: prev?.tags?.length ? prev.tags : r.tags || [],
         }));
+        setRevealOcrBlocks(blocks);
         setOcrStatus('done');
       } catch {
         setOcrStatus('idle');
       }
     },
-    [existingCategories, isOnline, onPatchDocument]
+    [existingCategories, galleryContext, isOnline, onPatchDocument, onPromotedDocs]
   );
 
   const finalizeRevealIntoReview = useCallback(() => {
@@ -232,12 +289,94 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
   }, [finalizeRevealIntoReview]);
 
+  // Fast batch flatbed pipeline (skips intro cinema when scanning multiple images or consecutive pages)
+  const runFastBatchPipeline = useCallback(
+    async (
+      items: Array<{ sourceUrl: string; quad: Quad; look: ScanLook }>
+    ) => {
+      if (items.length === 0) return;
+      setStatusError(null);
+      setProcessedRevealUrl(null);
+      setBatchProgress({ current: 1, total: items.length });
+      setProcessingPreview(items[0].sourceUrl);
+      setStage('processing');
+
+      const builtPages: ScanPage[] = [];
+      let lastAspect = 3 / 4;
+
+      try {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          setBatchProgress({ current: i + 1, total: items.length });
+          setProcessingPreview(item.sourceUrl);
+
+          const [rendered, aspect] = await Promise.all([
+            renderPerspectiveScan({
+              sourceUrl: item.sourceUrl,
+              quad: item.quad,
+              look: item.look,
+              rotation: 0,
+              maxEdge: 2200,
+            }),
+            measureImageAspect(item.sourceUrl),
+          ]);
+          await decodeAndPreloadImage(rendered.dataUrl);
+          lastAspect = aspect;
+
+          builtPages.push({
+            id: `pg-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            rawDataUrl: item.sourceUrl,
+            processedDataUrl: rendered.dataUrl,
+            ocrBlocks: [],
+            ocrSource: 'ai',
+            quad: item.quad,
+            look: item.look,
+            hd: true,
+            rotation: 0,
+            width: rendered.width,
+            height: rendered.height,
+          });
+        }
+
+        setAdjustAspect(lastAspect);
+        setBatchProgress(null);
+
+        const hadPagesBefore = pagesCountRef.current > 0;
+        setPages((prev) => {
+          const next = [...prev, ...builtPages];
+          setActiveIdx(hadPagesBefore ? next.length - 1 : 0);
+          return next;
+        });
+
+        // Kick off OCR on the primary page (and subsequent pages sequentially in background)
+        const ocrTarget = hadPagesBefore ? builtPages[builtPages.length - 1] : builtPages[0];
+        if (ocrTarget) {
+          void runBackgroundOcr(ocrTarget.id, ocrTarget.processedDataUrl);
+        }
+        setStage('review');
+      } catch (err) {
+        setBatchProgress(null);
+        setStatusError(err instanceof Error ? err.message : 'Erreur pendant le traitement.');
+        setStage(pagesCountRef.current > 0 ? 'review' : 'capture');
+      }
+    },
+    [runBackgroundOcr]
+  );
+
   // Unified one-tap HD pipeline running IN PARALLEL with the choreographed motion sequence
+  // Skips the 10-beat cinema automatically when adding a consecutive page to an existing scan!
   const runAutoPipeline = useCallback(
     async (sourceUrl: string, initialQuad: Quad, initialLook: ScanLook = 'auto') => {
+      if (pagesCountRef.current > 0 || appendMode) {
+        await runFastBatchPipeline([{ sourceUrl, quad: initialQuad, look: initialLook }]);
+        return;
+      }
       setStatusError(null);
+      setBatchProgress(null);
       setProcessingPreview(sourceUrl);
       setProcessedRevealUrl(null);
+      setRevealOcrBlocks([]);
+      setOcrStatus('idle');
       setRevealQuad(initialQuad);
       revealAnimDoneRef.current = false;
       pendingPageReadyRef.current = null;
@@ -255,6 +394,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           measureImageAspect(sourceUrl),
         ]);
 
+        await decodeAndPreloadImage(rendered.dataUrl);
         setAdjustAspect(aspect);
         setProcessedRevealUrl(rendered.dataUrl);
         const pageId = `pg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -284,47 +424,83 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         setStage('capture');
       }
     },
-    [finalizeRevealIntoReview, runBackgroundOcr]
+    [finalizeRevealIntoReview, runBackgroundOcr, runFastBatchPipeline]
   );
 
-  // Unified image file importer
-  const processImageFile = useCallback(
-    async (file: File) => {
+  // Unified single or multi-image file importer
+  const processImageFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
       setStatusError(null);
-      setStage('processing');
       sourceTypeRef.current = 'upload';
-      originalFileNameRef.current = file.name;
-      try {
-        const dataUrl = await decodeImageFileToDataUrl(file);
-        setProcessingPreview(dataUrl);
-        let quad: Quad = FULL_FRAME_QUAD;
+      if (!originalFileNameRef.current) {
+        originalFileNameRef.current = files[0].name;
+      }
+
+      // Single image on empty new scan plays the choreographed reveal film; 2+ images, appendMode, or follow-up pages use fast batch!
+      if (files.length === 1 && pagesCountRef.current === 0 && !appendMode) {
+        setStage('processing');
+        setBatchProgress(null);
         try {
-          const det = await detectQuadFromImage(dataUrl);
-          // Only auto-crop aggressively when the paper edge contrast is clearly detected
-          quad = det.confidence >= 0.42 ? det.quad : FULL_FRAME_QUAD;
-        } catch {
-          quad = FULL_FRAME_QUAD;
+          const dataUrl = await decodeImageFileToDataUrl(files[0]);
+          setProcessingPreview(dataUrl);
+          let quad: Quad = FULL_FRAME_QUAD;
+          try {
+            const det = await detectQuadFromImage(dataUrl);
+            quad = det.confidence >= 0.42 ? det.quad : FULL_FRAME_QUAD;
+          } catch {
+            quad = FULL_FRAME_QUAD;
+          }
+          await runAutoPipeline(dataUrl, quad, 'auto');
+        } catch (err) {
+          setStatusError(
+            err instanceof Error
+              ? err.message
+              : 'Format d’image non pris en charge par ce navigateur.'
+          );
+          setStage('capture');
         }
-        await runAutoPipeline(dataUrl, quad, 'auto');
+        return;
+      }
+
+      setStage('processing');
+      setBatchProgress({ current: 0, total: files.length });
+      try {
+        const prepared: Array<{ sourceUrl: string; quad: Quad; look: ScanLook }> = [];
+        for (let i = 0; i < files.length; i++) {
+          setBatchProgress({ current: i + 1, total: files.length });
+          const dataUrl = await decodeImageFileToDataUrl(files[i]);
+          if (i === 0) setProcessingPreview(dataUrl);
+          let quad: Quad = FULL_FRAME_QUAD;
+          try {
+            const det = await detectQuadFromImage(dataUrl);
+            quad = det.confidence >= 0.42 ? det.quad : FULL_FRAME_QUAD;
+          } catch {
+            quad = FULL_FRAME_QUAD;
+          }
+          prepared.push({ sourceUrl: dataUrl, quad, look: 'auto' });
+        }
+        await runFastBatchPipeline(prepared);
       } catch (err) {
+        setBatchProgress(null);
         setStatusError(
           err instanceof Error
             ? err.message
             : 'Format d’image non pris en charge par ce navigateur.'
         );
-        setStage('capture');
+        setStage(pagesCountRef.current > 0 ? 'review' : 'capture');
       }
     },
-    [runAutoPipeline]
+    [runAutoPipeline, runFastBatchPipeline]
   );
 
-  // Auto-process initialImportFile if user clicked "Importer" from the Home screen
+  // Auto-process initialImportFiles if user clicked "Importer" from the Home screen
   useEffect(() => {
-    if (initialImportFile && !initialImportHandledRef.current) {
+    if (initialFiles.length > 0 && !initialImportHandledRef.current) {
       initialImportHandledRef.current = true;
-      void processImageFile(initialImportFile);
+      void processImageFiles(initialFiles);
     }
-  }, [initialImportFile, processImageFile]);
+  }, [initialFiles, processImageFiles]);
 
   // Open camera whenever entering capture stage
   useEffect(() => {
@@ -434,10 +610,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   };
 
   const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files: File[] = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
-    if (!file) return;
-    await processImageFile(file);
+    if (files.length === 0) return;
+    await processImageFiles(files);
   };
 
   const rerenderActivePage = async (patch: Partial<Pick<ScanPage, 'look' | 'hd' | 'rotation' | 'quad'>>) => {
@@ -455,6 +631,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         rotation: nextRot,
         maxEdge: 2200,
       });
+      await decodeAndPreloadImage(rendered.dataUrl);
       setPages((prev) =>
         prev.map((p, i) =>
           i === activeIdx
@@ -523,6 +700,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     };
   }, [draggingCorner, handlePointerMove, handlePointerUp]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (stage === 'adjust') {
+        setStage('review');
+      } else if (stage !== 'processing' && !saving) {
+        stopCamera();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [stage, saving, stopCamera, onClose]);
+
   const applyAdjustQuad = async () => {
     if (!activePage) return;
     const ordered = orderQuadPoints(adjustQuad);
@@ -530,24 +721,46 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     await rerenderActivePage({ quad: ordered });
   };
 
-  const handleDeletePage = (idx: number) => {
+  const handleDeletePage = useCallback((idx: number) => {
     setPages((prev) => {
-      const next = prev.filter((_, i) => i !== idx);
+      const { items: next, activeIdx: nextActive } = removePageAtIndex(
+        prev,
+        idx,
+        activeIdxRef.current
+      );
       if (next.length === 0) {
         setStage('capture');
         setOcrMeta(null);
         setOcrStatus('idle');
         setActiveIdx(0);
       } else {
-        setActiveIdx(Math.min(activeIdx, next.length - 1));
+        setActiveIdx(nextActive);
       }
       return next;
     });
-  };
+  }, []);
 
   const handleFinish = () => {
     if (pages.length === 0 || saving) return;
     setSaving(true);
+    const fallbackText = pages
+      .flatMap((p) => p.ocrBlocks.map((b) => b.text))
+      .join('\n')
+      .trim();
+
+    if (appendMode && onAppendPages) {
+      if (appendTargetDocId) {
+        savedDocIdRef.current = appendTargetDocId;
+      }
+      onAppendPages(pages, {
+        ocrText: ocrMeta?.ocrText || fallbackText,
+        summary: ocrMeta?.summary || '',
+        keyFields: ocrMeta?.keyFields || [],
+        actionItems: ocrMeta?.actionItems || [],
+      });
+      return;
+    }
+
     const docId = `doc-${Date.now()}`;
     savedDocIdRef.current = docId;
 
@@ -555,10 +768,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       (sum, p) => sum + Math.round((p.processedDataUrl.length * 3) / 4),
       0
     );
-    const fallbackText = pages
-      .flatMap((p) => p.ocrBlocks.map((b) => b.text))
-      .join('\n')
-      .trim();
     const fallbackTitle =
       originalFileNameRef.current?.replace(/\.[^.]+$/, '') ||
       `Scan du ${new Date().toLocaleDateString('fr-FR')}`;
@@ -581,7 +790,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       actionItems: ocrMeta?.actionItems || [],
       tags: ocrMeta?.tags || [],
     };
-    onSaveDocument(doc);
+    onSaveDocument?.(doc);
   };
 
   const isLocked = confidence >= 0.52;
@@ -591,7 +800,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
+      exit={{ opacity: 0, scale: 1.02 }}
+      transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
       className="fixed inset-0 z-50 flex flex-col bg-[#0C0C0E] text-white select-none"
       role="dialog"
       aria-modal="true"
@@ -600,6 +810,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       <input
         ref={fileInputRef}
         type="file"
+        multiple
         accept={IMAGE_ACCEPT_ATTR}
         className="hidden"
         onChange={handleFilePick}
@@ -607,8 +818,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
       {/* Minimal Top Bar (smoothly hidden during choreographed processing sequence, glides in on review) */}
       <motion.div
-        animate={{ opacity: stage === 'processing' ? 0 : 1, y: stage === 'processing' ? -12 : 0 }}
-        transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
+        animate={{ opacity: stage === 'processing' ? 0 : 1, y: stage === 'processing' ? -10 : 0 }}
+        transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1], delay: stage === 'review' ? 0.06 : 0 }}
         className={`flex items-center justify-between px-4 py-3 shrink-0 ${
           stage === 'processing' ? 'pointer-events-none' : ''
         }`}
@@ -626,28 +837,26 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         </button>
 
         <div className="text-sm font-medium tracking-tight text-white/95">
-          {stage === 'capture' && (isLocked ? 'Document détecté' : 'Cadrez la page')}
+          {stage === 'capture' &&
+            (appendMode
+              ? `Ajouter une page${pages.length > 0 ? ` (${pages.length} prête${pages.length > 1 ? 's' : ''})` : ''}`
+              : pages.length > 0
+              ? `Ajout rapide · Page ${pages.length + 1}`
+              : isLocked
+              ? 'Document détecté'
+              : 'Cadrez la page')}
           {stage === 'adjust' && 'Ajuster les bords'}
           {stage === 'review' &&
-            (pages.length > 1 ? `Page ${activeIdx + 1} / ${pages.length}` : 'Vérifier & ajuster')}
+            (appendMode
+              ? pages.length > 1
+                ? `Nouvelles pages · ${activeIdx + 1}/${pages.length}`
+                : 'Nouvelle page'
+              : pages.length > 1
+              ? `Page ${activeIdx + 1} / ${pages.length}`
+              : 'Vérifier & ajuster')}
         </div>
 
-        <div className="min-w-[92px] flex justify-end">
-          {stage === 'review' && pages.length > 0 && (
-            <motion.button
-              type="button"
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1 }}
-              transition={{ duration: 0.25 }}
-              whileTap={{ scale: 0.94 }}
-              onClick={handleFinish}
-              disabled={saving}
-              className="h-10 px-4 rounded-full bg-[#D94126] hover:bg-[#BE351D] text-sm font-semibold text-white transition shadow-[0_6px_20px_rgba(217,65,38,0.4)] cursor-pointer disabled:opacity-60"
-            >
-              Terminer
-            </motion.button>
-          )}
-        </div>
+        <div className="min-w-[44px] flex justify-end" aria-hidden="true" />
       </motion.div>
 
       {/* Main Focused Stage */}
@@ -742,15 +951,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             </motion.div>
           )}
 
-          {stage === 'processing' && processingPreview && (
-            <ScanRevealSequence
-              rawPreviewUrl={processingPreview}
-              processedPreviewUrl={processedRevealUrl}
-              quad={revealQuad}
-              onAnimationComplete={handleRevealAnimComplete}
-            />
-          )}
-
           {stage === 'adjust' && activePage && (
             <motion.div
               key="adjust"
@@ -813,61 +1013,120 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           {stage === 'review' && activePage && (
             <motion.div
               key="review"
-              initial={{ opacity: 0, y: 12, scale: 0.96 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.96 }}
-              transition={{ type: 'spring', stiffness: 320, damping: 28 }}
-              className="relative w-full h-full max-w-lg flex flex-col items-center justify-center gap-3"
+              initial={{ opacity: 1, scale: 1.03 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.98 }}
+              transition={{ duration: 0.56, ease: [0.22, 1, 0.36, 1] }}
+              className="relative w-full h-full flex flex-col items-center justify-center gap-2.5"
             >
               <div className="relative flex-1 min-h-0 w-full flex items-center justify-center">
-                <img
-                  src={activePage.processedDataUrl}
-                  alt="Aperçu du scan"
-                  className="max-h-full max-w-full rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.58)] bg-white object-contain"
-                />
+                <ZoomablePageStage
+                  darkSurface
+                  resetKey={activePage.id}
+                  canSwipePages={pages.length > 1}
+                  canGoPrev={activeIdx > 0}
+                  canGoNext={activeIdx < pages.length - 1}
+                  onSwipePage={(dir) =>
+                    setActiveIdx((i) =>
+                      dir === 'next' ? Math.min(pages.length - 1, i + 1) : Math.max(0, i - 1)
+                    )
+                  }
+                  className="w-full h-full"
+                >
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.div
+                      key={activePage.id}
+                      initial={{ opacity: 0.72, scale: 0.985 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0.65, scale: 0.985 }}
+                      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                      className="relative w-full max-w-[392px] max-h-[calc(100vh-20rem)] sm:max-h-[calc(100vh-17.5rem)] flex items-center justify-center"
+                    >
+                      <img
+                        src={activePage.processedDataUrl}
+                        alt="Aperçu du scan"
+                        draggable={false}
+                        style={{
+                          aspectRatio:
+                            activePage.width > 0 && activePage.height > 0
+                              ? String(activePage.width / activePage.height)
+                              : undefined,
+                        }}
+                        className="max-h-[calc(100vh-20rem)] sm:max-h-[calc(100vh-17.5rem)] max-w-full w-auto h-auto rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.58)] bg-white object-contain select-none"
+                      />
 
-                {reprocessing && (
-                  <div className="absolute inset-0 rounded-2xl bg-black/35 backdrop-blur-[2px] flex items-center justify-center">
-                    <Loader2 className="w-7 h-7 text-white animate-spin" />
-                  </div>
-                )}
+                      {reprocessing && (
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl"
+                        >
+                          <div className="absolute inset-y-0 w-2/5 -skew-x-12 bg-gradient-to-r from-transparent via-white/45 to-transparent animate-paper-sweep" />
+                        </div>
+                      )}
 
-                {ocrStatus === 'running' && (
-                  <div className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-[#141416]/88 backdrop-blur-md px-3.5 py-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white shadow-lg">
-                    <Loader2 className="w-3 h-3 animate-spin text-[#FF8A65]" />
-                    <span>Analyse du texte…</span>
-                  </div>
-                )}
-                {ocrStatus === 'done' && (
-                  <div className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-[#10B981]/95 px-3.5 py-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white shadow-lg">
-                    <Check className="w-3 h-3" />
-                    <span>Texte prêt</span>
-                  </div>
+                      {ocrStatus === 'running' && (
+                        <motion.div
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.32, delay: 0.14 }}
+                          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-[#141416]/88 backdrop-blur-md px-3.5 py-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white shadow-lg whitespace-nowrap"
+                        >
+                          <Loader2 className="w-3 h-3 animate-spin text-[#FF8A65]" />
+                          <span>Analyse du texte…</span>
+                        </motion.div>
+                      )}
+                      {ocrStatus === 'done' && (
+                        <motion.div
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.32, delay: 0.14 }}
+                          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-[#10B981]/95 px-3.5 py-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white shadow-lg whitespace-nowrap"
+                        >
+                          <Check className="w-3 h-3" />
+                          <span>Texte prêt</span>
+                        </motion.div>
+                      )}
+                    </motion.div>
+                  </AnimatePresence>
+                </ZoomablePageStage>
+
+                {/* Desktop chevron fallback when reviewing multiple pages */}
+                {pages.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={activeIdx === 0}
+                      onClick={() => setActiveIdx((i) => Math.max(0, i - 1))}
+                      aria-label="Page précédente"
+                      className="hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/12 hover:bg-white/22 text-white items-center justify-center disabled:opacity-25 cursor-pointer transition"
+                    >
+                      <ChevronLeft className="w-5 h-5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={activeIdx === pages.length - 1}
+                      onClick={() => setActiveIdx((i) => Math.min(pages.length - 1, i + 1))}
+                      aria-label="Page suivante"
+                      className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/12 hover:bg-white/22 text-white items-center justify-center disabled:opacity-25 cursor-pointer transition"
+                    >
+                      <ChevronRight className="w-5 h-5" />
+                    </button>
+                  </>
                 )}
               </div>
 
-              {pages.length > 1 && (
-                <div className="flex items-center gap-2 overflow-x-auto max-w-full py-1">
-                  {pages.map((p, idx) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => setActiveIdx(idx)}
-                      className={`relative w-10 h-12 rounded-lg overflow-hidden border-2 shrink-0 cursor-pointer transition ${
-                        idx === activeIdx
-                          ? 'border-[#D94126] scale-105'
-                          : 'border-white/25 opacity-70 hover:opacity-100'
-                      }`}
-                    >
-                      <img
-                        src={p.processedDataUrl}
-                        alt={`Page ${idx + 1}`}
-                        className="w-full h-full object-cover bg-white"
-                      />
-                    </button>
-                  ))}
-                </div>
-              )}
+              <PageStripBar
+                darkSurface
+                canDeleteSinglePage
+                pages={pages}
+                activeIdx={activeIdx}
+                onSelectPage={setActiveIdx}
+                onReorderPages={(nextPages, nextActive) => {
+                  setPages(nextPages);
+                  setActiveIdx(nextActive);
+                }}
+                onDeletePage={handleDeletePage}
+              />
             </motion.div>
           )}
         </AnimatePresence>
@@ -964,71 +1223,146 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
-            className="max-w-lg mx-auto flex flex-col sm:flex-row items-center justify-between gap-2.5"
+            className="max-w-lg mx-auto flex flex-col gap-3"
           >
-            {/* Animated look selector: Original / N&B (HD always active implicitly) */}
-            <div className="inline-flex rounded-full bg-white/10 p-1 relative">
-              {LOOK_OPTIONS.map((opt) => {
-                const active = activePage.look === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => rerenderActivePage({ look: opt.id })}
-                    className={`relative z-10 h-9 px-4 rounded-full text-xs font-medium transition cursor-pointer ${
-                      active ? 'text-[#141413]' : 'text-white/75 hover:text-white'
-                    }`}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="scanner-look-pill"
-                        transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                        className="absolute inset-0 -z-10 rounded-full bg-white shadow-sm"
-                      />
-                    )}
-                    {opt.label}
-                  </button>
-                );
-              })}
+            {/* Tools strip */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex rounded-full bg-white/10 p-1 relative shrink-0">
+                {LOOK_OPTIONS.map((opt) => {
+                  const active = activePage.look === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => rerenderActivePage({ look: opt.id })}
+                      className={`relative z-10 h-9 px-3.5 rounded-full text-xs font-medium transition cursor-pointer ${
+                        active ? 'text-[#141413]' : 'text-white/75 hover:text-white'
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="scanner-look-pill"
+                          transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                          className="absolute inset-0 -z-10 rounded-full bg-white shadow-sm"
+                        />
+                      )}
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={openAdjust}
+                  aria-label="Ajuster les bords"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition cursor-pointer"
+                >
+                  <Crop className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => rerenderActivePage({ rotation: (activePage.rotation + 90) % 360 })}
+                  aria-label="Pivoter"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition cursor-pointer"
+                >
+                  <RotateCw className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStage('capture')}
+                  aria-label="Ajouter une page"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition cursor-pointer"
+                >
+                  <Plus className="w-5 h-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDeletePage(activeIdx)}
+                  aria-label="Supprimer cette page"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full bg-white/10 hover:bg-[#B91C1C]/80 transition cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={openAdjust}
-                aria-label="Ajuster les bords"
-                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition cursor-pointer"
-              >
-                <Crop className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => rerenderActivePage({ rotation: (activePage.rotation + 90) % 360 })}
-                aria-label="Pivoter"
-                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition cursor-pointer"
-              >
-                <RotateCw className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setStage('capture')}
-                aria-label="Ajouter une page"
-                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition cursor-pointer"
-              >
-                <Plus className="w-5 h-5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDeletePage(activeIdx)}
-                aria-label="Supprimer cette page"
-                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-full bg-white/10 hover:bg-[#B91C1C]/80 transition cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            </div>
+            {/* Primary thumb-zone CTA at the bottom of the screen */}
+            <motion.button
+              type="button"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.32, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
+              whileTap={{ scale: 0.97 }}
+              onClick={handleFinish}
+              disabled={saving}
+              data-testid="scanner-finish-button"
+              className="w-full h-12 rounded-full bg-[#D94126] hover:bg-[#BE351D] text-[15px] font-semibold text-white flex items-center justify-center gap-2 transition shadow-[0_10px_28px_rgba(217,65,38,0.44)] cursor-pointer disabled:opacity-60"
+            >
+              <Check className="w-4 h-4" />
+              <span>
+                {appendMode
+                  ? `Ajouter au document${pages.length > 1 ? ` (${pages.length} pages)` : ''}`
+                  : `Terminer${pages.length > 1 ? ` (${pages.length} pages)` : ''}`}
+              </span>
+            </motion.button>
           </motion.div>
         )}
       </div>
+
+      {/* Sibling cinema overlay for 1st single-image scan; clean fast batch progress card for multi-image / follow-up scans */}
+      <AnimatePresence>
+        {stage === 'processing' && batchProgress && (
+          <motion.div
+            key="batch-processing"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.24 }}
+            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#0C0C0E] px-6 text-white"
+          >
+            <div className="w-full max-w-xs space-y-5 text-center">
+              {processingPreview && (
+                <div className="mx-auto w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-[#18181B] border border-white/15 shadow-2xl relative">
+                  <img
+                    src={processingPreview}
+                    alt="Préparation de la page"
+                    className="w-full h-full object-cover opacity-85"
+                  />
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                    <div className="absolute inset-y-0 w-1/2 -skew-x-12 bg-gradient-to-r from-transparent via-white/35 to-transparent animate-paper-sweep" />
+                  </div>
+                </div>
+              )}
+              <div className="space-y-2">
+                <p className="text-sm font-semibold tracking-tight">
+                  Redressement rapide · {batchProgress.current} / {batchProgress.total}
+                </p>
+                <div className="h-1.5 w-full rounded-full bg-white/12 overflow-hidden">
+                  <div
+                    className="h-full rounded-full gemini-progress-fill transition-all duration-300"
+                    style={{
+                      width: `${Math.max(18, Math.round((batchProgress.current / Math.max(1, batchProgress.total)) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </motion.div>
+        )}
+
+        {stage === 'processing' && !batchProgress && processingPreview && (
+          <ScanRevealSequence
+            rawPreviewUrl={processingPreview}
+            processedPreviewUrl={processedRevealUrl}
+            quad={revealQuad}
+            ocrStatus={ocrStatus}
+            ocrBlocks={revealOcrBlocks}
+            onAnimationComplete={handleRevealAnimComplete}
+          />
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 };

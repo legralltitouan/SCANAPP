@@ -1,11 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Camera,
-  FolderOpen,
-  Moon,
   Search,
-  Sun,
+  Star,
   Upload,
   X,
 } from 'lucide-react';
@@ -14,7 +12,10 @@ import type { DocCategory, ScannedDocument } from './types';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   clearCachedWorkspaceToken,
+  formatFirebaseAuthError,
+  getCachedWorkspaceToken,
   initWorkspaceAuth,
+  isUnauthorizedDomainError,
   signInWithGoogleWorkspace,
   signOutWorkspace,
 } from './utils/workspaceAuth';
@@ -24,6 +25,24 @@ import {
   saveDocuments,
   saveTheme,
 } from './utils/storage';
+import {
+  clearLocalAiPreferences,
+  loadLocalAiPreferences,
+  saveLocalAiPreferences,
+  type LocalAiPreferences,
+} from './utils/aiSettings';
+import {
+  buildCloudSyncPayload,
+  clearLocalLibraryTouched,
+  hasLocalLibraryEdits,
+  loadDriveSyncState,
+  markLocalLibraryTouched,
+  mergeDocumentsForAccount,
+  purgeDriveFolioScanFolder,
+  resolveSyncedAiPreferences,
+  saveDriveSyncState,
+} from './utils/driveSync';
+import { postAiJson } from './utils/aiClient';
 import {
   deriveDynamicCategories,
   formatBytes,
@@ -36,20 +55,40 @@ import {
   isImageFile,
 } from './utils/fileFormats';
 import { renderPerspectiveScan } from './utils/imageProcessor';
-import { PWAInstallButton } from './components/PWAInstallButton';
+import { AccountMenuPopover, type DriveSyncStatus } from './components/AccountMenuPopover';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { ScannerView } from './components/ScannerView';
 import { DocumentEditorModal } from './components/DocumentEditorModal';
+import { GalleryAssistantModal } from './components/GalleryAssistantModal';
 import { WorkspaceDrawer } from './components/WorkspaceGate';
+import { GeminiSparkle } from './components/BrandIcons';
+import { assessGalleryQuality } from './utils/documentQuality';
+import {
+  DocumentTasksProvider,
+  type GalleryDocSummary,
+  useDocumentTasks,
+} from './context/DocumentTasksContext';
 
-export default function App() {
+function FolioScanApp() {
+  const { isAnyChatRunning, isDocTranslating } = useDocumentTasks();
   const isOnline = useOnlineStatus();
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadTheme());
   const [docs, setDocs] = useState<ScannedDocument[]>(() => loadDocuments());
   const [category, setCategory] = useState<'Tous' | DocCategory>('Tous');
   const categories = useMemo(() => deriveDynamicCategories(docs), [docs]);
   const existingCategories = useMemo(
-    () => categories.filter((c) => c !== 'Tous'),
+    () => categories.filter((c) => c !== 'Tous' && c !== 'Autre'),
     [categories]
+  );
+  const galleryContext = useMemo<GalleryDocSummary[]>(
+    () =>
+      docs.slice(0, 35).map((d) => ({
+        id: d.id,
+        title: d.title,
+        category: d.category,
+        summary: d.summary,
+      })),
+    [docs]
   );
   const [search, setSearch] = useState('');
   const [semanticOrder, setSemanticOrder] = useState<string[] | null>(null);
@@ -62,27 +101,52 @@ export default function App() {
   }, [categories, category]);
 
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
+  const [pendingImportFiles, setPendingImportFiles] = useState<File[]>([]);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [editorFromScanner, setEditorFromScanner] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const [galleryAssistantOpen, setGalleryAssistantOpen] = useState(false);
   const [importingFile, setImportingFile] = useState(false);
+  const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
   const starterRectifiedRef = useRef(false);
+  const lastReclusterSigRef = useRef<string>('');
+
+  const [aiPrefs, setAiPrefs] = useState<LocalAiPreferences>(() => loadLocalAiPreferences());
+  const [syncStatus, setSyncStatus] = useState<DriveSyncStatus>('idle');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [cloudHydratedUid, setCloudHydratedUid] = useState<string | null>(null);
+
+  const docsRef = useRef(docs);
+  docsRef.current = docs;
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const aiPrefsRef = useRef(aiPrefs);
+  aiPrefsRef.current = aiPrefs;
+
+  const flaggedGalleryCount = useMemo(() => assessGalleryQuality(docs).length, [docs]);
 
   const [toast, setToast] = useState<{ message: string; tone: 'ok' | 'error' } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   // Google Workspace Auth (strictly in-memory access token)
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authIsDomainError, setAuthIsDomainError] = useState(false);
 
-  const showToast = (message: string, tone: 'ok' | 'error' = 'ok') => {
+  const showToast = useCallback((message: string, tone: 'ok' | 'error' = 'ok') => {
     setToast({ message, tone });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
-  };
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -94,6 +158,10 @@ export default function App() {
   }, [docs]);
 
   useEffect(() => {
+    saveLocalAiPreferences(aiPrefs);
+  }, [aiPrefs]);
+
+  useEffect(() => {
     const unsub = initWorkspaceAuth(
       (u, token) => {
         setUser(u);
@@ -102,10 +170,124 @@ export default function App() {
       () => {
         setUser(null);
         setAccessToken(null);
+        setCloudHydratedUid(null);
+        setSyncStatus('idle');
       }
     );
     return unsub;
   }, []);
+
+  const syncNowToDrive = useCallback(
+    async (
+      uid: string,
+      token: string,
+      nextTheme: 'light' | 'dark',
+      nextDocs: ScannedDocument[],
+      nextPrefs: LocalAiPreferences
+    ) => {
+      setSyncStatus('syncing');
+      try {
+        const payload = await buildCloudSyncPayload({
+          uid,
+          theme: nextTheme,
+          documents: nextDocs,
+          aiPrefs: nextPrefs,
+        });
+        await saveDriveSyncState(token, payload);
+        setSyncStatus('synced');
+        setLastSyncedAt(payload.updatedAt);
+      } catch (err) {
+        if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+          clearCachedWorkspaceToken();
+          setAccessToken(null);
+        }
+        setSyncStatus('error');
+      }
+    },
+    []
+  );
+
+  // Hydrate full per-account state from Google Drive `FolioScan/folioscan-sync.json` upon login
+  useEffect(() => {
+    if (!user || !accessToken || !isOnline) return;
+    if (cloudHydratedUid === user.uid) return;
+
+    let cancelled = false;
+    setSyncStatus('syncing');
+
+    void (async () => {
+      try {
+        const cloud = await loadDriveSyncState(accessToken);
+        if (cancelled) return;
+
+        let resolvedDocs = docsRef.current;
+        let resolvedTheme = themeRef.current;
+        let resolvedPrefs = aiPrefsRef.current;
+
+        if (cloud) {
+          resolvedDocs = mergeDocumentsForAccount(
+            docsRef.current,
+            Array.isArray(cloud.documents) ? cloud.documents : [],
+            hasLocalLibraryEdits()
+          );
+          if (cloud.theme === 'dark' || cloud.theme === 'light') {
+            resolvedTheme = cloud.theme;
+          }
+          resolvedPrefs = await resolveSyncedAiPreferences(
+            cloud.aiConfig,
+            aiPrefsRef.current,
+            user.uid
+          );
+          if (cancelled) return;
+
+          setDocs(resolvedDocs);
+          setTheme(resolvedTheme);
+          setAiPrefs(resolvedPrefs);
+          setLastSyncedAt(cloud.updatedAt || new Date().toISOString());
+        } else {
+          // Initialize Drive FolioScan sync file on first connection
+          const initialPayload = await buildCloudSyncPayload({
+            uid: user.uid,
+            theme: resolvedTheme,
+            documents: resolvedDocs,
+            aiPrefs: resolvedPrefs,
+          });
+          await saveDriveSyncState(accessToken, initialPayload);
+          if (!cancelled) {
+            setLastSyncedAt(initialPayload.updatedAt);
+          }
+        }
+
+        if (!cancelled) {
+          setCloudHydratedUid(user.uid);
+          setSyncStatus('synced');
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+          clearCachedWorkspaceToken();
+          setAccessToken(null);
+        }
+        setSyncStatus('error');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, accessToken, isOnline, cloudHydratedUid]);
+
+  // Debounced background sync to Google Drive whenever docs, theme, or encrypted AI config changes
+  useEffect(() => {
+    if (!user || !accessToken || !isOnline) return;
+    if (cloudHydratedUid !== user.uid) return;
+
+    const timer = window.setTimeout(() => {
+      void syncNowToDrive(user.uid, accessToken, theme, docs, aiPrefs);
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [user, accessToken, isOnline, cloudHydratedUid, theme, docs, aiPrefs, syncNowToDrive]);
 
   // Automatically rectify unrectified starter sample scans once so every card looks crisp & flatbed-straight
   useEffect(() => {
@@ -166,16 +348,23 @@ export default function App() {
   const handleSignIn = async () => {
     setIsSigningIn(true);
     setAuthError(null);
+    setAuthIsDomainError(false);
     try {
       const result = await signInWithGoogleWorkspace();
       if (!result) return;
       setUser(result.user);
       setAccessToken(result.accessToken);
+      setAuthError(null);
+      setAuthIsDomainError(false);
       showToast('Compte Google connecté.');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Connexion Google impossible.';
+      const isDomain = isUnauthorizedDomainError(err);
+      const msg = formatFirebaseAuthError(err);
       setAuthError(msg);
-      showToast(msg, 'error');
+      setAuthIsDomainError(isDomain);
+      if (!isDomain) {
+        showToast(msg, 'error');
+      }
     } finally {
       setIsSigningIn(false);
     }
@@ -185,7 +374,60 @@ export default function App() {
     await signOutWorkspace();
     setUser(null);
     setAccessToken(null);
+    setCloudHydratedUid(null);
+    setSyncStatus('idle');
+    setLastSyncedAt(null);
+    setAuthError(null);
+    setAuthIsDomainError(false);
     showToast('Compte Google déconnecté.');
+  };
+
+  const handleManualSync = () => {
+    if (!user || !accessToken) {
+      showToast('Connectez votre compte Google pour synchroniser.', 'error');
+      return;
+    }
+    void syncNowToDrive(user.uid, accessToken, theme, docs, aiPrefs);
+  };
+
+  const handleConfirmPurgeAllData = async () => {
+    setConfirmPurgeOpen(false);
+    setSyncStatus('syncing');
+    try {
+      const token = accessToken || getCachedWorkspaceToken();
+      if (token) {
+        const res = await purgeDriveFolioScanFolder(token);
+        showToast(
+          res.deletedCount > 0
+            ? `Dossier FolioScan et sauvegardes supprimés de votre Drive (${res.deletedCount} élément${res.deletedCount > 1 ? 's' : ''}).`
+            : 'Dossier FolioScan et synchronisation Drive supprimés.'
+        );
+      } else {
+        showToast('Données locales FolioScan supprimées.');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Erreur lors de la suppression sur Google Drive.',
+        'error'
+      );
+    } finally {
+      try {
+        localStorage.removeItem('folioscan_docs_v3');
+        localStorage.setItem('folioscan_docs_v3', JSON.stringify([]));
+        localStorage.removeItem('folioscan_theme_v1');
+        localStorage.removeItem('folioscan_ai_preferences');
+      } catch {
+        // ignore
+      }
+      setDocs([]);
+      setActiveDocId(null);
+      setSemanticOrder(null);
+      clearLocalLibraryTouched();
+      clearLocalAiPreferences();
+      setAiPrefs(loadLocalAiPreferences());
+      setLastSyncedAt(null);
+      setSyncStatus('idle');
+    }
   };
 
   const handleUnauthorized = () => {
@@ -193,90 +435,210 @@ export default function App() {
     setAccessToken(null);
   };
 
+  const applyPromotedCategories = (rawCategory: string, promotedIds: string[]) => {
+    const targetCat = normalizeCategoryTag(rawCategory);
+    if (targetCat === 'Autre' || promotedIds.length === 0) return;
+    const promotedSet = new Set(promotedIds);
+    markLocalLibraryTouched();
+    setDocs((prev) =>
+      prev.map((d) =>
+        promotedSet.has(d.id) && d.category === 'Autre'
+          ? { ...d, category: targetCat, updatedAt: new Date().toISOString() }
+          : d
+      )
+    );
+  };
+
+  // Automatic emergent AI clustering: whenever >= 2 documents sit in 'Autre', check if they form a shared theme
+  useEffect(() => {
+    if (!isOnline) return;
+    const others = docs.filter((d) => d.category === 'Autre');
+    if (others.length < 2) return;
+    const sig = others.map((d) => d.id).sort().join(',');
+    if (!sig || sig === lastReclusterSigRef.current) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      lastReclusterSigRef.current = sig;
+      try {
+        const data = await postAiJson<{ assignments?: Array<{ category: string; docIds: string[] }> }>(
+          'recluster-categories',
+          {
+            documents: docs.slice(0, 24).map((d) => ({
+              id: d.id,
+              title: d.title,
+              category: d.category,
+              summary: d.summary,
+              tags: d.tags,
+            })),
+          }
+        );
+        if (cancelled) return;
+        const groups = Array.isArray(data?.assignments) ? data.assignments : [];
+        if (groups.length === 0 || cancelled) return;
+
+        const existingSet = new Set(existingCategories.map((c) => c.toLowerCase()));
+        const assignments = new Map<string, string>();
+        let createdLabel: string | null = null;
+
+        for (const g of groups) {
+          const cat = normalizeCategoryTag(g.category);
+          if (cat === 'Autre') continue;
+          const validIds = Array.isArray(g.docIds) ? g.docIds : [];
+          if (validIds.length >= 2 || (validIds.length >= 1 && existingSet.has(cat.toLowerCase()))) {
+            for (const id of validIds) assignments.set(id, cat);
+            if (!existingSet.has(cat.toLowerCase()) && !createdLabel) {
+              createdLabel = cat;
+            }
+          }
+        }
+
+        if (assignments.size > 0 && !cancelled) {
+          markLocalLibraryTouched();
+          setDocs((prev) =>
+            prev.map((d) => {
+              const nextCat = assignments.get(d.id);
+              return nextCat && d.category === 'Autre'
+                ? { ...d, category: nextCat, updatedAt: new Date().toISOString() }
+                : d;
+            })
+          );
+          if (createdLabel) {
+            showToast(`Nouvelle catégorie détectée : ${createdLabel}`);
+          }
+        }
+      } catch {
+        // Silent fallback if AI clustering is temporarily unavailable
+      }
+    }, 900);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [docs, existingCategories, isOnline, showToast]);
+
   const handleSaveNewDoc = (doc: ScannedDocument) => {
+    markLocalLibraryTouched();
+    // Mount DocumentEditorModal immediately underneath ScannerView so the crossfade never flashes the home screen
     setDocs((prev) => [doc, ...prev]);
-    setScannerOpen(false);
-    setPendingImportFile(null);
+    setEditorFromScanner(true);
     setActiveDocId(doc.id);
+    setPendingImportFiles([]);
+    window.requestAnimationFrame(() => {
+      setScannerOpen(false);
+    });
     showToast(doc.sourceType === 'upload' ? 'Image prête et enregistrée.' : 'Document scanné et enregistré.');
   };
 
   const handleUpdateDoc = (updated: ScannedDocument) => {
+    markLocalLibraryTouched();
     setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
   };
 
   const handlePatchDoc = (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => {
+    markLocalLibraryTouched();
     setDocs((prev) => prev.map((d) => (d.id === docId ? updater(d) : d)));
   };
 
   const handleDeleteDoc = (id: string) => {
+    markLocalLibraryTouched();
     setDocs((prev) => prev.filter((d) => d.id !== id));
     setActiveDocId(null);
     showToast('Document supprimé.');
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files: File[] = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
+
+    const imageFiles: File[] = [];
+    const docFiles: File[] = [];
+    for (const f of files) {
+      const normalizedMime = inferMimeType(f.name, f.type);
+      if (isImageFile(f.name, normalizedMime)) {
+        imageFiles.push(f);
+      } else {
+        docFiles.push(f);
+      }
+    }
+
+    // Route ALL selected images cleanly into unified ScannerView (1 image -> reveal cinema; 2+ -> fast multi-page batch!)
+    if (imageFiles.length > 0) {
+      setPendingImportFiles(imageFiles);
+      setScannerOpen(true);
+    }
+
+    if (docFiles.length === 0) return;
+
     setImportingFile(true);
     try {
-      const normalizedMime = inferMimeType(file.name, file.type);
+      let lastImportedId: string | null = null;
+      for (const file of docFiles) {
+        const normalizedMime = inferMimeType(file.name, file.type);
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const res = String(reader.result || '');
+            resolve(res.split(',')[1] || '');
+          };
+          reader.onerror = () => reject(new Error('Lecture du fichier impossible.'));
+          reader.readAsDataURL(file);
+        });
 
-      // Route ALL image extensions (JPEG, PNG, WebP, AVIF, HEIC, HEIF, TIFF, BMP, GIF, SVG, ICO, JXL…)
-      // through the EXACT SAME unified ScannerView review/crop/look/HD/OCR pipeline as camera capture!
-      if (isImageFile(file.name, normalizedMime)) {
-        setPendingImportFile(file);
-        setScannerOpen(true);
-        setImportingFile(false);
-        return;
-      }
-
-      // Non-image documents (PDF, DOC/DOCX, ODT, RTF, XLS/XLSX, ODS, CSV/TSV, PPT/PPTX, ODP, TXT, MD, HTML, JSON, XML)
-      const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const res = String(reader.result || '');
-          resolve(res.split(',')[1] || '');
-        };
-        reader.onerror = () => reject(new Error('Lecture du fichier impossible.'));
-        reader.readAsDataURL(file);
-      });
-
-      const res = await fetch('/api/ai/analyze-doc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        const data = await postAiJson<{
+          result?: {
+            title?: string;
+            category?: string;
+            promotedDocIds?: string[];
+            ocrText?: string;
+            summary?: string;
+            language?: string;
+            keyFields?: ScannedDocument['keyFields'];
+            actionItems?: string[];
+            tags?: string[];
+          };
+        }>('analyze-doc', {
           fileBase64: base64,
           mimeType: normalizedMime,
           fileName: file.name,
           existingCategories,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Analyse impossible.');
-      const r = data.result || {};
-      const newDoc: ScannedDocument = {
-        id: `doc-${Date.now()}`,
-        title: r.title || file.name.replace(/\.[^.]+$/, ''),
-        category: normalizeCategoryTag(r.category),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        sourceType: 'upload',
-        mimeType: normalizedMime,
-        originalFileName: file.name,
-        sizeBytes: file.size,
-        pages: [],
-        ocrText: r.ocrText || '',
-        summary: r.summary || '',
-        language: r.language || 'Français',
-        keyFields: Array.isArray(r.keyFields) ? r.keyFields : [],
-        actionItems: Array.isArray(r.actionItems) ? r.actionItems : [],
-        tags: Array.isArray(r.tags) ? r.tags : [],
-      };
-      setDocs((prev) => [newDoc, ...prev]);
-      setActiveDocId(newDoc.id);
-      showToast('Fichier importé.');
+          galleryContext,
+        });
+        const r = data.result || {};
+        const resolvedCat = normalizeCategoryTag(r.category);
+        const promotedIds: string[] = Array.isArray(r.promotedDocIds) ? r.promotedDocIds : [];
+
+        const newDoc: ScannedDocument = {
+          id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          title: r.title || file.name.replace(/\.[^.]+$/, ''),
+          category: resolvedCat,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          sourceType: 'upload',
+          mimeType: normalizedMime,
+          originalFileName: file.name,
+          sizeBytes: file.size,
+          pages: [],
+          ocrText: r.ocrText || '',
+          summary: r.summary || '',
+          language: r.language || 'Français',
+          keyFields: Array.isArray(r.keyFields) ? r.keyFields : [],
+          actionItems: Array.isArray(r.actionItems) ? r.actionItems : [],
+          tags: Array.isArray(r.tags) ? r.tags : [],
+        };
+        markLocalLibraryTouched();
+        setDocs((prev) => [newDoc, ...prev]);
+        if (promotedIds.length > 0 && resolvedCat !== 'Autre') {
+          applyPromotedCategories(resolvedCat, promotedIds);
+        }
+        lastImportedId = newDoc.id;
+      }
+      if (lastImportedId && imageFiles.length === 0) {
+        setActiveDocId(lastImportedId);
+      }
+      showToast(docFiles.length > 1 ? `${docFiles.length} fichiers importés.` : 'Fichier importé.');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur d’import.', 'error');
     } finally {
@@ -293,23 +655,18 @@ export default function App() {
     }
     setSearchingSemantic(true);
     try {
-      const res = await fetch('/api/ai/embed-search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: q,
-          documents: docs.map((d) => ({
-            id: d.id,
-            title: d.title,
-            summary: d.summary,
-            ocrText: d.ocrText,
-            tags: d.tags,
-          })),
-        }),
+      const data = await postAiJson<{ results?: Array<{ id: string }> }>('embed-search', {
+        query: q,
+        documents: docs.map((d) => ({
+          id: d.id,
+          title: d.title,
+          summary: d.summary,
+          ocrText: d.ocrText,
+          tags: d.tags,
+        })),
       });
-      const data = await res.json();
-      if (res.ok && Array.isArray(data.results)) {
-        setSemanticOrder(data.results.map((r: { id: string }) => r.id));
+      if (Array.isArray(data.results)) {
+        setSemanticOrder(data.results.map((r) => r.id));
       }
     } catch {
       // Fall back to local instant filtering
@@ -343,60 +700,78 @@ export default function App() {
     [docs, activeDocId]
   );
 
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = { Tous: docs.length };
+    for (const d of docs) {
+      counts[d.category] = (counts[d.category] || 0) + 1;
+    }
+    return counts;
+  }, [docs]);
+
   return (
-    <div className="min-h-screen bg-[#F7F6F3] dark:bg-[#111110] text-[#141413] dark:text-[#F5F4F0] flex flex-col">
+    <div className="relative min-h-screen bg-[#F7F6F3] dark:bg-[#101012] text-[#141413] dark:text-[#F5F4F0] flex flex-col overflow-x-clip">
+      {/* Subtle Gemini-inspired living ambient aurora behind the hero */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-x-0 top-0 h-[360px] gemini-aurora-surface animate-aurora-drift -z-0"
+      />
+
       <input
         ref={fileInputRef}
         type="file"
+        multiple
         accept={ALL_IMPORT_ACCEPT_ATTR}
         className="hidden"
         onChange={handleImportFile}
       />
 
-      {/* Compact Single-Line Header */}
-      <header className="sticky top-0 z-30 h-14 border-b border-[#E5E2DB] dark:border-[#2E2D2A] bg-[#F7F6F3]/90 dark:bg-[#111110]/90 backdrop-blur-md">
+      {/* Compact Single-Line Frosted Glass Header — logo left, single compact profile/sign-in menu right */}
+      <header className="sticky top-0 z-30 h-14 gemini-glass border-x-0 border-t-0">
         <div className="max-w-5xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 shrink-0">
             <img
-              src="/icon.svg"
+              src="./icon.svg"
               alt="FolioScan"
-              className="w-7 h-7 rounded-lg"
+              className="w-7 h-7 rounded-lg shadow-xs"
             />
             <span className="font-display text-lg font-semibold tracking-tight whitespace-nowrap">
               FolioScan
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <PWAInstallButton compact />
-
-            <button
-              type="button"
-              onClick={() => setWorkspaceOpen(true)}
-              aria-label="Google Drive et Gmail"
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#57534E] dark:text-[#A8A29E] hover:bg-[#EFEDE8] dark:hover:bg-[#222220] transition cursor-pointer"
-            >
-              <FolderOpen className="w-[18px] h-[18px]" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-              aria-label={theme === 'dark' ? 'Mode clair' : 'Mode sombre'}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#57534E] dark:text-[#A8A29E] hover:bg-[#EFEDE8] dark:hover:bg-[#222220] transition cursor-pointer"
-            >
-              {theme === 'dark' ? <Sun className="w-[18px] h-[18px]" /> : <Moon className="w-[18px] h-[18px]" />}
-            </button>
-          </div>
+          <AccountMenuPopover
+            user={user}
+            accessToken={accessToken}
+            isSigningIn={isSigningIn}
+            authError={authError}
+            authIsDomainError={authIsDomainError}
+            theme={theme}
+            syncStatus={syncStatus}
+            lastSyncedAt={lastSyncedAt}
+            aiPrefs={aiPrefs}
+            onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            onSignIn={handleSignIn}
+            onSignOut={handleSignOut}
+            onOpenWorkspace={() => setWorkspaceOpen(true)}
+            onManualSync={handleManualSync}
+            onUpdateAiPrefs={setAiPrefs}
+            onRequestPurgeAllData={() => setConfirmPurgeOpen(true)}
+            onToast={showToast}
+          />
         </div>
       </header>
 
       {/* Main Minimalist Content */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 pt-6 sm:pt-10 pb-28 sm:pb-16 space-y-6">
-        {/* Clean Focal Action Area with BIG Scanner Button */}
-        <section className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-5">
-          <div className="space-y-1.5">
-            <h1 className="font-display text-3xl sm:text-4xl font-semibold tracking-tight leading-[1.1]">
+      <main className="relative z-10 flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 pt-5 sm:pt-10 pb-24 sm:pb-16 space-y-5 sm:space-y-6">
+        {/* Clean Focal Action Area */}
+        <motion.section
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
+          className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4"
+        >
+          <div className="space-y-1">
+            <h1 className="font-display text-2xl sm:text-4xl font-semibold tracking-tight leading-[1.1]">
               Vos documents
             </h1>
             <p className="text-sm text-[#78716C] dark:text-[#A8A29E]">
@@ -404,12 +779,12 @@ export default function App() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="hidden sm:flex items-center gap-2.5">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={importingFile}
-              className="w-full sm:w-auto justify-center h-11 sm:h-14 px-5 rounded-2xl border border-[#E5E2DB] dark:border-[#2E2D2A] bg-white dark:bg-[#191918] text-sm font-medium text-[#141413] dark:text-[#F5F4F0] hover:bg-[#EFEDE8] dark:hover:bg-[#222220] inline-flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+              className="h-14 px-5 rounded-2xl border border-[#E5E2DB] dark:border-[#2E2D2A] bg-white dark:bg-[#191918] text-sm font-medium text-[#141413] dark:text-[#F5F4F0] hover:bg-[#EFEDE8] dark:hover:bg-[#222220] inline-flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
             >
               <Upload className="w-4 h-4" />
               <span>{importingFile ? 'Import…' : 'Importer'}</span>
@@ -420,57 +795,90 @@ export default function App() {
               whileHover={{ scale: 1.02 }}
               whileTap={{ scale: 0.96 }}
               onClick={() => {
-                setPendingImportFile(null);
+                setPendingImportFiles([]);
                 setScannerOpen(true);
               }}
               data-testid="primary-scan-button"
-              className="hidden sm:inline-flex h-14 px-8 rounded-2xl bg-[#D94126] hover:bg-[#BE351D] text-white text-base font-semibold items-center gap-3 shadow-[0_12px_30px_rgba(217,65,38,0.28)] hover:shadow-[0_16px_38px_rgba(217,65,38,0.38)] transition cursor-pointer"
+              className="inline-flex h-14 px-8 rounded-2xl bg-[#D94126] hover:bg-[#BE351D] text-white text-base font-semibold items-center gap-3 shadow-[0_12px_30px_rgba(217,65,38,0.28)] hover:shadow-[0_16px_38px_rgba(217,65,38,0.38)] transition cursor-pointer"
             >
               <Camera className="w-5 h-5" />
               <span>Scanner</span>
             </motion.button>
           </div>
-        </section>
+        </motion.section>
 
         {/* Compact Search + Category Strip */}
         <section className="space-y-3">
-          <form onSubmit={handleSemanticSearch} className="relative">
-            <Search className="w-4 h-4 text-[#78716C] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                if (!e.target.value.trim()) setSemanticOrder(null);
-              }}
-              placeholder="Rechercher un titre, montant, mot…"
-              aria-label="Rechercher dans vos documents"
-              className="w-full h-11 pl-11 pr-10 rounded-2xl bg-white dark:bg-[#191918] border border-[#E5E2DB] dark:border-[#2E2D2A] text-sm placeholder:text-[#A8A29E] focus:outline-none focus:border-[#D94126] transition"
-            />
-            {(search || searchingSemantic) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearch('');
-                  setSemanticOrder(null);
+          <form onSubmit={handleSemanticSearch} className="relative group flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-[#78716C] absolute left-4 top-1/2 -translate-y-1/2 z-10 pointer-events-none transition-colors group-focus-within:text-[#9B72CB]" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  if (!e.target.value.trim()) setSemanticOrder(null);
                 }}
-                aria-label="Effacer la recherche"
-                className="w-8 h-8 flex items-center justify-center rounded-lg text-[#78716C] absolute right-2 top-1/2 -translate-y-1/2 hover:bg-[#EFEDE8] dark:hover:bg-[#222220] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
+                placeholder="Rechercher un titre, montant, mot…"
+                aria-label="Rechercher dans vos documents"
+                className="w-full h-11 pl-11 pr-14 rounded-2xl gemini-glass text-sm placeholder:text-[#A8A29E] focus:outline-none focus:ring-2 focus:ring-[#9B72CB]/30 focus:border-[#9B72CB]/55 transition shadow-[0_4px_20px_rgba(20,20,19,0.03)]"
+              />
+              {searchingSemantic && (
+                <span className="absolute right-10 top-1/2 -translate-y-1/2 z-10 pointer-events-none">
+                  <GeminiSparkle id="search-sparkle" className="w-4 h-4 animate-sparkle-breathe" />
+                </span>
+              )}
+              <AnimatePresence>
+                {(search || searchingSemantic) && (
+                  <motion.button
+                    type="button"
+                    initial={{ opacity: 0, scale: 0.7 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.7 }}
+                    transition={{ type: 'spring', stiffness: 460, damping: 28 }}
+                    onClick={() => {
+                      setSearch('');
+                      setSemanticOrder(null);
+                    }}
+                    aria-label="Effacer la recherche"
+                    className="w-8 h-8 z-10 flex items-center justify-center rounded-lg text-[#78716C] absolute right-2 top-1/2 -translate-y-1/2 hover:bg-[#EFEDE8] dark:hover:bg-[#222220] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </motion.button>
+                )}
+              </AnimatePresence>
+            </div>
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.04 }}
+              whileTap={{ scale: 0.95 }}
+              onClick={() => setGalleryAssistantOpen(true)}
+              aria-label="Assistant IA sur toute la galerie"
+              title="Trier, analyser et vérifier tous vos documents avec l’IA"
+              data-testid="gallery-ai-button"
+              className="relative h-11 px-3.5 sm:px-4 rounded-2xl gemini-glass border border-[#E5E2DB] dark:border-white/10 hover:border-[#9B72CB]/55 text-xs font-semibold text-[#141413] dark:text-[#F5F4F0] inline-flex items-center gap-2 shrink-0 shadow-[0_4px_20px_rgba(20,20,19,0.03)] cursor-pointer transition"
+            >
+              <GeminiSparkle id="home-gallery-ai" className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Assistant</span>
+              {flaggedGalleryCount > 0 && (
+                <span
+                  aria-label={`${flaggedGalleryCount} alerte de lisibilité`}
+                  className="w-2 h-2 rounded-full bg-[#F59E0B] ring-2 ring-white dark:ring-[#18181B]"
+                />
+              )}
+            </motion.button>
           </form>
 
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 -mx-1 px-1">
             {categories.map((cat) => {
               const active = category === cat;
+              const count = categoryCounts[cat] ?? 0;
               return (
                 <button
                   key={cat}
                   type="button"
                   onClick={() => setCategory(cat)}
-                  className={`relative z-10 h-9 px-3.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition cursor-pointer ${
+                  className={`relative z-10 h-9 px-3.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition cursor-pointer ${
                     active
                       ? 'text-white dark:text-[#141413]'
                       : 'text-[#57534E] dark:text-[#A1A1AA] hover:text-[#141413] dark:hover:text-white'
@@ -483,7 +891,16 @@ export default function App() {
                       className="absolute inset-0 -z-10 rounded-full bg-[#141413] dark:bg-[#F5F4F0] shadow-xs"
                     />
                   )}
-                  {cat}
+                  <span>{cat}</span>
+                  {count > 0 && (
+                    <span
+                      className={`text-[10px] font-mono tabular-nums ${
+                        active ? 'opacity-70' : 'opacity-50'
+                      }`}
+                    >
+                      {count}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -510,25 +927,44 @@ export default function App() {
               return (
                 <motion.button
                   key={doc.id}
+                  layout
                   type="button"
-                  initial={{ opacity: 0, y: 12 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.24, delay: Math.min(idx * 0.04, 0.2) }}
+                  initial={{ opacity: 0, y: 14, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  transition={{
+                    duration: 0.28,
+                    delay: Math.min(idx * 0.045, 0.24),
+                    ease: [0.22, 1, 0.36, 1],
+                  }}
+                  whileHover={{ y: -3, transition: { type: 'spring', stiffness: 380, damping: 26 } }}
                   whileTap={{ scale: 0.97 }}
-                  onClick={() => setActiveDocId(doc.id)}
-                  className="group text-left rounded-2xl bg-white dark:bg-[#191918] border border-[#E5E2DB] dark:border-[#2E2D2A] overflow-hidden hover:border-[#D94126]/50 hover:shadow-[0_10px_28px_rgba(20,20,19,0.08)] transition cursor-pointer flex flex-col"
+                  onClick={() => {
+                    setEditorFromScanner(false);
+                    setActiveDocId(doc.id);
+                  }}
+                  className="group text-left rounded-2xl bg-white/95 dark:bg-[#18181B]/95 border border-[#E5E2DB] dark:border-white/[0.08] overflow-hidden hover:border-[#9B72CB]/45 dark:hover:border-[#9B72CB]/55 hover:shadow-[0_18px_40px_rgba(20,20,19,0.12)] dark:hover:shadow-[0_20px_44px_rgba(0,0,0,0.45)] transition-all duration-300 cursor-pointer flex flex-col"
                 >
-                  <div className="aspect-[3/4] w-full bg-[#EFEDE8] dark:bg-[#222220] overflow-hidden relative">
+                  <div className="aspect-[3/4] w-full bg-[#EFEDE8] dark:bg-[#222226] overflow-hidden relative">
                     {cover ? (
                       <img
                         src={cover}
                         alt={doc.title}
-                        className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
+                        loading="lazy"
+                        decoding="async"
+                        className="w-full h-full object-cover group-hover:scale-[1.035] transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]"
                       />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center p-4 text-center text-xs text-[#78716C]">
                         {doc.summary || doc.title}
                       </div>
+                    )}
+                    {doc.starred && (
+                      <span
+                        aria-label="Document favori"
+                        className="absolute top-2 right-2 w-6 h-6 rounded-full bg-black/55 text-[#FBBF24] flex items-center justify-center backdrop-blur-xs"
+                      >
+                        <Star className="w-3.5 h-3.5 fill-current" />
+                      </span>
                     )}
                     {doc.pages.length > 1 && (
                       <span className="absolute bottom-2 right-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-mono text-white">
@@ -540,8 +976,20 @@ export default function App() {
                     <h2 className="text-sm font-semibold text-[#141413] dark:text-[#F5F4F0] truncate">
                       {doc.title}
                     </h2>
-                    <p className="text-[11px] font-mono text-[#78716C] dark:text-[#A8A29E] truncate">
-                      {formatShortDate(doc.updatedAt)} · {formatBytes(doc.sizeBytes)}
+                    <p className="text-[11px] font-mono text-[#78716C] dark:text-[#A8A29E] truncate flex items-center gap-1.5">
+                      {(isAnyChatRunning(doc.id) || isDocTranslating(doc.id)) && (
+                        <span
+                          aria-label={isDocTranslating(doc.id) ? 'Traduction en cours' : 'Analyse en cours'}
+                          className="w-2 h-2 rounded-full bg-[#D94126] animate-pulse shrink-0"
+                        />
+                      )}
+                      <span className="truncate">
+                        {isDocTranslating(doc.id)
+                          ? 'Traduction en cours…'
+                          : isAnyChatRunning(doc.id)
+                          ? 'Analyse en cours…'
+                          : `${formatShortDate(doc.updatedAt)} · ${formatBytes(doc.sizeBytes)}`}
+                      </span>
                     </p>
                   </div>
                 </motion.button>
@@ -551,33 +999,47 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Primary BIG Floating "Scanner" Button */}
-      <div className="sm:hidden fixed inset-x-0 bottom-[max(1.1rem,env(safe-area-inset-bottom))] z-30 flex justify-center px-6 pointer-events-none">
-        <motion.button
-          type="button"
-          whileTap={{ scale: 0.94 }}
-          onClick={() => {
-            setPendingImportFile(null);
-            setScannerOpen(true);
-          }}
-          aria-label="Scanner un document"
-          className="pointer-events-auto h-16 px-10 rounded-full bg-[#D94126] hover:bg-[#BE351D] text-white text-lg font-semibold flex items-center gap-3 shadow-[0_14px_34px_rgba(217,65,38,0.42)] cursor-pointer"
-        >
-          <Camera className="w-6 h-6" />
-          <span>Scanner</span>
-        </motion.button>
+      {/* Mobile Balanced 2-Action Bottom Dock (low profile, crisp hierarchy, >= 48px touch targets) */}
+      <div className="sm:hidden fixed inset-x-4 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-30 flex justify-center pointer-events-none">
+        <div className="pointer-events-auto w-full max-w-sm flex items-center gap-2 p-1.5 rounded-3xl gemini-glass shadow-[0_14px_38px_rgba(20,20,19,0.16)] dark:shadow-[0_18px_46px_rgba(0,0,0,0.52)]">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={importingFile}
+            className="flex-1 h-12 px-4 rounded-2xl text-sm font-medium text-[#141413] dark:text-[#F5F4F0] hover:bg-[#EFEDE8]/80 dark:hover:bg-[#25252B]/80 inline-flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+          >
+            <Upload className="w-4 h-4 shrink-0" />
+            <span>{importingFile ? 'Import…' : 'Importer'}</span>
+          </button>
+
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.95 }}
+            onClick={() => {
+              setPendingImportFiles([]);
+              setScannerOpen(true);
+            }}
+            aria-label="Scanner"
+            className="flex-[1.35] h-12 px-5 rounded-2xl bg-[#D94126] hover:bg-[#BE351D] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_8px_22px_rgba(217,65,38,0.38)] cursor-pointer"
+          >
+            <Camera className="w-[18px] h-[18px] shrink-0" />
+            <span>Scanner</span>
+          </motion.button>
+        </div>
       </div>
 
-      {/* Unified Full-Screen Auto-Scanner (handles both Camera capture AND File imports) */}
+      {/* Unified Full-Screen Auto-Scanner (handles both Camera capture AND single/multi-image imports) */}
       <AnimatePresence>
         {scannerOpen && (
           <ScannerView
             isOnline={isOnline}
-            initialImportFile={pendingImportFile}
+            initialImportFiles={pendingImportFiles}
             existingCategories={existingCategories}
+            galleryContext={galleryContext}
+            onPromotedDocs={applyPromotedCategories}
             onClose={() => {
               setScannerOpen(false);
-              setPendingImportFile(null);
+              setPendingImportFiles([]);
             }}
             onSaveDocument={handleSaveNewDoc}
             onPatchDocument={handlePatchDoc}
@@ -585,24 +1047,60 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Unified Single-Document View (Invisible OCR, In-Place Translation, Summary, Q&A, Export) */}
+      {/* Unified Single-Document View (mounted underneath ScannerView for seamless crossfade) */}
       <AnimatePresence>
         {activeDoc && (
           <DocumentEditorModal
             doc={activeDoc}
+            allDocs={docs}
+            fromScanner={editorFromScanner}
             existingCategories={existingCategories}
-            onClose={() => setActiveDocId(null)}
+            galleryContext={galleryContext}
+            onPromotedDocs={applyPromotedCategories}
+            onReplaceDocs={(updater) => {
+              markLocalLibraryTouched();
+              setDocs(updater);
+            }}
+            onOpenDocument={(id) => {
+              setEditorFromScanner(false);
+              setActiveDocId(id);
+            }}
+            onClose={() => {
+              setEditorFromScanner(false);
+              setActiveDocId(null);
+            }}
             onUpdate={handleUpdateDoc}
+            onPatchDocument={handlePatchDoc}
             onDelete={handleDeleteDoc}
             user={user}
             accessToken={accessToken}
             isSigningIn={isSigningIn}
+            authError={authError}
+            authIsDomainError={authIsDomainError}
             onSignIn={handleSignIn}
             onUnauthorized={handleUnauthorized}
             onToast={showToast}
           />
         )}
       </AnimatePresence>
+
+      {/* Gallery-Wide AI Assistant Modal */}
+      <GalleryAssistantModal
+        open={galleryAssistantOpen}
+        docs={docs}
+        existingCategories={existingCategories}
+        galleryContext={galleryContext}
+        onClose={() => setGalleryAssistantOpen(false)}
+        onReplaceDocs={(updater) => {
+          markLocalLibraryTouched();
+          setDocs(updater);
+        }}
+        onOpenDocument={(id) => {
+          setEditorFromScanner(false);
+          setActiveDocId(id);
+        }}
+        onToast={showToast}
+      />
 
       {/* Google Drive & Gmail Drawer */}
       <WorkspaceDrawer
@@ -612,20 +1110,33 @@ export default function App() {
         accessToken={accessToken}
         isSigningIn={isSigningIn}
         authError={authError}
+        authIsDomainError={authIsDomainError}
         onSignIn={handleSignIn}
         onSignOut={handleSignOut}
         onUnauthorized={handleUnauthorized}
       />
 
-      {/* Minimal Toast */}
+      {/* Explicit Confirmation before wiping FolioScan Drive folder + local account data */}
+      <ConfirmDialog
+        open={confirmPurgeOpen}
+        title="Supprimer toutes mes données FolioScan ?"
+        description="Le dossier « FolioScan » et tout son contenu (documents numérisés, sauvegardes et configuration) seront définitivement effacés de votre Google Drive. L’ensemble de vos documents, clé API et préférences enregistrés localement sur cet appareil et vos autres appareils connectés à ce compte seront également supprimés."
+        confirmLabel="Tout supprimer"
+        danger
+        onConfirm={() => void handleConfirmPurgeAllData()}
+        onCancel={() => setConfirmPurgeOpen(false)}
+      />
+
+      {/* Minimal Top-Center Toast (never obscures bottom action sheets or Sign-In button) */}
       <AnimatePresence>
         {toast && (
           <motion.div
-            initial={{ opacity: 0, y: 16 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 16 }}
+            initial={{ opacity: 0, y: -16, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -12, scale: 0.96 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 32 }}
             role="status"
-            className={`fixed bottom-24 left-1/2 -translate-x-1/2 z-[80] max-w-[90vw] px-4 py-2.5 rounded-full text-xs font-medium shadow-xl pointer-events-none ${
+            className={`fixed top-[4.5rem] left-1/2 -translate-x-1/2 z-[80] max-w-[92vw] px-4 py-2.5 rounded-full text-xs font-medium shadow-xl pointer-events-none ${
               toast.tone === 'error'
                 ? 'bg-[#B91C1C] text-white'
                 : 'bg-[#141413] text-white dark:bg-[#F5F4F0] dark:text-[#141413]'
@@ -636,5 +1147,13 @@ export default function App() {
         )}
       </AnimatePresence>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <DocumentTasksProvider>
+      <FolioScanApp />
+    </DocumentTasksProvider>
   );
 }

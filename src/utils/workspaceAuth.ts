@@ -67,6 +67,33 @@ export function clearCachedWorkspaceToken(): void {
   cachedAccessToken = null;
 }
 
+export function isUnauthorizedDomainError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return code === 'auth/unauthorized-domain' || msg.includes('auth/unauthorized-domain');
+}
+
+export function formatFirebaseAuthError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (code === 'auth/unauthorized-domain' || msg.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    return host
+      ? `Ce domaine (${host}) n’est pas encore autorisé dans Firebase Auth.`
+      : 'Ce domaine n’est pas encore autorisé dans Firebase Auth.';
+  }
+  if (code === 'auth/popup-blocked' || msg.includes('auth/popup-blocked')) {
+    return 'La fenêtre de connexion Google a été bloquée par votre navigateur. Autorisez les pop-ups puis réessayez.';
+  }
+  if (code === 'auth/popup-closed-by-user' || msg.includes('auth/popup-closed-by-user')) {
+    return 'Connexion Google annulée.';
+  }
+  if (code === 'auth/network-request-failed' || msg.includes('auth/network-request-failed')) {
+    return 'Connexion réseau indisponible. Vérifiez votre accès internet.';
+  }
+  return msg || 'Connexion Google impossible.';
+}
+
 export async function signOutWorkspace(): Promise<void> {
   await auth.signOut();
   cachedAccessToken = null;

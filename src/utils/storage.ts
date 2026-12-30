@@ -1,7 +1,18 @@
 import type { ScannedDocument } from '../types';
+import sampleInvoiceImg from '../assets/images/sample_invoice_desk_1798552263804.jpg';
+import sampleContractImg from '../assets/images/sample_contract_paper_1798552264628.jpg';
+import sampleNotesImg from '../assets/images/sample_notes_sketch_1798552265610.jpg';
+import sampleReceiptImg from '../assets/images/sample_receipt_cafe_1798552264706.jpg';
 
 const DOCS_KEY = 'folioscan_docs_v3';
 const THEME_KEY = 'folioscan_theme_v1';
+
+const LEGACY_SAMPLE_URL_MAP: Record<string, string> = {
+  '/src/assets/images/sample_invoice_desk_1798552263804.jpg': sampleInvoiceImg,
+  '/src/assets/images/sample_contract_paper_1798552264628.jpg': sampleContractImg,
+  '/src/assets/images/sample_notes_sketch_1798552265610.jpg': sampleNotesImg,
+  '/src/assets/images/sample_receipt_cafe_1798552264706.jpg': sampleReceiptImg,
+};
 
 export const SAMPLE_SCAN_SOURCES = [
   {
@@ -9,7 +20,7 @@ export const SAMPLE_SCAN_SOURCES = [
     title: 'Facture Atelier Luna',
     subtitle: '9 948,00 € TTC',
     category: 'Factures' as const,
-    imageUrl: '/src/assets/images/sample_invoice_desk_1798552263804.jpg',
+    imageUrl: sampleInvoiceImg,
     quad: [
       { x: 0.355, y: 0.185 },
       { x: 0.892, y: 0.262 },
@@ -27,7 +38,7 @@ export const SAMPLE_SCAN_SOURCES = [
     title: 'Contrat de Services',
     subtitle: '5 clauses · signé',
     category: 'Contrats' as const,
-    imageUrl: '/src/assets/images/sample_contract_paper_1798552264628.jpg',
+    imageUrl: sampleContractImg,
     quad: [
       { x: 0.07, y: 0.20 },
       { x: 0.73, y: 0.08 },
@@ -45,7 +56,7 @@ export const SAMPLE_SCAN_SOURCES = [
     title: 'Notes Réunion Phase 2',
     subtitle: 'Manuscrite & schéma',
     category: 'Notes' as const,
-    imageUrl: '/src/assets/images/sample_notes_sketch_1798552265610.jpg',
+    imageUrl: sampleNotesImg,
     quad: [
       { x: 0.04, y: 0.23 },
       { x: 0.62, y: 0.12 },
@@ -63,7 +74,7 @@ export const SAMPLE_SCAN_SOURCES = [
     title: 'Ticket Café Luna',
     subtitle: '10,50 € TTC',
     category: 'Reçus' as const,
-    imageUrl: '/src/assets/images/sample_receipt_cafe_1798552264706.jpg',
+    imageUrl: sampleReceiptImg,
     quad: [
       { x: 0.37, y: 0.18 },
       { x: 0.84, y: 0.24 },
@@ -292,6 +303,8 @@ export function loadDocuments(): ScannedDocument[] {
       pages: Array.isArray(doc.pages)
         ? doc.pages.map((p) => ({
             ...p,
+            rawDataUrl: LEGACY_SAMPLE_URL_MAP[p.rawDataUrl] || p.rawDataUrl,
+            processedDataUrl: LEGACY_SAMPLE_URL_MAP[p.processedDataUrl] || p.processedDataUrl,
             look: p.look === 'bw' ? 'bw' : 'auto',
           }))
         : [],

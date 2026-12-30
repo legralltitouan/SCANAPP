@@ -12,11 +12,19 @@ import {
   applyHomography,
   clamp,
   clampOcrAngle,
+  computeDeskewFitScale,
   computeHomography,
   detectBorderWedgesMask,
+  estimateKeystoneQuad,
   estimateOutputDimensions,
+  estimateSkewAngle,
   normalizeFlatbedPixel,
+  parseInlineBoldRuns,
+  resolveBlockTypography,
+  resolveConsensusTextAngle,
+  rotateNormalizedBox,
   sanitizeFilename,
+  type InlineTextRun,
 } from './scannerMath';
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -27,6 +35,21 @@ function loadImage(src: string): Promise<HTMLImageElement> {
     img.onerror = () => reject(new Error('Impossible de charger l’image pour le traitement.'));
     img.src = src;
   });
+}
+
+/**
+ * Load and fully decode an image URL in memory so animated transitions never flash an un-decoded frame.
+ */
+export async function decodeAndPreloadImage(src: string): Promise<HTMLImageElement> {
+  const img = await loadImage(src);
+  if (typeof img.decode === 'function') {
+    try {
+      await img.decode();
+    } catch {
+      // Fall back gracefully if decode rejects on already-loaded data URLs
+    }
+  }
+  return img;
 }
 
 /**
@@ -377,21 +400,110 @@ export async function renderPerspectiveScan(options: {
   }
   dctx.putImageData(dstImg, 0, 0);
 
-  // Automatic micro-deskew so photographed forms & lines sit razor straight (0.0 deg)
+  // Automatic keystone homography rectification + two-pass micro-deskew so off-axis forms sit razor flat (0.0 deg)
   let straightCanvas = dstCanvas;
-  const skewDeg = estimateGlobalSkewDeg(dstData, dw, dh);
-  if (Math.abs(skewDeg) >= 0.4) {
+  let workingPixels: Uint8ClampedArray = dstData;
+  const applyKeystoneWarp = (source: HTMLCanvasElement, kQuad: Quad): HTMLCanvasElement => {
+    const kCanvas = document.createElement('canvas');
+    const kw = source.width;
+    const kh = source.height;
+    kCanvas.width = kw;
+    kCanvas.height = kh;
+    const kctx = kCanvas.getContext('2d', { willReadFrequently: true });
+    const srcCtx = source.getContext('2d', { willReadFrequently: true });
+    if (!kctx || !srcCtx) return source;
+    const sImg = srcCtx.getImageData(0, 0, kw, kh).data;
+    const outImg = kctx.createImageData(kw, kh);
+    const outData = outImg.data;
+    const dstRect: [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }] = [
+      { x: 0, y: 0 },
+      { x: kw - 1, y: 0 },
+      { x: kw - 1, y: kh - 1 },
+      { x: 0, y: kh - 1 },
+    ];
+    const srcTrap: [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }] = [
+      { x: kQuad[0].x * (kw - 1), y: kQuad[0].y * (kh - 1) },
+      { x: kQuad[1].x * (kw - 1), y: kQuad[1].y * (kh - 1) },
+      { x: kQuad[2].x * (kw - 1), y: kQuad[2].y * (kh - 1) },
+      { x: kQuad[3].x * (kw - 1), y: kQuad[3].y * (kh - 1) },
+    ];
+    const khom = computeHomography(dstRect, srcTrap);
+    if (!khom) return source;
+
+    for (let y = 0; y < kh; y++) {
+      for (let x = 0; x < kw; x++) {
+        const mapped = applyHomography(khom, x, y);
+        const outIdx = (y * kw + x) * 4;
+        if (mapped.x < 0 || mapped.x >= kw - 1 || mapped.y < 0 || mapped.y >= kh - 1) {
+          outData[outIdx] = 255;
+          outData[outIdx + 1] = 255;
+          outData[outIdx + 2] = 255;
+          outData[outIdx + 3] = 255;
+          continue;
+        }
+        const x0 = Math.floor(mapped.x);
+        const y0 = Math.floor(mapped.y);
+        const dx = mapped.x - x0;
+        const dy = mapped.y - y0;
+        const i00 = (y0 * kw + x0) * 4;
+        const i10 = (y0 * kw + x0 + 1) * 4;
+        const i01 = ((y0 + 1) * kw + x0) * 4;
+        const i11 = ((y0 + 1) * kw + x0 + 1) * 4;
+        const w00 = (1 - dx) * (1 - dy);
+        const w10 = dx * (1 - dy);
+        const w01 = (1 - dx) * dy;
+        const w11 = dx * dy;
+        outData[outIdx] = sImg[i00] * w00 + sImg[i10] * w10 + sImg[i01] * w01 + sImg[i11] * w11;
+        outData[outIdx + 1] =
+          sImg[i00 + 1] * w00 + sImg[i10 + 1] * w10 + sImg[i01 + 1] * w01 + sImg[i11 + 1] * w11;
+        outData[outIdx + 2] =
+          sImg[i00 + 2] * w00 + sImg[i10 + 2] * w10 + sImg[i01 + 2] * w01 + sImg[i11 + 2] * w11;
+        outData[outIdx + 3] = 255;
+      }
+    }
+    kctx.putImageData(outImg, 0, 0);
+    return kCanvas;
+  };
+
+  // Step 1: Correct vertical keystone fan (e.g. top -0.7°, bottom +2.0° from off-axis camera tilt)
+  const keystone = estimateKeystoneQuad(workingPixels, dw, dh);
+  if (keystone) {
+    straightCanvas = applyKeystoneWarp(straightCanvas, keystone.quad);
+    const kctx = straightCanvas.getContext('2d', { willReadFrequently: true });
+    if (kctx) {
+      workingPixels = kctx.getImageData(0, 0, straightCanvas.width, straightCanvas.height).data;
+    }
+  }
+
+  const applyDeskewRotation = (source: HTMLCanvasElement, angleDeg: number): HTMLCanvasElement => {
     const sCanvas = document.createElement('canvas');
-    sCanvas.width = dw;
-    sCanvas.height = dh;
-    const sctx = sCanvas.getContext('2d');
-    if (sctx) {
-      sctx.fillStyle = '#FFFFFF';
-      sctx.fillRect(0, 0, dw, dh);
-      sctx.translate(dw / 2, dh / 2);
-      sctx.rotate((-skewDeg * Math.PI) / 180);
-      sctx.drawImage(dstCanvas, -dw / 2, -dh / 2);
-      straightCanvas = sCanvas;
+    sCanvas.width = source.width;
+    sCanvas.height = source.height;
+    const sctx = sCanvas.getContext('2d', { willReadFrequently: true });
+    if (!sctx) return source;
+    const fitScale = computeDeskewFitScale(source.width, source.height, angleDeg);
+    sctx.fillStyle = '#FFFFFF';
+    sctx.fillRect(0, 0, source.width, source.height);
+    sctx.translate(source.width / 2, source.height / 2);
+    sctx.rotate((-angleDeg * Math.PI) / 180);
+    sctx.scale(fitScale, fitScale);
+    sctx.drawImage(source, -source.width / 2, -source.height / 2);
+    return sCanvas;
+  };
+
+  // Step 2: Two-pass uniform micro-deskew lock
+  const skewDeg = estimateSkewAngle(workingPixels, straightCanvas.width, straightCanvas.height);
+  if (Math.abs(skewDeg) >= 0.22) {
+    straightCanvas = applyDeskewRotation(straightCanvas, skewDeg);
+    if (Math.abs(skewDeg) >= 0.4) {
+      const checkCtx = straightCanvas.getContext('2d', { willReadFrequently: true });
+      if (checkCtx) {
+        const checkPixels = checkCtx.getImageData(0, 0, straightCanvas.width, straightCanvas.height).data;
+        const residual = estimateSkewAngle(checkPixels, straightCanvas.width, straightCanvas.height);
+        if (Math.abs(residual) >= 0.22 && Math.abs(residual) <= 5.0) {
+          straightCanvas = applyDeskewRotation(straightCanvas, residual);
+        }
+      }
     }
   }
 
@@ -553,77 +665,6 @@ function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: nu
 }
 
 /**
- * Estimate dominant printed-text skew angle in degrees (-5.5..+5.5) by maximizing
- * horizontal row-projection variance on a downscaled binary ink map.
- * Positive return value means text tilts CLOCKWISE (down to the right), so rotating by -deg straightens it.
- */
-function estimateGlobalSkewDeg(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number
-): number {
-  const tw = 180;
-  const th = Math.max(100, Math.round((height / Math.max(1, width)) * tw));
-  // Build compact binary ink points from central 80% of page
-  const xs: number[] = [];
-  const ys: number[] = [];
-  const sx = width / tw;
-  const sy = height / th;
-  const yStart = Math.floor(th * 0.08);
-  const yEnd = Math.ceil(th * 0.92);
-  const xStart = Math.floor(tw * 0.06);
-  const xEnd = Math.ceil(tw * 0.94);
-
-  for (let y = yStart; y < yEnd; y++) {
-    const py = Math.min(height - 1, Math.floor(y * sy));
-    for (let x = xStart; x < xEnd; x++) {
-      const px = Math.min(width - 1, Math.floor(x * sx));
-      const i = (py * width + px) * 4;
-      const lum = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
-      if (lum < 175) {
-        xs.push(x - tw * 0.5);
-        ys.push(y - th * 0.5);
-      }
-    }
-  }
-  if (xs.length < 180) return 0;
-
-  // Subsample if super dense so scoring runs in < 5ms
-  const stride = Math.max(1, Math.floor(xs.length / 2600));
-  const bins = new Int32Array(th + 20);
-  let bestAngle = 0;
-  let bestScore = -1;
-  let zeroScore = 0;
-
-  for (let deg = -5.5; deg <= 5.501; deg += 0.25) {
-    const rad = (-deg * Math.PI) / 180;
-    const sin = Math.sin(rad);
-    const cos = Math.cos(rad);
-    bins.fill(0);
-    for (let k = 0; k < xs.length; k += stride) {
-      const ry = Math.round(xs[k] * sin + ys[k] * cos + th * 0.5 + 10);
-      if (ry >= 0 && ry < bins.length) bins[ry]++;
-    }
-    let score = 0;
-    for (let b = 0; b < bins.length - 1; b++) {
-      const d = bins[b + 1] - bins[b];
-      score += d * d;
-    }
-    if (Math.abs(deg) < 0.01) zeroScore = score;
-    if (score > bestScore) {
-      bestScore = score;
-      bestAngle = deg;
-    }
-  }
-
-  // Only deskew when projection peak is meaningfully stronger than 0 deg
-  if (Math.abs(bestAngle) < 0.4 || bestScore < zeroScore * 1.12) {
-    return 0;
-  }
-  return Math.round(bestAngle * 100) / 100;
-}
-
-/**
  * Draw a softly feathered rounded rectangle so erased regions blend seamlessly into paper.
  */
 function fillFeatheredRect(
@@ -720,7 +761,7 @@ function expandEraseBoundsToInk(
   let gap = 0;
   for (let py = ey0 - 1; py >= minY; py--) {
     const ratio = rowInkRatio(py, ex0, ex1);
-    if (ratio > 0.72) break; // horizontal divider rule — protect it!
+    if (ratio > 0.6) break; // horizontal divider rule — protect it!
     if (ratio > 0.01) {
       ey0 = py;
       gap = 0;
@@ -734,7 +775,7 @@ function expandEraseBoundsToInk(
   gap = 0;
   for (let py = ey1 + 1; py <= maxY; py++) {
     const ratio = rowInkRatio(py, ex0, ex1);
-    if (ratio > 0.72) break;
+    if (ratio > 0.6) break;
     if (ratio > 0.01) {
       ey1 = py;
       gap = 0;
@@ -772,17 +813,25 @@ function expandEraseBoundsToInk(
   return { x0: ex0, y0: ey0, x1: ex1, y1: ey1 };
 }
 
+export interface RenderedTranslationResult {
+  dataUrl: string;
+  translatedBlocks: OcrBlock[];
+  deskewDeg: number;
+  fitScale: number;
+}
+
 /**
  * Hybrid in-place visual document translation:
- * 1. Automatically detects & deskews tilted pages so every line sits crisp & horizontal.
- * 2. Expands each erase patch around real printed ink (zero ghost English letters underneath!).
- * 3. Protects horizontal form rules & renders proportionally sized non-overlapping translated text.
+ * 1. Automatically detects & deskews tilted pages with corner-safe fit scaling so every line sits crisp & horizontal.
+ * 2. Uses page-wide consensus line angle so noisy OCR angles never twist individual translated lines.
+ * 3. Expands each erase patch around real printed ink (zero ghost original letters underneath!).
+ * 4. Returns synchronized deskewed translatedBlocks so invisible selectable OCR & PDF match pixel-for-pixel.
  */
 export async function renderTranslatedPageImage(options: {
   baseDataUrl: string;
   originalBlocks: OcrBlock[];
   translatedBlocks: OcrBlock[];
-}): Promise<string> {
+}): Promise<RenderedTranslationResult> {
   const { baseDataUrl, originalBlocks, translatedBlocks } = options;
   const img = await loadImage(baseDataUrl);
   const w = img.naturalWidth || 900;
@@ -799,7 +848,8 @@ export async function renderTranslatedPageImage(options: {
 
   // Detect any residual global page skew (common in photographed forms!)
   const rawPixels = rawCtx.getImageData(0, 0, w, h).data;
-  const globalSkewDeg = estimateGlobalSkewDeg(rawPixels, w, h);
+  const globalSkewDeg = estimateSkewAngle(rawPixels, w, h);
+  const fitScale = Math.abs(globalSkewDeg) >= 0.25 ? computeDeskewFitScale(w, h, globalSkewDeg) : 1;
 
   const canvas = document.createElement('canvas');
   canvas.width = w;
@@ -809,10 +859,11 @@ export async function renderTranslatedPageImage(options: {
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, w, h);
 
-  if (Math.abs(globalSkewDeg) >= 0.4) {
+  if (Math.abs(globalSkewDeg) >= 0.25) {
     ctx.save();
     ctx.translate(w / 2, h / 2);
     ctx.rotate((-globalSkewDeg * Math.PI) / 180);
+    ctx.scale(fitScale, fitScale);
     ctx.drawImage(rawCanvas, -w / 2, -h / 2);
     ctx.restore();
   } else {
@@ -821,21 +872,48 @@ export async function renderTranslatedPageImage(options: {
 
   const srcPixels = ctx.getImageData(0, 0, w, h).data;
 
-  // Map a point from original image space into deskewed canvas space
-  const deskewRad = (-globalSkewDeg * Math.PI) / 180;
+  // Map a point from original image space into deskewed + fitScaled canvas space
+  const deskewDegApplied = Math.abs(globalSkewDeg) >= 0.25 ? -globalSkewDeg : 0;
+  const deskewRad = (deskewDegApplied * Math.PI) / 180;
   const dCos = Math.cos(deskewRad);
   const dSin = Math.sin(deskewRad);
   const mapPoint = (px: number, py: number) => {
-    const dx = px - w / 2;
-    const dy = py - h / 2;
+    const dx = (px - w / 2) * fitScale;
+    const dy = (py - h / 2) * fitScale;
     return {
       x: w / 2 + dx * dCos - dy * dSin,
       y: h / 2 + dx * dSin + dy * dCos,
     };
   };
 
-  // Sample original colors & transform boxes into deskewed coordinates
+  // Compute page-wide consensus angle so individual hallucinated LLM angles never twist a single line
   const count = Math.min(originalBlocks.length, translatedBlocks.length);
+  const angleInputs: Array<number | undefined> = [];
+  for (let i = 0; i < count; i++) {
+    angleInputs.push(originalBlocks[i]?.angleDeg ?? translatedBlocks[i]?.angleDeg);
+  }
+  const { resolveBlockAngle } = resolveConsensusTextAngle(
+    angleInputs,
+    Math.abs(globalSkewDeg) >= 0.25 ? globalSkewDeg : 0
+  );
+
+  // Sync every returned block box with the exact deskewed + fitScaled canvas geometry
+  const syncedTranslatedBlocks: OcrBlock[] = translatedBlocks.map((trans, i) => {
+    const orig = originalBlocks[i];
+    const baseBox = orig?.box ?? trans.box;
+    const relAngleDeg = resolveBlockAngle(orig?.angleDeg ?? trans.angleDeg);
+    const syncedBox =
+      deskewDegApplied !== 0 || fitScale !== 1
+        ? rotateNormalizedBox(baseBox, deskewDegApplied, w, h, fitScale)
+        : baseBox;
+    return {
+      ...trans,
+      box: syncedBox,
+      angleDeg: relAngleDeg,
+    };
+  });
+
+  // Sample original colors & transform boxes into deskewed coordinates
   const rawItems: Array<{
     x0: number;
     y0: number;
@@ -856,19 +934,20 @@ export async function renderTranslatedPageImage(options: {
 
   for (let i = 0; i < count; i++) {
     const orig = originalBlocks[i];
-    const trans = translatedBlocks[i];
+    const trans = syncedTranslatedBlocks[i];
     if (!orig?.box || !trans?.text?.trim()) continue;
     if (orig.text.trim() === trans.text.trim()) continue;
     const [ymin, xmin, ymax, xmax] = orig.box;
     const ox = clamp((xmin / 1000) * w, 0, w - 4);
     const oy = clamp((ymin / 1000) * h, 0, h - 4);
-    const bw = Math.max(14, ((xmax - xmin) / 1000) * w);
-    const bh = Math.max(10, ((ymax - ymin) / 1000) * h);
-    const centerMapped = mapPoint(ox + bw / 2, oy + bh / 2);
+    const bw = Math.max(14, ((xmax - xmin) / 1000) * w * fitScale);
+    const bh = Math.max(10, ((ymax - ymin) / 1000) * h * fitScale);
+    const centerMapped = mapPoint(
+      ox + ((xmax - xmin) / 2000) * w,
+      oy + ((ymax - ymin) / 2000) * h
+    );
 
-    // Remaining angle relative to already-deskewed canvas (ignore tiny noise < 2.2 deg)
-    const rawRelAngle = (orig.angleDeg ?? trans.angleDeg ?? 0) - globalSkewDeg;
-    const relAngleDeg = Math.abs(rawRelAngle) >= 2.2 ? clampOcrAngle(rawRelAngle) : 0;
+    const relAngleDeg = trans.angleDeg ?? 0;
     const angleRad = (relAngleDeg * Math.PI) / 180;
 
     const colors = sampleRotatedBoxColors(srcPixels, w, h, centerMapped.x, centerMapped.y, bw, bh, angleRad);
@@ -891,26 +970,63 @@ export async function renderTranslatedPageImage(options: {
     });
   }
 
+  // Build full vertical collision map from ALL original blocks (including unchanged/skipped lines!)
+  // so erasing a translated line NEVER clips an adjacent unchanged line like a street address.
+  const allBlockRects = originalBlocks
+    .map((orig, i) => {
+      if (!orig?.box) return null;
+      const [ymin, xmin, ymax, xmax] = orig.box;
+      const ox = clamp((xmin / 1000) * w, 0, w - 4);
+      const oy = clamp((ymin / 1000) * h, 0, h - 4);
+      const bw = Math.max(14, ((xmax - xmin) / 1000) * w * fitScale);
+      const bh = Math.max(10, ((ymax - ymin) / 1000) * h * fitScale);
+      const centerMapped = mapPoint(
+        ox + ((xmax - xmin) / 2000) * w,
+        oy + ((ymax - ymin) / 2000) * h
+      );
+      return {
+        origIdx: i,
+        x0: centerMapped.x - bw / 2,
+        y0: centerMapped.y - bh / 2,
+        x1: centerMapped.x + bw / 2,
+        y1: centerMapped.y + bh / 2,
+        cy: centerMapped.y,
+      };
+    })
+    .filter((r): r is NonNullable<typeof r> => r !== null);
+
   // Sort top-to-bottom so neighbor vertical clearance prevents erasing adjacent lines
   const ordered = [...rawItems].sort((a, b) => a.cy - b.cy);
 
-  // Pass 1: expand each erase patch to capture 100% of clipped/skewed ink glyphs and erase cleanly
-  const eraseRects = ordered.map((item, idx) => {
-    // Only apply tight axis-aligned ink expansion for nearly horizontal lines (which is 99% after deskew!)
-    if (Math.abs(item.angleRad) < 0.05) {
-      let topLimit = 0;
-      let botLimit = h - 1;
-      for (let j = 0; j < ordered.length; j++) {
-        if (j === idx) continue;
-        const other = ordered[j];
-        const xOverlap = Math.min(item.x1, other.x1) - Math.max(item.x0, other.x0);
-        if (xOverlap <= 10) continue;
-        if (other.cy < item.cy) {
-          topLimit = Math.max(topLimit, (other.y1 + item.y0) / 2);
-        } else {
-          botLimit = Math.min(botLimit, (item.y1 + other.y0) / 2);
-        }
+  // Pass 1: expand each erase patch to capture 100% of clipped/skewed ink glyphs without invading neighbors
+  const eraseRects = ordered.map((item) => {
+    let topLimit = 0;
+    let botLimit = h - 1;
+    for (const other of allBlockRects) {
+      // Skip self (same center & bounds)
+      if (
+        Math.abs(other.cy - item.cy) < 2 &&
+        Math.abs(other.x0 - item.x0) < 4 &&
+        Math.abs(other.x1 - item.x1) < 4
+      ) {
+        continue;
       }
+      const xOverlap = Math.min(item.x1, other.x1) - Math.max(item.x0, other.x0);
+      if (xOverlap <= 8) continue;
+      if (other.cy < item.cy) {
+        const safeMid = other.y1 <= item.y0 ? (other.y1 + item.y0) / 2 : other.y1;
+        topLimit = Math.max(topLimit, safeMid + 1);
+      } else {
+        const safeMid = item.y1 <= other.y0 ? (item.y1 + other.y0) / 2 : other.y0;
+        botLimit = Math.min(botLimit, safeMid - 1);
+      }
+    }
+    // Keep a valid interval even for tightly packed lines
+    const clampedTopLimit = Math.min(topLimit, item.y0);
+    const clampedBotLimit = Math.max(botLimit, item.y1);
+
+    if (Math.abs(item.angleRad) < 0.08) {
+      // Axis-aligned ink expansion catches slightly clipped letters cleanly while protecting divider lines & neighbors
       const exp = expandEraseBoundsToInk(
         srcPixels,
         w,
@@ -919,24 +1035,30 @@ export async function renderTranslatedPageImage(options: {
         item.y0,
         item.x1,
         item.y1,
-        topLimit,
-        botLimit,
+        clampedTopLimit,
+        clampedBotLimit,
         item.bgLuma
       );
+      const safeY0 = Math.max(clampedTopLimit, exp.y0);
+      const safeY1 = Math.min(clampedBotLimit, exp.y1);
       return {
         item,
         cx: (exp.x0 + exp.x1) / 2,
-        cy: (exp.y0 + exp.y1) / 2,
+        cy: (safeY0 + safeY1) / 2,
         bw: exp.x1 - exp.x0,
-        bh: exp.y1 - exp.y0,
+        bh: Math.max(item.bh * 0.85, safeY1 - safeY0),
+        padY: Math.max(0, Math.min(2, (safeY0 - clampedTopLimit) * 0.5, (clampedBotLimit - safeY1) * 0.5)),
       };
     }
+
+    // For genuinely angled stamps/lines, add generous oriented clearance so no ghost glyphs peek out
     return {
       item,
       cx: item.cx,
       cy: item.cy,
-      bw: item.bw,
-      bh: item.bh,
+      bw: item.bw + 12,
+      bh: item.bh + 6,
+      padY: 1,
     };
   });
 
@@ -946,10 +1068,10 @@ export async function renderTranslatedPageImage(options: {
     ctx.rotate(r.item.angleRad);
     fillFeatheredRect(
       ctx,
-      -r.bw / 2 - 3,
-      -r.bh / 2 - 2,
-      r.bw + 6,
-      r.bh + 4,
+      -r.bw / 2 - 4,
+      -r.bh / 2 - r.padY,
+      r.bw + 8,
+      r.bh + r.padY * 2,
       r.item.bgR,
       r.item.bgG,
       r.item.bgB
@@ -957,17 +1079,128 @@ export async function renderTranslatedPageImage(options: {
     ctx.restore();
   }
 
-  // Pass 2: render crisp translated text strictly aligned with zero collisions
+  // Pass 2: render crisp translated text strictly aligned, matching original ink weight, style, italic, underline & height
+  const measureBoxInkMetrics = (
+    itemX0: number,
+    itemY0: number,
+    itemBw: number,
+    itemBh: number,
+    bgLuma: number
+  ): { capHeightPx: number; inkBoldRatio: number; inkBaselineOffset: number } => {
+    const sx0 = Math.max(0, Math.floor(itemX0));
+    const sy0 = Math.max(0, Math.floor(itemY0));
+    const sx1 = Math.min(w - 1, Math.ceil(itemX0 + itemBw));
+    const sy1 = Math.min(h - 1, Math.ceil(itemY0 + itemBh));
+    const inkThresh = Math.min(198, Math.max(75, bgLuma - 42));
+    let minY = sy1;
+    let maxY = sy0;
+    let inkCount = 0;
+    let boxArea = 0;
+    const stepX = itemBw > 220 ? 2 : 1;
+
+    for (let y = sy0; y <= sy1; y++) {
+      let rowInk = 0;
+      for (let x = sx0; x <= sx1; x += stepX) {
+        const i = (y * w + x) * 4;
+        const lum = 0.299 * srcPixels[i] + 0.587 * srcPixels[i + 1] + 0.114 * srcPixels[i + 2];
+        boxArea++;
+        if (lum < inkThresh) {
+          rowInk++;
+          inkCount++;
+        }
+      }
+      if (rowInk > 0) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+
+    const spanH = maxY >= minY ? maxY - minY + 1 : itemBh * 0.72;
+    const capHeightPx = clamp(spanH, itemBh * 0.42, itemBh * 0.96);
+    const inkBoldRatio = boxArea > 0 ? inkCount / boxArea : 0.14;
+    const inkCenter = maxY >= minY ? (minY + maxY) * 0.5 : itemY0 + itemBh * 0.5;
+    const inkBaselineOffset = clamp(inkCenter - (itemY0 + itemBh * 0.5), -itemBh * 0.18, itemBh * 0.18);
+    return { capHeightPx, inkBoldRatio, inkBaselineOffset };
+  };
+
   const placedSlots: Array<{ x1: number; x2: number; y1: number; y2: number }> = [];
   ctx.textBaseline = 'middle';
 
   for (const r of eraseRects) {
     const item = r.item;
     const text = item.block.text.trim();
-    const weight = item.block.bold ? '700' : '500';
-    const fontFamily = '"DM Sans", "Helvetica Neue", Arial, sans-serif';
-    const isNarrowBox = r.bh / Math.max(1, r.bw) > 0.25 || text.length > 68;
+    const inkMetrics = measureBoxInkMetrics(item.x0, item.y0, item.bw, item.bh, item.bgLuma);
+    const typo = resolveBlockTypography({
+      fontStyle: item.block.fontStyle,
+      weight: item.block.weight,
+      bold: item.block.bold,
+      italic: item.block.italic,
+      underline: item.block.underline,
+      inkBoldRatio: inkMetrics.inkBoldRatio,
+    });
+    const baseFontWeight = typo.fontWeight;
+    const boldWeight = Math.max(700, baseFontWeight);
+    const blockDefaultBold = Boolean(item.block.bold || baseFontWeight >= 600);
+    const fontForWeight = (sz: number, isBold: boolean) =>
+      `${typo.fontStyleCss} ${isBold ? boldWeight : baseFontWeight} ${sz}px ${typo.fontFamily}`;
 
+    const rawFormatted = item.block.formattedText || item.block.text;
+    const richRuns = parseInlineBoldRuns(rawFormatted, blockDefaultBold);
+    const hasMixedRuns = richRuns.some((seg) => seg.bold) && richRuns.some((seg) => !seg.bold);
+
+    const measureRichLineWidth = (sz: number, segs: InlineTextRun[]): number => {
+      let total = 0;
+      for (const seg of segs) {
+        if (!seg.text) continue;
+        ctx.font = fontForWeight(sz, seg.bold);
+        total += ctx.measureText(seg.text).width;
+      }
+      return total;
+    };
+
+    const wrapRichRuns = (sz: number, maxW: number): InlineTextRun[][] => {
+      const tokens: InlineTextRun[] = [];
+      for (const seg of richRuns) {
+        const parts = seg.text.split(/(\s+)/);
+        for (const part of parts) {
+          if (part) tokens.push({ text: part, bold: seg.bold });
+        }
+      }
+      const wrapped: InlineTextRun[][] = [];
+      let currentLine: InlineTextRun[] = [];
+      let currentW = 0;
+
+      for (const tok of tokens) {
+        const isSpace = /^\s+$/.test(tok.text);
+        if (currentLine.length === 0 && isSpace) continue;
+        ctx.font = fontForWeight(sz, tok.bold);
+        const tw = ctx.measureText(tok.text).width;
+        if (currentLine.length > 0 && !isSpace && currentW + tw > maxW) {
+          // Trim trailing whitespace on finished line
+          while (currentLine.length > 0 && /^\s+$/.test(currentLine[currentLine.length - 1].text)) {
+            currentLine.pop();
+          }
+          wrapped.push(currentLine);
+          currentLine = [tok];
+          currentW = tw;
+        } else {
+          const prev = currentLine[currentLine.length - 1];
+          if (prev && prev.bold === tok.bold) {
+            prev.text += tok.text;
+          } else {
+            currentLine.push({ ...tok });
+          }
+          currentW += tw;
+        }
+      }
+      while (currentLine.length > 0 && /^\s+$/.test(currentLine[currentLine.length - 1].text)) {
+        currentLine.pop();
+      }
+      if (currentLine.length > 0) wrapped.push(currentLine);
+      return wrapped.length > 0 ? wrapped : [[{ text, bold: blockDefaultBold }]];
+    };
+
+    const isNarrowBox = r.bh / Math.max(1, r.bw) > 0.25 || text.length > 68;
     const x1 = item.x0;
     const x2 = item.x1;
     let safeTop = item.y0;
@@ -978,33 +1211,35 @@ export async function renderTranslatedPageImage(options: {
       }
     }
     const maxAvailH = Math.max(10, Math.min(item.bh, item.y1 - safeTop));
-    const drawCy = safeTop + maxAvailH / 2;
+    const drawCy = safeTop + maxAvailH / 2 + inkMetrics.inkBaselineOffset;
 
-    const maxFont = Math.max(9, Math.min(28, Math.round(maxAvailH * (isNarrowBox ? 0.62 : 0.72))));
+    // Calibrate target fontSize directly against measured printed cap-height (tighter visual match!)
+    const targetFromInk = isNarrowBox
+      ? maxAvailH * 0.64
+      : Math.min(maxAvailH * 0.86, inkMetrics.capHeightPx * 1.04);
+    const maxFont = Math.max(9, Math.min(34, Math.round(targetFromInk * 2) / 2));
     const minFont = Math.max(7.5, Math.round(Math.min(9.5, maxAvailH * 0.36)));
 
     let fontSize = maxFont;
-    let lines: string[] = [text];
+    let richLines: InlineTextRun[][] = [richRuns];
 
     if (isNarrowBox) {
       while (fontSize >= minFont) {
-        ctx.font = `${weight} ${fontSize}px ${fontFamily}`;
-        lines = wrapTextLines(ctx, text, item.bw * 0.99);
-        const lh = fontSize * 1.12;
-        if (lines.length * lh <= maxAvailH * 1.1 || fontSize === minFont) break;
+        richLines = wrapRichRuns(fontSize, item.bw * 0.99);
+        const lh = fontSize * 1.14;
+        if (richLines.length * lh <= maxAvailH * 1.1 || fontSize === minFont) break;
         fontSize -= 0.5;
       }
     } else {
       while (fontSize >= minFont) {
-        ctx.font = `${weight} ${fontSize}px ${fontFamily}`;
-        if (ctx.measureText(text).width <= item.bw * 0.99 || fontSize === minFont) break;
+        if (measureRichLineWidth(fontSize, richRuns) <= item.bw * 0.99 || fontSize === minFont) break;
         fontSize -= 0.5;
       }
-      lines = [text];
+      richLines = [richRuns];
     }
 
-    const lineHeight = fontSize * 1.12;
-    const totalH = lines.length * lineHeight;
+    const lineHeight = fontSize * 1.14;
+    const totalH = richLines.length * lineHeight;
     placedSlots.push({
       x1,
       x2,
@@ -1015,21 +1250,68 @@ export async function renderTranslatedPageImage(options: {
     ctx.save();
     ctx.translate(item.cx, drawCy);
     ctx.rotate(item.angleRad);
-    ctx.font = `${weight} ${fontSize}px ${fontFamily}`;
     ctx.fillStyle = item.fg;
+    ctx.strokeStyle = item.fg;
     const align = item.block.align || 'left';
-    ctx.textAlign = align;
     const anchorX = align === 'center' ? 0 : align === 'right' ? item.bw / 2 : -item.bw / 2;
 
     let cursorY = -totalH / 2 + lineHeight / 2;
-    for (const line of lines) {
-      ctx.fillText(line, anchorX, cursorY, item.bw * 0.99);
+    for (const lineRuns of richLines) {
+      const drawMaxW = item.bw * 0.99;
+      if (!hasMixedRuns) {
+        const plainLine = lineRuns.map((s) => s.text).join('');
+        ctx.font = fontForWeight(fontSize, Boolean(lineRuns[0]?.bold));
+        ctx.textAlign = align;
+        ctx.fillText(plainLine, anchorX, cursorY, drawMaxW);
+        if (typo.underline) {
+          const lw = Math.min(drawMaxW, ctx.measureText(plainLine).width);
+          const ulStart = align === 'center' ? anchorX - lw / 2 : align === 'right' ? anchorX - lw : anchorX;
+          const ulY = cursorY + fontSize * 0.44;
+          ctx.lineWidth = Math.max(0.8, fontSize * 0.065);
+          ctx.beginPath();
+          ctx.moveTo(ulStart, ulY);
+          ctx.lineTo(ulStart + lw, ulY);
+          ctx.stroke();
+        }
+      } else {
+        const naturalW = measureRichLineWidth(fontSize, lineRuns);
+        const squeezeX = naturalW > drawMaxW && naturalW > 0 ? drawMaxW / naturalW : 1;
+        const drawnW = naturalW * squeezeX;
+        const lineStartX =
+          align === 'center' ? anchorX - drawnW / 2 : align === 'right' ? anchorX - drawnW : anchorX;
+
+        ctx.save();
+        ctx.textAlign = 'left';
+        ctx.translate(lineStartX, cursorY);
+        if (squeezeX < 1) ctx.scale(squeezeX, 1);
+        let segX = 0;
+        for (const seg of lineRuns) {
+          if (!seg.text) continue;
+          ctx.font = fontForWeight(fontSize, seg.bold);
+          ctx.fillText(seg.text, segX, 0);
+          segX += ctx.measureText(seg.text).width;
+        }
+        if (typo.underline) {
+          const ulY = fontSize * 0.44;
+          ctx.lineWidth = Math.max(0.8, fontSize * 0.065);
+          ctx.beginPath();
+          ctx.moveTo(0, ulY);
+          ctx.lineTo(naturalW, ulY);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
       cursorY += lineHeight;
     }
     ctx.restore();
   }
 
-  return canvas.toDataURL('image/jpeg', 0.94);
+  return {
+    dataUrl: canvas.toDataURL('image/jpeg', 0.94),
+    translatedBlocks: syncedTranslatedBlocks,
+    deskewDeg: Math.abs(globalSkewDeg) >= 0.25 ? globalSkewDeg : 0,
+    fitScale,
+  };
 }
 
 /**
@@ -1060,7 +1342,8 @@ export async function toJpegDataUrl(
  */
 export async function generateDocumentPdf(
   doc: ScannedDocument,
-  useTranslated = false
+  useTranslated = false,
+  maxEdge = 2200
 ): Promise<{
   blob: Blob;
   base64: string;
@@ -1079,7 +1362,7 @@ export async function generateDocumentPdf(
       const imageUrl = showTranslated
         ? page.translatedDataUrl!
         : page.processedDataUrl || page.rawDataUrl;
-      const imgInfo = await toJpegDataUrl(imageUrl, 2200);
+      const imgInfo = await toJpegDataUrl(imageUrl, maxEdge);
 
       const maxW = pageW - margin * 2;
       const maxH = pageH - margin * 2;

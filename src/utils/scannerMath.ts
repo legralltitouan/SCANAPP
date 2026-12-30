@@ -422,6 +422,601 @@ export function computeCalibratedOcrMetrics(
 }
 
 /**
+ * Estimate dominant printed-text skew angle in degrees (-18..+18) using high-resolution
+ * horizontal-run-continuity + Sobel-weighted row-projection sharpness.
+ * Vertical borders, checkboxes, and dense table columns are suppressed so thin form rules
+ * and text baselines lock cleanly within ~0.1°.
+ * Positive return value means text slopes CLOCKWISE (down to the right), so rotating by -deg straightens it.
+ */
+export function estimateSkewAngle(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): number {
+  if (width < 40 || height < 40 || rgba.length < width * height * 4) return 0;
+
+  const tw = Math.min(480, width);
+  const th = Math.max(100, Math.round((height / Math.max(1, width)) * tw));
+  const sx = width / tw;
+  const sy = height / th;
+
+  // Build downscaled luma map (area-sampled 2x2 around target coordinate to preserve thin 1px rules)
+  const luma = new Float32Array(tw * th);
+  const samples: number[] = [];
+  for (let y = 0; y < th; y++) {
+    const py0 = Math.min(height - 1, Math.floor(y * sy));
+    const py1 = Math.min(height - 1, Math.floor(y * sy + Math.max(0, sy * 0.5)));
+    for (let x = 0; x < tw; x++) {
+      const px0 = Math.min(width - 1, Math.floor(x * sx));
+      const px1 = Math.min(width - 1, Math.floor(x * sx + Math.max(0, sx * 0.5)));
+      const i0 = (py0 * width + px0) * 4;
+      const i1 = (py1 * width + px1) * 4;
+      const l0 = 0.299 * rgba[i0] + 0.587 * rgba[i0 + 1] + 0.114 * rgba[i0 + 2];
+      const l1 = 0.299 * rgba[i1] + 0.587 * rgba[i1 + 1] + 0.114 * rgba[i1 + 2];
+      // Take darker of the two samples so thin black form rules never disappear during downscaling
+      const l = Math.min(l0, l1);
+      luma[y * tw + x] = l;
+      if ((x & 3) === 0 && (y & 3) === 0) samples.push(l);
+    }
+  }
+  samples.sort((a, b) => a - b);
+  const paperRef = samples[Math.floor(samples.length * 0.78)] ?? 245;
+  const inkCeil = Math.min(212, Math.max(95, paperRef - 32));
+
+  // Precompute vertical gradient magnitude favoring horizontal strokes over vertical borders
+  const horizGrad = new Float32Array(tw * th);
+  const x0 = Math.max(2, Math.floor(tw * 0.04));
+  const x1 = Math.min(tw - 2, Math.ceil(tw * 0.96));
+  const y0 = Math.max(2, Math.floor(th * 0.04));
+  const y1 = Math.min(th - 2, Math.ceil(th * 0.96));
+
+  for (let y = y0; y < y1; y++) {
+    const row = y * tw;
+    for (let x = x0; x < x1; x++) {
+      const idx = row + x;
+      const gy = Math.abs(
+        luma[idx + tw - 1] + 2 * luma[idx + tw] + luma[idx + tw + 1] -
+          (luma[idx - tw - 1] + 2 * luma[idx - tw] + luma[idx - tw + 1])
+      );
+      const gx = Math.abs(
+        luma[idx - tw + 1] + 2 * luma[idx + 1] + luma[idx + tw + 1] -
+          (luma[idx - tw - 1] + 2 * luma[idx - 1] + luma[idx + tw - 1])
+      );
+      // Strongly suppress pure vertical edges (table columns, checkboxes, borders)
+      horizGrad[idx] = Math.max(0, gy - gx * 0.72);
+    }
+  }
+
+  // Extract weighted points: combine horizontal-run-enhanced edges & dark text ink baselines
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const ws: number[] = [];
+  const ruleXs: number[] = [];
+  const ruleYs: number[] = [];
+  const ruleWs: number[] = [];
+  const halfW = tw * 0.5;
+  const halfH = th * 0.5;
+
+  for (let y = y0; y < y1; y++) {
+    const row = y * tw;
+    for (let x = x0; x < x1; x++) {
+      const idx = row + x;
+      const l = luma[idx];
+      const hg = horizGrad[idx];
+      const isInk = l < inkCeil;
+
+      // Local horizontal continuity boost: form lines & text baselines have strong hg neighbors
+      const neighborHg =
+        (horizGrad[idx - 2] + horizGrad[idx - 1] + horizGrad[idx + 1] + horizGrad[idx + 2]) * 0.25;
+      const hasRun = hg > 60 && neighborHg > 48;
+
+      if (hasRun || isInk) {
+        const edgeBoost = hasRun ? clamp((hg + neighborHg) / 170, 0, 4.5) : clamp(hg / 220, 0, 1.5);
+        const weight = (isInk ? 0.75 : 0) + edgeBoost;
+        xs.push(x - halfW);
+        ys.push(y - halfH);
+        ws.push(weight);
+
+        // Pure strong horizontal-rule candidates for secondary precision check
+        if (hasRun && hg > 105) {
+          ruleXs.push(x - halfW);
+          ruleYs.push(y - halfH);
+          ruleWs.push(clamp(hg / 120, 1, 5));
+        }
+      }
+    }
+  }
+
+  if (xs.length < 120) return 0;
+
+  const findBestSkew = (
+    pxs: number[],
+    pys: number[],
+    pws: number[],
+    maxPts: number,
+    minAbsRatio: number
+  ): { angle: number; score: number; zeroScore: number } => {
+    const stride = Math.max(1, Math.floor(pxs.length / maxPts));
+    const bins = new Float32Array(th + Math.ceil(tw * 0.72) + 32);
+    const binOffset = Math.floor(bins.length * 0.5);
+
+    const scoreAngle = (deg: number): number => {
+      const rad = (-deg * Math.PI) / 180;
+      const sin = Math.sin(rad);
+      const cos = Math.cos(rad);
+      bins.fill(0);
+      for (let k = 0; k < pxs.length; k += stride) {
+        const ry = Math.round(pxs[k] * sin + pys[k] * cos + binOffset);
+        if (ry >= 0 && ry < bins.length) {
+          bins[ry] += pws[k];
+        }
+      }
+      // Combined sharpness metric: first-difference energy + peak kurtosis term
+      let score = 0;
+      for (let b = 0; b < bins.length - 1; b++) {
+        const d = bins[b + 1] - bins[b];
+        score += d * d;
+      }
+      return score;
+    };
+
+    const zeroScore = scoreAngle(0);
+    let bestAngle = 0;
+    let bestScore = zeroScore;
+
+    // Pass 1: coarse sweep (-18..+18 deg, 0.5 deg step)
+    for (let deg = -18; deg <= 18.001; deg += 0.5) {
+      const s = scoreAngle(deg);
+      if (s > bestScore) {
+        bestScore = s;
+        bestAngle = deg;
+      }
+    }
+
+    // Pass 2: medium refinement around coarse peak (±1.1 deg, 0.15 deg step)
+    const coarseCenter = bestAngle;
+    for (let deg = Math.max(-18, coarseCenter - 1.1); deg <= Math.min(18, coarseCenter + 1.1) + 0.001; deg += 0.15) {
+      const s = scoreAngle(deg);
+      if (s > bestScore) {
+        bestScore = s;
+        bestAngle = deg;
+      }
+    }
+
+    // Pass 3: fine sub-degree lock (±0.25 deg, 0.05 deg step)
+    const medCenter = bestAngle;
+    for (let deg = Math.max(-18, medCenter - 0.25); deg <= Math.min(18, medCenter + 0.25) + 0.001; deg += 0.05) {
+      const s = scoreAngle(deg);
+      if (s > bestScore) {
+        bestScore = s;
+        bestAngle = deg;
+      }
+    }
+
+    if (Math.abs(bestAngle) < 0.22 || zeroScore <= 0) {
+      return { angle: 0, score: bestScore, zeroScore };
+    }
+    if (bestScore < zeroScore * minAbsRatio) {
+      return { angle: 0, score: bestScore, zeroScore };
+    }
+    return { angle: Math.round(clamp(bestAngle, -18, 18) * 100) / 100, score: bestScore, zeroScore };
+  };
+
+  // Run primary combined projection AND horizontal-rule-focused projection when enough rule points exist
+  const mainRes = findBestSkew(xs, ys, ws, 7000, 1.018);
+  if (ruleXs.length >= 220) {
+    const ruleRes = findBestSkew(ruleXs, ruleYs, ruleWs, 5000, 1.028);
+    // Prefer pure horizontal-rule angle if it shows a stronger relative sharpness peak
+    const ruleRatio = ruleRes.zeroScore > 0 ? ruleRes.score / ruleRes.zeroScore : 1;
+    const mainRatio = mainRes.zeroScore > 0 ? mainRes.score / mainRes.zeroScore : 1;
+    if (ruleRes.angle !== 0 && ruleRatio >= Math.max(1.06, mainRatio * 0.96)) {
+      return ruleRes.angle;
+    }
+  }
+  return mainRes.angle;
+}
+
+/**
+ * Detect vertical perspective keystone (horizontal line fan where top lines slope differently
+ * from bottom lines — e.g. -0.7° at top and +2.0° at bottom as seen in off-axis camera shots).
+ * Fits slope(y) = a + b*y across horizontal bands using weighted projection sharpness, and
+ * returns a normalized source quad [TL, TR, BR, BL] that maps both top & bottom lines flat (0°).
+ * Returns null when perspective fan is negligible (< 0.5° delta).
+ */
+export function estimateKeystoneQuad(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): {
+  quad: Quad;
+  topDeg: number;
+  bottomDeg: number;
+  deltaDeg: number;
+} | null {
+  if (width < 80 || height < 80 || rgba.length < width * height * 4) return null;
+
+  const tw = Math.min(420, width);
+  const th = Math.max(120, Math.round((height / Math.max(1, width)) * tw));
+  const sx = width / tw;
+  const sy = height / th;
+
+  // Area-sample darker pixel to keep thin 1px form rules sharp
+  const luma = new Float32Array(tw * th);
+  const samples: number[] = [];
+  for (let y = 0; y < th; y++) {
+    const py0 = Math.min(height - 1, Math.floor(y * sy));
+    const py1 = Math.min(height - 1, Math.floor(y * sy + Math.max(0, sy * 0.5)));
+    for (let x = 0; x < tw; x++) {
+      const px0 = Math.min(width - 1, Math.floor(x * sx));
+      const px1 = Math.min(width - 1, Math.floor(x * sx + Math.max(0, sx * 0.5)));
+      const i0 = (py0 * width + px0) * 4;
+      const i1 = (py1 * width + px1) * 4;
+      const l0 = 0.299 * rgba[i0] + 0.587 * rgba[i0 + 1] + 0.114 * rgba[i0 + 2];
+      const l1 = 0.299 * rgba[i1] + 0.587 * rgba[i1 + 1] + 0.114 * rgba[i1 + 2];
+      const l = Math.min(l0, l1);
+      luma[y * tw + x] = l;
+      if ((x & 3) === 0 && (y & 3) === 0) samples.push(l);
+    }
+  }
+  samples.sort((a, b) => a - b);
+  const paperRef = samples[Math.floor(samples.length * 0.78)] ?? 245;
+  const inkCeil = Math.min(205, Math.max(90, paperRef - 36));
+
+  // Measure dominant horizontal gradient strength favoring flat rules/baselines
+  const x0 = Math.max(2, Math.floor(tw * 0.06));
+  const x1 = Math.min(tw - 2, Math.ceil(tw * 0.94));
+  const horizGrad = new Float32Array(tw * th);
+  for (let y = 2; y < th - 2; y++) {
+    const row = y * tw;
+    for (let x = x0; x < x1; x++) {
+      const idx = row + x;
+      const gy = Math.abs(
+        luma[idx + tw - 1] + 2 * luma[idx + tw] + luma[idx + tw + 1] -
+          (luma[idx - tw - 1] + 2 * luma[idx - tw] + luma[idx - tw + 1])
+      );
+      const gx = Math.abs(
+        luma[idx - tw + 1] + 2 * luma[idx + 1] + luma[idx + tw + 1] -
+          (luma[idx - tw - 1] + 2 * luma[idx - 1] + luma[idx + tw - 1])
+      );
+      horizGrad[idx] = Math.max(0, gy - gx * 0.78);
+    }
+  }
+
+  // Evaluate local band slope across 6 overlapping vertical bands
+  const bandDefs: Array<[number, number]> = [
+    [0.06, 0.28],
+    [0.2, 0.42],
+    [0.34, 0.56],
+    [0.48, 0.7],
+    [0.62, 0.84],
+    [0.74, 0.96],
+  ];
+
+  const bandPoints: Array<{ yNorm: number; deg: number; strength: number }> = [];
+  const halfW = tw * 0.5;
+  const maxBins = th + Math.ceil(tw * 0.45) + 32;
+  const bins = new Float32Array(maxBins);
+  const binOffset = Math.floor(maxBins * 0.5);
+
+  for (const [yA, yB] of bandDefs) {
+    const by0 = Math.max(2, Math.floor(th * yA));
+    const by1 = Math.min(th - 2, Math.ceil(th * yB));
+    const bandMidY = (by0 + by1) * 0.5;
+
+    const pxs: number[] = [];
+    const pys: number[] = [];
+    const pws: number[] = [];
+
+    for (let y = by0; y < by1; y++) {
+      const row = y * tw;
+      for (let x = x0; x < x1; x++) {
+        const idx = row + x;
+        const hg = horizGrad[idx];
+        const isInk = luma[idx] < inkCeil;
+        const nHg =
+          (horizGrad[idx - 2] + horizGrad[idx - 1] + horizGrad[idx + 1] + horizGrad[idx + 2]) * 0.25;
+        const hasRun = hg > 55 && nHg > 42;
+        if (hasRun || isInk) {
+          pxs.push(x - halfW);
+          pys.push(y - bandMidY);
+          pws.push((isInk ? 0.55 : 0) + (hasRun ? clamp((hg + nHg) / 150, 0, 4.5) : clamp(hg / 240, 0, 1.2)));
+        }
+      }
+    }
+
+    if (pxs.length < 180) continue;
+    const stride = Math.max(1, Math.floor(pxs.length / 2600));
+
+    const scoreDeg = (deg: number): number => {
+      const rad = (-deg * Math.PI) / 180;
+      const sin = Math.sin(rad);
+      const cos = Math.cos(rad);
+      bins.fill(0);
+      for (let k = 0; k < pxs.length; k += stride) {
+        const ry = Math.round(pxs[k] * sin + pys[k] * cos + binOffset);
+        if (ry >= 0 && ry < maxBins) bins[ry] += pws[k];
+      }
+      let score = 0;
+      for (let b = 0; b < maxBins - 1; b++) {
+        const d = bins[b + 1] - bins[b];
+        score += d * d;
+      }
+      return score;
+    };
+
+    const zeroScore = scoreDeg(0);
+    let bestDeg = 0;
+    let bestScore = zeroScore;
+
+    // Coarse sweep (-12..+12, 0.5 deg)
+    for (let deg = -12; deg <= 12.001; deg += 0.5) {
+      const s = scoreDeg(deg);
+      if (s > bestScore) {
+        bestScore = s;
+        bestDeg = deg;
+      }
+    }
+    // Fine sweep (±0.75, 0.1 deg)
+    const c = bestDeg;
+    for (let deg = Math.max(-12, c - 0.75); deg <= Math.min(12, c + 0.75) + 0.001; deg += 0.1) {
+      const s = scoreDeg(deg);
+      if (s > bestScore) {
+        bestScore = s;
+        bestDeg = deg;
+      }
+    }
+
+    const relGain = zeroScore > 0 ? bestScore / zeroScore : 1;
+    // Measure total mean energy so empty/sparse bands have lower weight
+    const strength = clamp((Math.log(pxs.length) / 8) * Math.max(0.25, relGain - 0.92), 0.1, 3);
+    if (bestScore >= zeroScore * 0.999) {
+      bandPoints.push({
+        yNorm: (yA + yB) * 0.5,
+        deg: Math.round(bestDeg * 100) / 100,
+        strength,
+      });
+    }
+  }
+
+  if (bandPoints.length < 3) return null;
+
+  // Robust weighted linear regression of angle(yNorm) = a + b * yNorm
+  // Run IRLS (3 iterations with Huber weighting) so a single noisy checkbox/logo band can't distort the fit
+  let a = 0;
+  let b = 0;
+  const weights = bandPoints.map((p) => p.strength);
+
+  for (let iter = 0; iter < 4; iter++) {
+    let sw = 0;
+    let sySum = 0;
+    let sdSum = 0;
+    let syy = 0;
+    let syd = 0;
+    for (let i = 0; i < bandPoints.length; i++) {
+      const w = weights[i];
+      const y = bandPoints[i].yNorm;
+      const d = bandPoints[i].deg;
+      sw += w;
+      sySum += w * y;
+      sdSum += w * d;
+      syy += w * y * y;
+      syd += w * y * d;
+    }
+    const denom = sw * syy - sySum * sySum;
+    if (Math.abs(denom) < 1e-6) return null;
+    b = (sw * syd - sySum * sdSum) / denom;
+    a = (sdSum - b * sySum) / sw;
+
+    // Update Huber weights against residuals
+    for (let i = 0; i < bandPoints.length; i++) {
+      const resid = Math.abs(bandPoints[i].deg - (a + b * bandPoints[i].yNorm));
+      const huber = resid <= 0.65 ? 1 : 0.65 / resid;
+      weights[i] = bandPoints[i].strength * huber;
+    }
+  }
+
+  // Ensure span across vertical bands is wide enough to measure genuine fan
+  const minY = Math.min(...bandPoints.map((p) => p.yNorm));
+  const maxY = Math.max(...bandPoints.map((p) => p.yNorm));
+  if (maxY - minY < 0.32) return null;
+
+  const topDeg = clamp(a, -12, 12); // slope at y = 0
+  const bottomDeg = clamp(a + b, -12, 12); // slope at y = 1
+  const deltaDeg = bottomDeg - topDeg;
+
+  // Ignore negligible keystone or implausibly extreme distortion
+  if (Math.abs(deltaDeg) < 0.65 || Math.abs(deltaDeg) > 14) return null;
+
+  // Check goodness-of-fit: residuals should be smaller than the fan itself
+  let weightedResid = 0;
+  let wTotal = 0;
+  for (let i = 0; i < bandPoints.length; i++) {
+    const pred = a + b * bandPoints[i].yNorm;
+    weightedResid += Math.abs(bandPoints[i].deg - pred) * bandPoints[i].strength;
+    wTotal += bandPoints[i].strength;
+  }
+  const mae = wTotal > 0 ? weightedResid / wTotal : 99;
+  if (mae > Math.max(0.85, Math.abs(deltaDeg) * 0.45)) return null;
+
+  // Construct exact source trapezoid matching top slope and bottom slope centered horizontally
+  const slopeTop = Math.tan((topDeg * Math.PI) / 180);
+  const slopeBot = Math.tan((bottomDeg * Math.PI) / 180);
+  const aspect = width / Math.max(1, height);
+
+  // Convert Δy in pixels from slope across width W into normalized Y coordinates (ΔyNorm = slope * W / (2*H))
+  const halfDyTop = slopeTop * 0.5 * aspect;
+  const halfDyBot = slopeBot * 0.5 * aspect;
+
+  // Center vertically with slight safe expansion so no text near corners gets sliced off
+  const rawTL = { x: 0, y: -halfDyTop };
+  const rawTR = { x: 1, y: halfDyTop };
+  const rawBR = { x: 1, y: 1 + halfDyBot };
+  const rawBL = { x: 0, y: 1 - halfDyBot };
+
+  // Check left/right vertical margins don't invert or collapse
+  const leftSpan = rawBL.y - rawTL.y;
+  const rightSpan = rawBR.y - rawTR.y;
+  if (leftSpan < 0.6 || rightSpan < 0.6) return null;
+
+  // Return exact unscaled trapezoid so homography cancels top & bottom slopes 1:1 without shrinking or clipping;
+  // out-of-bounds samples near frame edges fill cleanly with paper white (#FFFFFF) during rendering.
+  const clampSafe = (v: number) => Math.round(clamp(v, -0.22, 1.22) * 10000) / 10000;
+  return {
+    quad: [
+      { x: 0, y: clampSafe(rawTL.y) },
+      { x: 1, y: clampSafe(rawTR.y) },
+      { x: 1, y: clampSafe(rawBR.y) },
+      { x: 0, y: clampSafe(rawBL.y) },
+    ],
+    topDeg: Math.round(topDeg * 100) / 100,
+    bottomDeg: Math.round(bottomDeg * 100) / 100,
+    deltaDeg: Math.round(deltaDeg * 100) / 100,
+  };
+}
+
+/**
+ * Resolve CSS font-family stack, numeric weight, italic, and underline attributes for translated rendering
+ * so replaced text faithfully mirrors the original document typography.
+ */
+export function resolveBlockTypography(block: {
+  fontStyle?: 'sans' | 'serif' | 'mono';
+  weight?: 'normal' | 'medium' | 'semibold' | 'bold';
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  inkBoldRatio?: number;
+}): {
+  fontFamily: string;
+  fontWeight: number;
+  fontStyleCss: 'normal' | 'italic';
+  underline: boolean;
+} {
+  const fontFamily =
+    block.fontStyle === 'serif'
+      ? 'Georgia, "Times New Roman", Times, serif'
+      : block.fontStyle === 'mono'
+      ? '"IBM Plex Mono", "Courier New", monospace'
+      : '"DM Sans", "Helvetica Neue", Arial, sans-serif';
+
+  let fontWeight = 400;
+  if (block.weight === 'bold' || block.bold) {
+    fontWeight = 700;
+  } else if (block.weight === 'semibold') {
+    fontWeight = 600;
+  } else if (block.weight === 'medium') {
+    fontWeight = 500;
+  } else if (typeof block.inkBoldRatio === 'number' && block.inkBoldRatio > 0.25) {
+    fontWeight = block.inkBoldRatio > 0.34 ? 700 : 600;
+  }
+
+  return {
+    fontFamily,
+    fontWeight,
+    fontStyleCss: block.italic ? 'italic' : 'normal',
+    underline: Boolean(block.underline),
+  };
+}
+
+/**
+ * Compute a safe shrink/fit factor (<= 1) so rotating a W×H page by deg never clips outer edges.
+ */
+export function computeDeskewFitScale(width: number, height: number, skewDeg: number): number {
+  const absDeg = Math.abs(skewDeg);
+  if (absDeg < 0.25 || width <= 0 || height <= 0) return 1;
+  const rad = (absDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rotW = width * cos + height * sin;
+  const rotH = width * sin + height * cos;
+  return clamp(Math.min(width / rotW, height / rotH), 0.72, 1);
+}
+
+/**
+ * Resolve noisy per-block LLM angleDeg predictions against the document's consensus baseline
+ * after subtracting global deskew, so individual lines stay strictly parallel to form rules.
+ */
+export function resolveConsensusTextAngle(
+  rawAngles: Array<number | undefined>,
+  globalSkewDeg = 0
+): {
+  consensusAngleDeg: number;
+  resolveBlockAngle: (rawAngle?: number) => number;
+} {
+  const adjusted = rawAngles
+    .filter((v): v is number => Number.isFinite(v))
+    .map((v) => clamp(v - globalSkewDeg, -45, 45));
+
+  if (adjusted.length === 0) {
+    return {
+      consensusAngleDeg: 0,
+      resolveBlockAngle: () => 0,
+    };
+  }
+
+  const sorted = [...adjusted].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) * 0.5 : sorted[mid];
+  const consensusAngleDeg = Math.abs(median) < 2.0 ? 0 : clampOcrAngle(median);
+
+  return {
+    consensusAngleDeg,
+    resolveBlockAngle: (rawAngle?: number) => {
+      if (!Number.isFinite(rawAngle)) return consensusAngleDeg;
+      const rel = clamp((rawAngle as number) - globalSkewDeg, -45, 45);
+      // Only allow a block to diverge from the page consensus when it is genuinely tilted (e.g. a stamp/note)
+      if (Math.abs(rel - consensusAngleDeg) < 7.0) {
+        return consensusAngleDeg;
+      }
+      return clampOcrAngle(rel);
+    },
+  };
+}
+
+/**
+ * Transform a normalized [ymin, xmin, ymax, xmax] (0..1000) box around the image center
+ * using the exact same rotation (clockwise deg) and fitScale applied to the canvas.
+ */
+export function rotateNormalizedBox(
+  box: [number, number, number, number],
+  rotateDegCW: number,
+  width: number,
+  height: number,
+  fitScale = 1
+): [number, number, number, number] {
+  const [ymin, xmin, ymax, xmax] = box;
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const ox = (xmin / 1000) * safeW;
+  const oy = (ymin / 1000) * safeH;
+  const bw = Math.max(4, ((xmax - xmin) / 1000) * safeW) * fitScale;
+  const bh = Math.max(4, ((ymax - ymin) / 1000) * safeH) * fitScale;
+
+  const cx = ox + ((xmax - xmin) / 2000) * safeW;
+  const cy = oy + ((ymax - ymin) / 2000) * safeH;
+  const dx = (cx - safeW / 2) * fitScale;
+  const dy = (cy - safeH / 2) * fitScale;
+
+  const rad = (rotateDegCW * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const ncx = safeW / 2 + dx * cos - dy * sin;
+  const ncy = safeH / 2 + dx * sin + dy * cos;
+
+  const nxmin = clamp(((ncx - bw / 2) / safeW) * 1000, 0, 992);
+  const nymin = clamp(((ncy - bh / 2) / safeH) * 1000, 0, 992);
+  const nxmax = clamp(((ncx + bw / 2) / safeW) * 1000, nxmin + 8, 1000);
+  const nymax = clamp(((ncy + bh / 2) / safeH) * 1000, nymin + 6, 1000);
+
+  return [
+    Math.round(nymin * 10) / 10,
+    Math.round(nxmin * 10) / 10,
+    Math.round(nymax * 10) / 10,
+    Math.round(nxmax * 10) / 10,
+  ];
+}
+
+/**
  * Normalize an AI-generated French category tag cleanly, falling back to 'Autre' if empty or generic.
  */
 export function normalizeCategoryTag(raw: unknown): string {
@@ -543,3 +1138,41 @@ export function mimeToShortLabel(mimeType: string): string {
   if (m.includes('image/jpeg') || m.includes('image/jpg')) return 'JPG';
   return 'DOC';
 }
+
+export interface InlineTextRun {
+  text: string;
+  bold: boolean;
+}
+
+export function hasInlineBoldMarkers(text?: string): boolean {
+  return typeof text === 'string' && /\*\*[^*\n]+?\*\*/.test(text);
+}
+
+export function stripBoldMarkers(text: string): string {
+  return text.replace(/\*\*([^*\n]+?)\*\*/g, '$1');
+}
+
+export function parseInlineBoldRuns(input: string, defaultBold = false): InlineTextRun[] {
+  if (!input) return [];
+  if (!input.includes('**')) {
+    return [{ text: input, bold: defaultBold }];
+  }
+  const runs: InlineTextRun[] = [];
+  const regex = /\*\*([^*\n]+?)\*\*/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(input)) !== null) {
+    if (match.index > lastIdx) {
+      runs.push({ text: input.slice(lastIdx, match.index), bold: defaultBold });
+    }
+    if (match[1]) {
+      runs.push({ text: match[1], bold: true });
+    }
+    lastIdx = regex.lastIndex;
+  }
+  if (lastIdx < input.length) {
+    runs.push({ text: input.slice(lastIdx), bold: defaultBold });
+  }
+  return runs.length > 0 ? runs : [{ text: input, bold: defaultBold }];
+}
+

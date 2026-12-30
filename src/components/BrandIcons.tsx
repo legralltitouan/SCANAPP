@@ -44,3 +44,75 @@ export const GmailIcon: React.FC<{ className?: string }> = ({ className = 'w-5 h
     />
   </svg>
 );
+
+export const GeminiSparkle: React.FC<{
+  className?: string;
+  solid?: boolean;
+  id?: string;
+}> = ({ className = 'w-4 h-4', solid = false, id = 'gemini-sparkle-grad' }) => (
+  <svg viewBox="0 0 28 28" className={className} aria-hidden="true" fill="none">
+    {!solid && (
+      <defs>
+        <linearGradient id={id} x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4285F4" />
+          <stop offset="42%" stopColor="#9B72CB" />
+          <stop offset="78%" stopColor="#D94126" />
+          <stop offset="100%" stopColor="#F59E0B" />
+        </linearGradient>
+      </defs>
+    )}
+    <path
+      d="M14 1.5C14.3 8.4 19.6 13.7 26.5 14C19.6 14.3 14.3 19.6 14 26.5C13.7 19.6 8.4 14.3 1.5 14C8.4 13.7 13.7 8.4 14 1.5Z"
+      fill={solid ? 'currentColor' : `url(#${id})`}
+    />
+  </svg>
+);
+
+export const ExportDocIcon: React.FC<{
+  className?: string;
+  active?: boolean;
+}> = ({ className = 'w-5 h-5', active = false }) => {
+  const uid = React.useId().replace(/:/g, '');
+  const gradId = `export-doc-${uid}`;
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true" fill="none">
+      <defs>
+        <linearGradient id={gradId} x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#D94126" />
+          <stop offset="55%" stopColor="#F59E0B" />
+          <stop offset="100%" stopColor="#9B72CB" />
+        </linearGradient>
+      </defs>
+      {/* Layered stacked sheet */}
+      <rect
+        x="4.5"
+        y="3.2"
+        width="12.5"
+        height="15.2"
+        rx="3"
+        stroke="currentColor"
+        strokeOpacity={active ? 0.35 : 0.45}
+        strokeWidth="1.6"
+      />
+      <rect
+        x="6.8"
+        y="5.5"
+        width="12.7"
+        height="15.3"
+        rx="3.2"
+        fill={active ? `url(#${gradId})` : 'none'}
+        fillOpacity={active ? 0.14 : 0}
+        stroke={active ? `url(#${gradId})` : 'currentColor'}
+        strokeWidth="1.8"
+      />
+      {/* Crisp outward arrow */}
+      <path
+        d="M13.15 15.6V10.1M13.15 10.1L10.7 12.55M13.15 10.1L15.6 12.55"
+        stroke={active ? '#D94126' : 'currentColor'}
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+};

@@ -5,17 +5,26 @@ import {
   clampOcrAngle,
   computeBlockRectPercent,
   computeCalibratedOcrMetrics,
+  computeDeskewFitScale,
   computeHomography,
   deriveDynamicCategories,
   detectBorderWedgesMask,
+  estimateKeystoneQuad,
   estimateOutputDimensions,
+  estimateSkewAngle,
   formatBytes,
+  hasInlineBoldMarkers,
   isSafeHttpUrl,
   mimeToShortLabel,
   normalizeCategoryTag,
   normalizeFlatbedPixel,
   orderQuadPoints,
+  parseInlineBoldRuns,
+  resolveBlockTypography,
+  resolveConsensusTextAngle,
+  rotateNormalizedBox,
   sanitizeFilename,
+  stripBoldMarkers,
 } from './scannerMath';
 
 test('orderQuadPoints sorts arbitrary corners into TL, TR, BR, BL', () => {
@@ -184,3 +193,188 @@ test('formatBytes, sanitizeFilename, isSafeHttpUrl, mimeToShortLabel', () => {
   assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
   assert.equal(mimeToShortLabel('application/pdf'), 'PDF');
 });
+
+function createSyntheticSkewedDocument(width: number, height: number, skewDegCW: number): Uint8ClampedArray {
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height * 4; i += 4) {
+    rgba[i] = 252;
+    rgba[i + 1] = 252;
+    rgba[i + 2] = 250;
+    rgba[i + 3] = 255;
+  }
+  const rad = (skewDegCW * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+
+  // Draw 10 clean horizontal form lines + dashed text lines rotated by skewDegCW
+  for (let lineIdx = 0; lineIdx < 10; lineIdx++) {
+    const ly = -height * 0.36 + lineIdx * (height * 0.08);
+    for (let lx = -width * 0.36; lx <= width * 0.36; lx += 1) {
+      // Alternate full rule and dotted text baseline
+      if (lineIdx % 2 === 1 && Math.floor(lx / 4) % 3 === 0) continue;
+      for (let t = -1; t <= 1; t++) {
+        const px = Math.round(cx + lx * cos - (ly + t) * sin);
+        const py = Math.round(cy + lx * sin + (ly + t) * cos);
+        if (px >= 0 && px < width && py >= 0 && py < height) {
+          const i = (py * width + px) * 4;
+          rgba[i] = 24;
+          rgba[i + 1] = 24;
+          rgba[i + 2] = 28;
+        }
+      }
+    }
+  }
+  return rgba;
+}
+
+test('estimateSkewAngle accurately recovers subtle and large page tilts', () => {
+  for (const trueDeg of [-8.2, -3.1, 0, 2.4, 3.6, 7.5]) {
+    const buf = createSyntheticSkewedDocument(360, 480, trueDeg);
+    const detected = estimateSkewAngle(buf, 360, 480);
+    assert.ok(
+      Math.abs(detected - trueDeg) <= 0.4,
+      `expected skew ~${trueDeg} deg, got ${detected} deg`
+    );
+  }
+});
+
+test('estimateSkewAngle locks accurately on thin-rule forms with vertical dividers and checkboxes', () => {
+  const w = 420;
+  const h = 560;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h * 4; i += 4) {
+    rgba[i] = 255;
+    rgba[i + 1] = 255;
+    rgba[i + 2] = 255;
+    rgba[i + 3] = 255;
+  }
+  const trueDeg = 3.4;
+  const rad = (trueDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const setDark = (lx: number, ly: number) => {
+    const px = Math.round(cx + lx * cos - ly * sin);
+    const py = Math.round(cy + lx * sin + ly * cos);
+    if (px >= 0 && px < w && py >= 0 && py < h) {
+      const i = (py * w + px) * 4;
+      rgba[i] = 18;
+      rgba[i + 1] = 18;
+      rgba[i + 2] = 22;
+    }
+  };
+  // Thin 1px horizontal form rules
+  for (const ly of [-180, -140, -90, -50, -10, 180]) {
+    for (let lx = -150; lx <= 150; lx++) setDark(lx, ly);
+  }
+  // Vertical column borders (should be ignored by horizontal-run filter)
+  for (const lx of [-150, 0, 150]) {
+    for (let ly = -180; ly <= -10; ly++) setDark(lx, ly);
+  }
+  // Checkboxes stacked vertically
+  for (let cb = 0; cb < 5; cb++) {
+    const cby = 30 + cb * 26;
+    for (let d = 0; d <= 10; d++) {
+      setDark(-130 + d, cby);
+      setDark(-130 + d, cby + 10);
+      setDark(-130, cby + d);
+      setDark(-120, cby + d);
+    }
+  }
+  const detected = estimateSkewAngle(rgba, w, h);
+  assert.ok(
+    Math.abs(detected - trueDeg) <= 0.35,
+    `expected Medicare-like form skew ~${trueDeg} deg, got ${detected} deg`
+  );
+});
+
+test('resolveBlockTypography maps fontStyle, weight, italic, underline and inkBoldRatio fallback', () => {
+  const serif = resolveBlockTypography({ fontStyle: 'serif', italic: true, weight: 'semibold', underline: true });
+  assert.ok(serif.fontFamily.includes('Georgia'));
+  assert.equal(serif.fontWeight, 600);
+  assert.equal(serif.fontStyleCss, 'italic');
+  assert.equal(serif.underline, true);
+
+  const mono = resolveBlockTypography({ fontStyle: 'mono', bold: true });
+  assert.ok(mono.fontFamily.includes('IBM Plex Mono'));
+  assert.equal(mono.fontWeight, 700);
+
+  const autoBold = resolveBlockTypography({ inkBoldRatio: 0.38 });
+  assert.equal(autoBold.fontWeight, 700);
+});
+
+test('computeDeskewFitScale prevents corner clipping when rotating tilted pages', () => {
+  assert.equal(computeDeskewFitScale(1000, 1400, 0.1), 1);
+  const scale = computeDeskewFitScale(1000, 1400, 5);
+  assert.ok(scale > 0.8 && scale < 0.97, `unexpected fitScale ${scale}`);
+});
+
+test('resolveConsensusTextAngle snaps noisy line angles while preserving genuine stamps', () => {
+  const { consensusAngleDeg, resolveBlockAngle } = resolveConsensusTextAngle(
+    [2.1, 1.8, 2.5, 4.9, 1.9, 2.2, 18.0],
+    2.2
+  );
+  assert.equal(consensusAngleDeg, 0);
+  // Noisy horizontal line snaps straight to 0
+  assert.equal(resolveBlockAngle(4.9), 0);
+  assert.equal(resolveBlockAngle(0.4), 0);
+  // Truly diagonal stamp (~15.8 deg relative) keeps its real tilt
+  assert.ok(Math.abs(resolveBlockAngle(18.0) - 15.8) <= 0.2);
+});
+
+test('rotateNormalizedBox tracks canvas center rotation and fitScale accurately', () => {
+  // Center box stays centered on pure rotation
+  const centerBox = rotateNormalizedBox([480, 400, 520, 600], -5, 1000, 1000, 1);
+  assert.ok(Math.abs((centerBox[1] + centerBox[3]) / 2 - 500) < 1);
+  assert.ok(Math.abs((centerBox[0] + centerBox[2]) / 2 - 500) < 1);
+
+  // Off-center right box rotates upward (smaller ymin) when rotating CCW (-deg)
+  const rightBox = rotateNormalizedBox([480, 800, 520, 900], -10, 1000, 1000, 0.9);
+  assert.ok(rightBox[0] < 460, `expected box to move up when rotated CCW, got ymin=${rightBox[0]}`);
+});
+
+test('estimateKeystoneQuad detects vertical perspective fan (-0.7° top to +2.0° bottom)', () => {
+  const w = 420;
+  const h = 540;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+  // Draw horizontal rules whose slope varies linearly with Y: -0.7 deg near top -> +2.0 deg near bottom
+  for (const yFrac of [0.16, 0.28, 0.4, 0.54, 0.68, 0.84]) {
+    const deg = -0.7 + ((yFrac - 0.16) / (0.84 - 0.16)) * 2.7;
+    const slope = Math.tan((deg * Math.PI) / 180);
+    const yCenter = yFrac * h;
+    for (let x = 40; x < w - 40; x++) {
+      const y = Math.round(yCenter + (x - w / 2) * slope);
+      if (y < 1 || y >= h - 1) continue;
+      for (let dy = 0; dy <= 1; dy++) {
+        const i = ((y + dy) * w + x) * 4;
+        rgba[i] = 16;
+        rgba[i + 1] = 16;
+        rgba[i + 2] = 20;
+      }
+    }
+  }
+  const result = estimateKeystoneQuad(rgba, w, h);
+  assert.ok(result !== null, 'expected keystone fan to be detected');
+  assert.ok(Math.abs(result.deltaDeg - 3.97) < 1.2 || result.deltaDeg > 2.2, `unexpected deltaDeg=${result.deltaDeg}`);
+  assert.ok(result.topDeg < 0, `expected negative topDeg, got ${result.topDeg}`);
+  assert.ok(result.bottomDeg > 1.5, `expected positive bottomDeg, got ${result.bottomDeg}`);
+});
+
+test('parseInlineBoldRuns and stripBoldMarkers preserve word-level bold runs accurately', () => {
+  const sample = '**Date :** 14 Octobre — **Total :** 9 948 €';
+  assert.equal(hasInlineBoldMarkers(sample), true);
+  assert.equal(stripBoldMarkers(sample), 'Date : 14 Octobre — Total : 9 948 €');
+  assert.deepEqual(parseInlineBoldRuns(sample, false), [
+    { text: 'Date :', bold: true },
+    { text: ' 14 Octobre — ', bold: false },
+    { text: 'Total :', bold: true },
+    { text: ' 9 948 €', bold: false },
+  ]);
+  assert.deepEqual(parseInlineBoldRuns('Plain line', true), [
+    { text: 'Plain line', bold: true },
+  ]);
+});
+

@@ -19,8 +19,13 @@ export interface ExtractedField {
  */
 export interface OcrBlock {
   text: string;
+  formattedText?: string;
   box: [number, number, number, number]; // [ymin, xmin, ymax, xmax] in 0..1000
   bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  fontStyle?: 'sans' | 'serif' | 'mono';
+  weight?: 'normal' | 'medium' | 'semibold' | 'bold';
   align?: 'left' | 'center' | 'right';
   angleDeg?: number; // Clockwise baseline rotation in degrees (-45..45)
   textColor?: string;
@@ -70,12 +75,38 @@ export interface CitationSource {
   title?: string;
 }
 
+export interface ChatRetakeRequest {
+  docId: string;
+  docTitle: string;
+  pageIndex: number;
+  pageNumber: number;
+  totalPages: number;
+  reason: string;
+  isSinglePage: boolean;
+  resolved?: boolean;
+}
+
+export interface ExecutedChatAction {
+  id: string;
+  name: string;
+  label: string;
+  detail?: string;
+  status: 'done' | 'warning' | 'error';
+  undoSnapshot?: ScannedDocument;
+  undoDocsSnapshot?: ScannedDocument[];
+  retakeRequest?: ChatRetakeRequest;
+  openDocId?: string;
+}
+
 export interface InlineChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   sources?: CitationSource[];
+  actions?: ExecutedChatAction[];
   error?: string;
+  streaming?: boolean;
+  stopped?: boolean;
 }
 
 export interface WorkspaceDriveFile {

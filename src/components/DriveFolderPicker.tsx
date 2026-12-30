@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Folder, HardDrive, Loader2, Upload } from 'lucide-react';
 import { GoogleDriveIcon } from './BrandIcons';
+import { listWorkspaceDriveFolders } from '../utils/workspaceClient';
 
 export interface DriveFolder {
   id: string;
@@ -35,19 +36,15 @@ export const DriveFolderPicker: React.FC<DriveFolderPickerProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const qs = parentId ? `?parentId=${encodeURIComponent(parentId)}` : '';
-      const res = await fetch(`/api/workspace/drive/folders${qs}`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
+      const res = await listWorkspaceDriveFolders(accessToken, parentId);
       if (res.status === 401) {
         onUnauthorized();
         return;
       }
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error?.message || data?.error || 'Impossible de parcourir Google Drive.');
+      if (res.error) {
+        throw new Error(res.error);
       }
-      setFolders(Array.isArray(data.files) ? data.files : []);
+      setFolders(res.folders);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur Google Drive.');
     } finally {

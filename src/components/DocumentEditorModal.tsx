@@ -1,27 +1,41 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
+  AlertTriangle,
+  ArrowUpDown,
+  Camera,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Copy,
   Crop,
   Download,
   ExternalLink,
+  FileDown,
   FileText,
+  FolderUp,
+  Image as ImageIcon,
   Languages,
   Loader2,
+  Mail,
+  Plus,
   RotateCw,
+  Search,
   Send,
   Share2,
   SlidersHorizontal,
-  Sparkles,
+  Square,
+  Star,
+  Tag,
   Trash2,
+  Undo2,
+  Wand2,
   X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
-  InlineChatMessage,
+  ExecutedChatAction,
   OcrBlock,
   Point2D,
   Quad,
@@ -30,12 +44,11 @@ import type {
   ScanPage,
 } from '../types';
 import {
+  decodeAndPreloadImage,
   exportImageInFormat,
   generateDocumentPdf,
   getSupportedExportFormats,
   renderPerspectiveScan,
-  renderTranslatedPageImage,
-  toJpegDataUrl,
   triggerBlobDownload,
 } from '../utils/imageProcessor';
 import type { ExportImageFormat } from '../utils/fileFormats';
@@ -46,27 +59,42 @@ import {
   formatShortDate,
   normalizeCategoryTag,
   orderQuadPoints,
+  parseInlineBoldRuns,
+  resolveBlockTypography,
 } from '../utils/scannerMath';
+import {
+  filterLanguages,
+  getLanguageShortCode,
+  getSuggestedTargetLanguage,
+  TRANSLATION_LANGUAGES,
+} from '../utils/languages';
 import { DEFAULT_QUAD } from '../utils/autoDetect';
+import { removePageAtIndex } from '../utils/touchGestures';
+import {
+  applyOneBasedPageOrder,
+  assessDocumentQuality,
+  assessGalleryQuality,
+  moveDocumentPosition,
+  removeOneBasedPages,
+  reorderGalleryByIds,
+  replacePageInDocument,
+  type FlaggedPageSummary,
+} from '../utils/documentQuality';
+import { buildQualityContext, buildRichGalleryContext } from '../utils/galleryChatHelpers';
+import { type GalleryDocSummary, useDocumentTasks } from '../context/DocumentTasksContext';
+import { ChatCameraRetakeCard, type RetakeReplacementPayload } from './ChatCameraRetakeCard';
 import { ConfirmDialog } from './ConfirmDialog';
-import { GoogleSignInButton } from './WorkspaceGate';
-import { GmailIcon, GoogleDriveIcon } from './BrandIcons';
+import { AuthDiagnosticCard, GoogleSignInButton } from './WorkspaceGate';
+import { ExportDocIcon, GmailIcon, GeminiSparkle, GoogleDriveIcon } from './BrandIcons';
 import { DriveFolderPicker } from './DriveFolderPicker';
+import { LanguageFlag } from './LanguageFlag';
+import { PageStripBar } from './PageStripBar';
+import { ScannerView, type AppendPagesOcrMeta } from './ScannerView';
+import { TranslationRevealOverlay } from './TranslationRevealOverlay';
+import { ZoomablePageStage } from './ZoomablePageStage';
+import { createGmailDraftWithAttachment, uploadFileToDrive } from '../utils/workspaceClient';
 
 type DrawerTab = 'none' | 'retouch' | 'translate' | 'insights' | 'export';
-
-const LANG_CODES: Record<string, string> = {
-  Anglais: 'EN',
-  Français: 'FR',
-  Espagnol: 'ES',
-  Allemand: 'DE',
-  Italien: 'IT',
-  Portugais: 'PT',
-  Arabe: 'AR',
-  Japonais: 'JA',
-};
-
-const LANGUAGES = Object.keys(LANG_CODES);
 
 const LOOK_OPTIONS: Array<{ id: ScanLook; label: string }> = [
   { id: 'auto', label: 'Original' },
@@ -115,13 +143,22 @@ function measureImageAspect(src: string): Promise<number> {
 
 interface DocumentEditorModalProps {
   doc: ScannedDocument;
+  allDocs?: ScannedDocument[];
+  fromScanner?: boolean;
   existingCategories?: string[];
+  galleryContext?: GalleryDocSummary[];
+  onPromotedDocs?: (category: string, promotedDocIds: string[]) => void;
+  onReplaceDocs?: (updater: (prev: ScannedDocument[]) => ScannedDocument[]) => void;
+  onOpenDocument?: (docId: string) => void;
   onClose: () => void;
   onUpdate: (doc: ScannedDocument) => void;
+  onPatchDocument: (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => void;
   onDelete: (id: string) => void;
   user: User | null;
   accessToken: string | null;
   isSigningIn: boolean;
+  authError?: string | null;
+  authIsDomainError?: boolean;
   onSignIn: () => void;
   onUnauthorized: () => void;
   onToast: (message: string, tone?: 'ok' | 'error') => void;
@@ -129,22 +166,47 @@ interface DocumentEditorModalProps {
 
 export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   doc,
+  allDocs,
+  fromScanner = false,
   existingCategories = [],
+  galleryContext = [],
+  onPromotedDocs,
+  onReplaceDocs,
+  onOpenDocument,
   onClose,
   onUpdate,
+  onPatchDocument,
   onDelete,
   user,
   accessToken,
   isSigningIn,
+  authError = null,
+  authIsDomainError = false,
   onSignIn,
   onUnauthorized,
   onToast,
 }) => {
+  const {
+    getChatState,
+    sendChatQuestion,
+    stopChat,
+    appendAssistantActionMessage,
+    markRetakeResolved,
+    getTranslationState,
+    startPageTranslation,
+    stopPageTranslation,
+    finishTranslationReveal,
+    clearTranslationError,
+    isDocTranslating,
+  } = useDocumentTasks();
+
   const [pageIdx, setPageIdx] = useState(0);
   const [title, setTitle] = useState(doc.title);
   const [drawer, setDrawer] = useState<DrawerTab>('none');
   const [showTranslated, setShowTranslated] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [langSearch, setLangSearch] = useState('');
+  const [showAllLanguages, setShowAllLanguages] = useState(false);
   const imgRef = useRef<HTMLImageElement>(null);
   const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
@@ -156,31 +218,42 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
   const adjustContainerRef = useRef<HTMLDivElement>(null);
 
-  // Translation state
-  const [translating, setTranslating] = useState(false);
-  const [translateError, setTranslateError] = useState<string | null>(null);
-
-  // Inline Q&A state
-  const [chatMessages, setChatMessages] = useState<InlineChatMessage[]>([]);
+  // Persistent inline Q&A state (continues seamlessly across drawers, modals & document switches!)
+  const chatState = getChatState(doc.id);
+  const chatMessages = chatState.messages;
+  const chatLoading = chatState.loading;
   const [chatInput, setChatInput] = useState('');
-  const [chatLoading, setChatLoading] = useState(false);
+  const [undoneActionIds, setUndoneActionIds] = useState<Record<string, boolean>>({});
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  // Refs keeping latest state available inside async sequential chat tool actions
+  const docRef = useRef<ScannedDocument>(doc);
+  docRef.current = doc;
+  const allDocsRef = useRef<ScannedDocument[]>(allDocs && allDocs.length > 0 ? allDocs : [doc]);
+  allDocsRef.current = allDocs && allDocs.length > 0 ? allDocs : [doc];
+  const pageIdxRef = useRef<number>(pageIdx);
+  pageIdxRef.current = pageIdx;
+  const showTranslatedRef = useRef<boolean>(showTranslated);
+  showTranslatedRef.current = showTranslated;
+  const accessTokenRef = useRef<string | null>(accessToken);
+  accessTokenRef.current = accessToken;
+
+  const docQualityReport = React.useMemo(() => assessDocumentQuality(doc), [doc]);
 
   // Export & Workspace state
   const [exporting, setExporting] = useState<string | null>(null);
-  const [emailTo, setEmailTo] = useState('');
-  const [emailSubject, setEmailSubject] = useState(doc.title);
-  const [attachOriginalPdf, setAttachOriginalPdf] = useState(true);
-  const [attachTranslatedPdf, setAttachTranslatedPdf] = useState(true);
-  const [showGmailForm, setShowGmailForm] = useState(false);
   const [gmailDraftUrl, setGmailDraftUrl] = useState<string | null>(null);
   const [showDrivePicker, setShowDrivePicker] = useState(false);
   const [driveSavedLink, setDriveSavedLink] = useState<{ url: string; folder: string } | null>(null);
-  const [confirmAction, setConfirmAction] = useState<
-    null | { kind: 'delete' } | { kind: 'gmail-send' }
-  >(null);
+  const [confirmAction, setConfirmAction] = useState<null | { kind: 'delete' }>(null);
+  const [addingPageScanner, setAddingPageScanner] = useState(false);
 
   const activePage = doc.pages[pageIdx] ?? null;
+  const transState = getTranslationState(doc.id, activePage?.id);
+  const translating = transState.phase !== 'idle';
+  const translateError = transState.error;
+  const anyPageTranslating = isDocTranslating(doc.id);
+
   const hasTranslation = Boolean(activePage?.translatedDataUrl);
   const isShowingTranslated = Boolean(showTranslated && hasTranslation);
 
@@ -190,8 +263,11 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       : activePage.ocrBlocks || []
     : [];
 
+  // Keep original source visible underneath during the translation optical reveal wipe
   const activeImageUrl = activePage
-    ? isShowingTranslated
+    ? translating && transState.sourceUrl
+      ? transState.sourceUrl
+      : isShowingTranslated
       ? activePage.translatedDataUrl!
       : activePage.processedDataUrl || activePage.rawDataUrl
     : null;
@@ -202,11 +278,9 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
 
   useEffect(() => {
     setTitle(doc.title);
-    setEmailSubject(doc.title);
     setGmailDraftUrl(null);
     setDriveSavedLink(null);
     setShowDrivePicker(false);
-    setShowGmailForm(false);
   }, [doc.id, doc.title]);
 
   useEffect(() => {
@@ -215,19 +289,39 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   }, [pageIdx, doc.id]);
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (addingPageScanner) return;
+      if (confirmAction) {
+        setConfirmAction(null);
+      } else if (adjustingEdges) {
+        setAdjustingEdges(false);
+      } else if (drawer !== 'none') {
+        setDrawer('none');
+      } else {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [addingPageScanner, confirmAction, adjustingEdges, drawer, onClose]);
+
+  const lastMessageContent = chatMessages[chatMessages.length - 1]?.content ?? '';
+  useEffect(() => {
     if (drawer === 'insights' && chatMessages.length > 0) {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [chatMessages.length, chatLoading, drawer]);
+  }, [chatMessages.length, lastMessageContent, chatLoading, drawer]);
 
-  // Track exact rendered image dimensions so invisible OCR overlay matches every printed word pixel-for-pixel
+  // Track un-transformed CSS layout dimensions so OCR overlay scales cleanly inside ZoomablePageStage
   useEffect(() => {
     const el = imgRef.current;
     if (!el) return;
     const syncSize = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setImgSize({ w: rect.width, h: rect.height });
+      const w = el.offsetWidth || el.getBoundingClientRect().width;
+      const h = el.offsetHeight || el.getBoundingClientRect().height;
+      if (w > 0 && h > 0) {
+        setImgSize({ w, h });
       }
     };
     syncSize();
@@ -253,24 +347,30 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   // Unified retouch renderer inside editor (Original / N&B, Pivoter, Bords — implicit HD always on)
   const rerenderPage = async (
     patch: Partial<Pick<ScanPage, 'look' | 'rotation' | 'quad'>>
-  ) => {
-    if (!activePage || reprocessing) return;
+  ): Promise<boolean> => {
+    const currentDoc = docRef.current;
+    const currentIdx = pageIdxRef.current;
+    const currentPage = currentDoc.pages[currentIdx];
+    if (!currentPage) return false;
     setReprocessing(true);
     try {
-      const nextLook = patch.look ?? activePage.look;
-      const nextRot = patch.rotation ?? activePage.rotation;
-      const nextQuad = patch.quad ?? activePage.quad;
+      const nextLook = patch.look ?? currentPage.look;
+      const nextRot = patch.rotation ?? currentPage.rotation;
+      const nextQuad = patch.quad ?? currentPage.quad;
       const rendered = await renderPerspectiveScan({
-        sourceUrl: activePage.rawDataUrl,
+        sourceUrl: currentPage.rawDataUrl,
         quad: nextQuad,
         look: nextLook,
         rotation: nextRot,
         maxEdge: 2200,
       });
 
+      // Pre-decode so Original <-> N&B swaps cleanly with zero white flash
+      await decodeAndPreloadImage(rendered.dataUrl);
+
       const geometryChanged = patch.rotation !== undefined || patch.quad !== undefined;
-      const updatedPages = doc.pages.map((p, i) =>
-        i === pageIdx
+      const updatedPages = currentDoc.pages.map((p, i) =>
+        i === currentIdx
           ? {
               ...p,
               look: nextLook,
@@ -288,18 +388,22 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
           : p
       );
 
-      onUpdate({
-        ...doc,
+      const updatedDoc: ScannedDocument = {
+        ...currentDoc,
         pages: updatedPages,
         sizeBytes: updatedPages.reduce(
           (sum, p) => sum + Math.round(((p.processedDataUrl || '').length * 3) / 4),
           0
         ),
         updatedAt: new Date().toISOString(),
-      });
+      };
+      docRef.current = updatedDoc;
+      onUpdate(updatedDoc);
       setShowTranslated(false);
+      return true;
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erreur de retouche.', 'error');
+      return false;
     } finally {
       setReprocessing(false);
     }
@@ -353,6 +457,92 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     onToast('Recadrage mis à jour.');
   };
 
+  const handleReorderPages = useCallback(
+    (nextPages: ScanPage[], nextActiveIdx: number) => {
+      const currentDoc = docRef.current;
+      const updatedDoc: ScannedDocument = {
+        ...currentDoc,
+        pages: nextPages,
+        updatedAt: new Date().toISOString(),
+      };
+      docRef.current = updatedDoc;
+      onUpdate(updatedDoc);
+      setPageIdx(nextActiveIdx);
+    },
+    [onUpdate]
+  );
+
+  const handleDeleteSinglePage = useCallback(
+    (idx: number) => {
+      const currentDoc = docRef.current;
+      if (currentDoc.pages.length <= 1) {
+        setConfirmAction({ kind: 'delete' });
+        return;
+      }
+      const { items: nextPages, activeIdx: nextActive } = removePageAtIndex(
+        currentDoc.pages,
+        idx,
+        pageIdxRef.current
+      );
+      const nextOcr = nextPages
+        .flatMap((p) => (p.ocrBlocks || []).map((b) => b.text))
+        .join('\n')
+        .trim();
+      const updatedDoc: ScannedDocument = {
+        ...currentDoc,
+        pages: nextPages,
+        ocrText: nextOcr || currentDoc.ocrText,
+        sizeBytes: nextPages.reduce(
+          (sum, p) => sum + Math.round(((p.processedDataUrl || '').length * 3) / 4),
+          0
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      docRef.current = updatedDoc;
+      onUpdate(updatedDoc);
+      setPageIdx(nextActive);
+      onToast(`Page ${idx + 1} supprimée.`);
+    },
+    [onToast, onUpdate]
+  );
+
+  const handleAppendPages = useCallback(
+    (newPages: ScanPage[], meta: AppendPagesOcrMeta) => {
+      if (newPages.length === 0) {
+        setAddingPageScanner(false);
+        return;
+      }
+      const cur = docRef.current;
+      const firstAddedIdx = cur.pages.length;
+      const mergedPages = [...cur.pages, ...newPages];
+      const mergedOcr = [cur.ocrText, meta.ocrText].filter(Boolean).join('\n\n').trim();
+      const updatedDoc: ScannedDocument = {
+        ...cur,
+        pages: mergedPages,
+        ocrText: mergedOcr || cur.ocrText,
+        summary: cur.summary || meta.summary || '',
+        keyFields: cur.keyFields.length > 0 ? cur.keyFields : meta.keyFields || [],
+        actionItems: cur.actionItems.length > 0 ? cur.actionItems : meta.actionItems || [],
+        sizeBytes: mergedPages.reduce(
+          (sum, p) => sum + Math.round(((p.processedDataUrl || '').length * 3) / 4),
+          0
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      docRef.current = updatedDoc;
+      onUpdate(updatedDoc);
+      setPageIdx(firstAddedIdx);
+      setShowTranslated(false);
+      setAddingPageScanner(false);
+      onToast(
+        newPages.length > 1
+          ? `${newPages.length} pages ajoutées au document.`
+          : 'Nouvelle page ajoutée au document.'
+      );
+    },
+    [onToast, onUpdate]
+  );
+
   const handleCopyText = async () => {
     const text = activeDisplayText || '';
     if (!text.trim()) {
@@ -369,152 +559,1234 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     }
   };
 
-  // Hybrid visual translation: ALWAYS runs real pixel-accurate Vision OCR with rotation angleDeg
-  // when page doesn't have fresh AI boxes, then renders feathered rotated text + invisible selectable overlay.
-  const handleTranslatePage = async (targetLanguage: string) => {
-    if (!activePage) return;
-    setTranslating(true);
-    setTranslateError(null);
-
-    try {
-      const baseImage = activePage.processedDataUrl || activePage.rawDataUrl;
-      let sourceBlocks = activePage.ocrBlocks || [];
-      let baseMetaUpdate: Partial<ScannedDocument> = {};
-
-      if (activePage.ocrSource !== 'ai' || sourceBlocks.length === 0) {
-        const { base64 } = await toJpegDataUrl(baseImage, 1280);
-        const ocrRes = await fetch('/api/ai/ocr-layout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64: base64,
-            mimeType: 'image/jpeg',
-            existingCategories,
-          }),
-        });
-        const ocrData = await ocrRes.json();
-        if (!ocrRes.ok) throw new Error(ocrData.error || 'Analyse OCR impossible.');
-        sourceBlocks = Array.isArray(ocrData?.result?.blocks) ? ocrData.result.blocks : [];
-        if (sourceBlocks.length === 0) {
-          throw new Error('Aucun texte détecté à traduire sur cette image.');
+  // Persistent background translation with choreographed optical wipe reveal
+  const handleTranslatePage = (targetLanguage: string) => {
+    if (!activePage || translating) return;
+    clearTranslationError(doc.id, activePage.id);
+    setDrawer('none');
+    setLangSearch('');
+    void startPageTranslation({
+      doc,
+      pageId: activePage.id,
+      targetLanguage,
+      existingCategories,
+      galleryContext,
+      onPromotedDocs,
+      onPatchDocument,
+      onToast,
+      onRevealReady: (readyDocId, readyPageId) => {
+        if (readyDocId === doc.id && readyPageId === activePage.id) {
+          setShowTranslated(true);
         }
-        baseMetaUpdate = {
-          ocrText: ocrData.result.ocrText || doc.ocrText || '',
-          summary: doc.summary || ocrData.result.summary || '',
-          language: ocrData.result.language || doc.language,
-          ...(doc.category === 'Autre' || doc.category === 'Documents'
-            ? { category: normalizeCategoryTag(ocrData.result.category) }
-            : {}),
+      },
+    });
+  };
+
+  const handleTranslationRevealComplete = useCallback(() => {
+    if (!activePage) return;
+    finishTranslationReveal(doc.id, activePage.id);
+    setShowTranslated(true);
+  }, [activePage, doc.id, finishTranslationReveal]);
+
+  const buildChatExtraContext = () => {
+    const cur = docRef.current;
+    const pIdx = pageIdxRef.current;
+    const p = cur.pages[pIdx];
+    return [
+      `Page active: ${cur.pages.length > 0 ? `${pIdx + 1}/${cur.pages.length}` : 'Aucune image (fichier texte/doc)'}`,
+      p ? `Filtre actuel: ${p.look === 'bw' ? 'Noir & Blanc' : 'Original couleur'}` : '',
+      p ? `Rotation: ${p.rotation}°` : '',
+      p?.translatedDataUrl
+        ? `Traduction visuelle disponible (${p.translatedLang || 'oui'}), vue actuelle: ${showTranslatedRef.current ? 'Traduite' : 'Originale'}`
+        : 'Aucune traduction visuelle générée pour cette page',
+      `Compte Google connecté: ${accessTokenRef.current ? 'oui' : 'non'}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  };
+
+  const applyDocUpdate = (nextDoc: ScannedDocument) => {
+    docRef.current = nextDoc;
+    onUpdate(nextDoc);
+  };
+
+  const makeActionId = () => `act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  const executeChatAction = async (
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<ExecutedChatAction | null> => {
+    const cur = docRef.current;
+    const pIdx = pageIdxRef.current;
+    const curPage = cur.pages[pIdx] ?? null;
+
+    switch (name) {
+      case 'translate_document': {
+        const rawLang = String(args.language || 'Anglais').trim();
+        const matched = filterLanguages(rawLang)[0];
+        const language = matched ? matched.name : rawLang || 'Anglais';
+        if (!curPage) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Traduction visuelle indisponible',
+            detail: 'Ce document ne contient pas de page image.',
+            status: 'warning',
+          };
+        }
+        handleTranslatePage(language);
+        return {
+          id: makeActionId(),
+          name,
+          label: `Traduction vers ${language} lancée`,
+          detail: 'Remplacement visuel en cours sur la page active',
+          status: 'done',
         };
       }
 
-      const res = await fetch('/api/ai/translate-blocks', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          blocks: sourceBlocks,
-          targetLanguage,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Traduction impossible.');
+      case 'rename_document': {
+        const nextTitle = String(args.title || '').trim().slice(0, 120);
+        if (!nextTitle) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Titre invalide',
+            status: 'warning',
+          };
+        }
+        const snapshot = cur;
+        applyDocUpdate({
+          ...cur,
+          title: nextTitle,
+          updatedAt: new Date().toISOString(),
+        });
+        setTitle(nextTitle);
+        onToast(`Renommé en « ${nextTitle} ».`);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Document renommé',
+          detail: nextTitle,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
 
-      const translatedBlocks: OcrBlock[] = data.translatedBlocks || [];
-      const translatedDataUrl = await renderTranslatedPageImage({
-        baseDataUrl: baseImage,
-        originalBlocks: sourceBlocks,
-        translatedBlocks,
-      });
+      case 'change_category': {
+        const nextCat = normalizeCategoryTag(String(args.category || 'Autre'));
+        const snapshot = cur;
+        applyDocUpdate({
+          ...cur,
+          category: nextCat,
+          updatedAt: new Date().toISOString(),
+        });
+        onToast(`Catégorie : ${nextCat}.`);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Catégorie mise à jour',
+          detail: nextCat,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
 
-      const updatedPages = doc.pages.map((p, i) =>
-        i === pageIdx
-          ? {
-              ...p,
-              ocrBlocks: sourceBlocks,
-              ocrSource: 'ai' as const,
-              translatedBlocks,
-              translatedDataUrl,
-              translatedLang: targetLanguage,
-            }
-          : p
+      case 'apply_filter': {
+        if (!curPage) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Filtre indisponible',
+            detail: 'Aucune page image à retoucher.',
+            status: 'warning',
+          };
+        }
+        const nextLook: ScanLook = args.look === 'bw' ? 'bw' : 'auto';
+        const snapshot = cur;
+        const ok = await rerenderPage({ look: nextLook });
+        if (!ok) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Échec du filtre',
+            status: 'error',
+          };
+        }
+        const lookLabel = nextLook === 'bw' ? 'Noir & Blanc' : 'Original couleur';
+        onToast(`Rendu appliqué : ${lookLabel}.`);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Rendu du scan modifié',
+          detail: lookLabel,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'rotate_page': {
+        if (!curPage) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Rotation indisponible',
+            detail: 'Aucune page image à pivoter.',
+            status: 'warning',
+          };
+        }
+        const rawDeg = Number(args.degrees);
+        const deg = rawDeg === 180 ? 180 : rawDeg === -90 ? 270 : 90;
+        const nextRot = (curPage.rotation + deg) % 360;
+        const snapshot = cur;
+        const ok = await rerenderPage({ rotation: nextRot });
+        if (!ok) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Échec de la rotation',
+            status: 'error',
+          };
+        }
+        const labelDeg = rawDeg === -90 ? '-90°' : rawDeg === 180 ? '180°' : '+90°';
+        onToast(`Page pivotée de ${labelDeg}.`);
+        return {
+          id: makeActionId(),
+          name,
+          label: `Page pivotée (${labelDeg})`,
+          detail: `Orientation : ${nextRot}°`,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'export_pdf': {
+        const wantTrans =
+          typeof args.useTranslated === 'boolean' ? args.useTranslated : showTranslatedRef.current;
+        await handleExportPdf(wantTrans);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'PDF HD exporté',
+          detail: wantTrans && curPage?.translatedDataUrl ? 'Version traduite' : 'Version originale',
+          status: 'done',
+        };
+      }
+
+      case 'export_image': {
+        const rawFmt = String(args.format || 'jpg').toLowerCase();
+        const fmt: ExportImageFormat =
+          rawFmt === 'png' || rawFmt === 'webp' ? rawFmt : 'jpg';
+        if (!curPage) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Export image indisponible',
+            detail: 'Ce document ne contient pas de page image.',
+            status: 'warning',
+          };
+        }
+        await handleExportGallery(fmt);
+        return {
+          id: makeActionId(),
+          name,
+          label: `Image ${fmt.toUpperCase()} exportée`,
+          status: 'done',
+        };
+      }
+
+      case 'copy_text': {
+        const scope = String(args.scope || 'current');
+        const text =
+          scope === 'translated' && curPage?.translatedBlocks?.length
+            ? curPage.translatedBlocks.map((b) => b.text).join('\n')
+            : scope === 'original'
+            ? cur.ocrText || curPage?.ocrBlocks.map((b) => b.text).join('\n') || ''
+            : activeDisplayText || '';
+        if (!text.trim()) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Aucun texte à copier',
+            status: 'warning',
+          };
+        }
+        try {
+          await navigator.clipboard.writeText(text);
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1800);
+          onToast('Texte copié dans le presse-papiers.');
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Texte copié',
+            detail: `${text.length} caractères`,
+            status: 'done',
+          };
+        } catch {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Copie automatique bloquée',
+            detail: 'Utilisez le bouton « Copier le texte ».',
+            status: 'warning',
+          };
+        }
+      }
+
+      case 'toggle_translation_view': {
+        if (!curPage?.translatedDataUrl) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Aucune traduction disponible',
+            detail: 'Demandez d’abord de traduire ce document.',
+            status: 'warning',
+          };
+        }
+        const wantTranslated = args.mode === 'translated';
+        setShowTranslated(wantTranslated);
+        return {
+          id: makeActionId(),
+          name,
+          label: wantTranslated ? 'Vue traduite affichée' : 'Vue originale affichée',
+          status: 'done',
+        };
+      }
+
+      case 'save_to_drive': {
+        setDrawer('export');
+        if (!accessTokenRef.current) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Connexion Google requise',
+            detail: 'Connectez votre compte Google dans Exporter.',
+            status: 'warning',
+          };
+        }
+        if (args.openFolderPicker === false) {
+          await handleSaveToDriveFolder(null, 'Mon Drive');
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Enregistré sur Google Drive',
+            detail: 'Mon Drive',
+            status: 'done',
+          };
+        }
+        setShowDrivePicker(true);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Sélecteur Google Drive ouvert',
+          detail: 'Choisissez le dossier de destination',
+          status: 'done',
+        };
+      }
+
+      case 'open_gmail_draft': {
+        if (!accessTokenRef.current) {
+          setDrawer('export');
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Connexion Google requise',
+            detail: 'Connectez votre compte Google pour créer le brouillon Gmail.',
+            status: 'warning',
+          };
+        }
+        const ok = await handleOpenInGmailDirect({
+          to: typeof args.to === 'string' ? args.to : undefined,
+          subject: typeof args.subject === 'string' ? args.subject : undefined,
+          body: typeof args.body === 'string' ? args.body : undefined,
+        });
+        return {
+          id: makeActionId(),
+          name,
+          label: ok ? 'Brouillon Gmail ouvert' : 'Erreur Gmail',
+          detail: typeof args.to === 'string' && args.to ? `Pour : ${args.to}` : 'PDF joint prêt',
+          status: ok ? 'done' : 'error',
+        };
+      }
+
+      case 'update_summary': {
+        const nextSummary = String(args.summary || '').trim();
+        if (!nextSummary) {
+          return { id: makeActionId(), name, label: 'Résumé vide', status: 'warning' };
+        }
+        const snapshot = cur;
+        applyDocUpdate({
+          ...cur,
+          summary: nextSummary,
+          updatedAt: new Date().toISOString(),
+        });
+        onToast('Résumé mis à jour.');
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Résumé mis à jour',
+          detail: nextSummary.length > 72 ? `${nextSummary.slice(0, 72)}…` : nextSummary,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'add_tag': {
+        const tag = String(args.tag || '').trim().slice(0, 32);
+        if (!tag) {
+          return { id: makeActionId(), name, label: 'Tag vide', status: 'warning' };
+        }
+        const exists = cur.tags.some((t) => t.toLowerCase() === tag.toLowerCase());
+        if (exists) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Tag déjà présent',
+            detail: tag,
+            status: 'warning',
+          };
+        }
+        const snapshot = cur;
+        applyDocUpdate({
+          ...cur,
+          tags: [...cur.tags, tag],
+          updatedAt: new Date().toISOString(),
+        });
+        onToast(`Tag ajouté : #${tag}`);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Tag ajouté',
+          detail: `#${tag}`,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'add_action_item': {
+        const item = String(args.item || '').trim().slice(0, 160);
+        if (!item) {
+          return { id: makeActionId(), name, label: 'Tâche vide', status: 'warning' };
+        }
+        const snapshot = cur;
+        applyDocUpdate({
+          ...cur,
+          actionItems: [...cur.actionItems, item],
+          updatedAt: new Date().toISOString(),
+        });
+        onToast('Tâche ajoutée.');
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Tâche ajoutée',
+          detail: item,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'complete_action_item': {
+        const idx = Number(args.index);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= cur.actionItems.length) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Tâche introuvable',
+            status: 'warning',
+          };
+        }
+        const removed = cur.actionItems[idx];
+        const snapshot = cur;
+        applyDocUpdate({
+          ...cur,
+          actionItems: cur.actionItems.filter((_, i) => i !== idx),
+          updatedAt: new Date().toISOString(),
+        });
+        onToast('Tâche marquée terminée.');
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Tâche terminée',
+          detail: removed,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'switch_panel': {
+        const p = String(args.panel || 'none') as DrawerTab;
+        const allowed: DrawerTab[] = ['none', 'retouch', 'translate', 'insights', 'export'];
+        if (allowed.includes(p)) {
+          setDrawer(p);
+          const labels: Record<DrawerTab, string> = {
+            none: 'Panneau fermé',
+            retouch: 'Retoucher',
+            translate: 'Traduire',
+            insights: 'Analyser',
+            export: 'Exporter',
+          };
+          return {
+            id: makeActionId(),
+            name,
+            label: p === 'none' ? 'Panneau fermé' : `Panneau ${labels[p]} ouvert`,
+            status: 'done',
+          };
+        }
+        return null;
+      }
+
+      case 'reorder_pages': {
+        if (cur.pages.length <= 1) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Document à une seule page',
+            status: 'warning',
+          };
+        }
+        const snapshot = cur;
+        let targetOrder: number[] = cur.pages.map((_, i) => i + 1);
+        if (args.reverse === true) {
+          targetOrder = [...targetOrder].reverse();
+        } else if (Array.isArray(args.order) && args.order.length > 0) {
+          targetOrder = args.order.map((n) => Number(n));
+        } else if (
+          Number.isFinite(Number(args.moveFrom)) &&
+          Number.isFinite(Number(args.moveTo))
+        ) {
+          const fromIdx = Math.max(0, Math.min(cur.pages.length - 1, Math.round(Number(args.moveFrom)) - 1));
+          const toIdx = Math.max(0, Math.min(cur.pages.length - 1, Math.round(Number(args.moveTo)) - 1));
+          const [moved] = targetOrder.splice(fromIdx, 1);
+          targetOrder.splice(toIdx, 0, moved);
+        }
+        const { pages: nextPages, activeIdx } = applyOneBasedPageOrder(cur.pages, targetOrder, pIdx);
+        applyDocUpdate({
+          ...cur,
+          pages: nextPages,
+          updatedAt: new Date().toISOString(),
+        });
+        setPageIdx(activeIdx);
+        onToast('Ordre des pages mis à jour.');
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Pages réorganisées',
+          detail: `${nextPages.length} pages`,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'delete_pages': {
+        const nums = Array.isArray(args.pageNumbers)
+          ? args.pageNumbers.map((n) => Number(n)).filter(Number.isFinite)
+          : [];
+        if (nums.length === 0 || cur.pages.length === 0) {
+          return { id: makeActionId(), name, label: 'Aucune page spécifiée', status: 'warning' };
+        }
+        const { pages: remaining, activeIdx, removedCount } = removeOneBasedPages(cur.pages, nums, pIdx);
+        if (removedCount === 0) {
+          return { id: makeActionId(), name, label: 'Numéro de page invalide', status: 'warning' };
+        }
+        if (remaining.length === 0) {
+          if (onReplaceDocs) {
+            const snapshotList = [...allDocsRef.current];
+            onReplaceDocs((prev) => prev.filter((d) => d.id !== cur.id));
+            onToast(`« ${cur.title} » supprimé.`);
+            onClose();
+            return {
+              id: makeActionId(),
+              name,
+              label: 'Document complet supprimé',
+              detail: cur.title,
+              status: 'done',
+              undoDocsSnapshot: snapshotList,
+            };
+          }
+          setConfirmAction({ kind: 'delete' });
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Confirmation demandée',
+            detail: 'Suppression de la dernière page = supprimer le document',
+            status: 'warning',
+          };
+        }
+        const snapshot = cur;
+        const nextOcr = remaining.flatMap((p) => (p.ocrBlocks || []).map((b) => b.text)).join('\n').trim();
+        applyDocUpdate({
+          ...cur,
+          pages: remaining,
+          ocrText: nextOcr || cur.ocrText,
+          sizeBytes: remaining.reduce((s, p) => s + Math.round(((p.processedDataUrl || '').length * 3) / 4), 0),
+          updatedAt: new Date().toISOString(),
+        });
+        setPageIdx(activeIdx);
+        onToast(`${removedCount} page${removedCount > 1 ? 's' : ''} supprimée${removedCount > 1 ? 's' : ''}.`);
+        return {
+          id: makeActionId(),
+          name,
+          label: `${removedCount} page${removedCount > 1 ? 's' : ''} supprimée${removedCount > 1 ? 's' : ''}`,
+          detail: `${remaining.length} page${remaining.length > 1 ? 's' : ''} restante${remaining.length > 1 ? 's' : ''}`,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'delete_document': {
+        const requestedId = typeof args.docId === 'string' ? args.docId.trim() : '';
+        const target = requestedId
+          ? allDocsRef.current.find((d) => d.id === requestedId)
+          : cur;
+        if (!target) {
+          return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
+        }
+        if (target.id !== cur.id && onReplaceDocs) {
+          const snapshotList = [...allDocsRef.current];
+          onReplaceDocs((prev) => prev.filter((d) => d.id !== target.id));
+          onToast(`« ${target.title} » supprimé.`);
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Document supprimé de la galerie',
+            detail: target.title,
+            status: 'done',
+            undoDocsSnapshot: snapshotList,
+          };
+        }
+        onToast(`« ${cur.title} » supprimé.`);
+        onDelete(cur.id);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Document supprimé',
+          detail: cur.title,
+          status: 'done',
+        };
+      }
+
+      case 'go_to_page': {
+        const pageNum = Math.round(Number(args.pageNumber));
+        if (!Number.isFinite(pageNum) || pageNum < 1 || pageNum > cur.pages.length) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Page hors limites',
+            detail: `Ce document compte ${cur.pages.length} page(s).`,
+            status: 'warning',
+          };
+        }
+        setPageIdx(pageNum - 1);
+        return {
+          id: makeActionId(),
+          name,
+          label: `Page ${pageNum}/${cur.pages.length} affichée`,
+          status: 'done',
+        };
+      }
+
+      case 'retouch_page': {
+        if (cur.pages.length === 0) {
+          return { id: makeActionId(), name, label: 'Aucune page image', status: 'warning' };
+        }
+        const applyAll = Boolean(args.applyToAllPages);
+        const reqNum = Number(args.pageNumber);
+        const targetIndexes = applyAll
+          ? cur.pages.map((_, idx) => idx)
+          : [
+              Number.isFinite(reqNum) && reqNum >= 1 && reqNum <= cur.pages.length
+                ? Math.round(reqNum) - 1
+                : pIdx,
+            ];
+        const nextLookOpt: ScanLook | undefined =
+          args.look === 'bw' ? 'bw' : args.look === 'auto' ? 'auto' : undefined;
+        const rotNum = Number(args.rotation);
+        const rotDelta =
+          rotNum === 180 ? 180 : rotNum === -90 ? 270 : rotNum === 90 ? 90 : 0;
+
+        if (!nextLookOpt && rotDelta === 0) {
+          return { id: makeActionId(), name, label: 'Aucune retouche précisée', status: 'warning' };
+        }
+
+        const snapshot = cur;
+        setReprocessing(true);
+        try {
+          const nextPages = [...cur.pages];
+          for (const idx of targetIndexes) {
+            const pg = nextPages[idx];
+            if (!pg) continue;
+            const targetLook = nextLookOpt ?? pg.look;
+            const targetRot = (pg.rotation + rotDelta) % 360;
+            const rendered = await renderPerspectiveScan({
+              sourceUrl: pg.rawDataUrl,
+              quad: pg.quad,
+              look: targetLook,
+              rotation: targetRot,
+              maxEdge: 2200,
+            });
+            await decodeAndPreloadImage(rendered.dataUrl);
+            nextPages[idx] = {
+              ...pg,
+              look: targetLook,
+              rotation: targetRot,
+              processedDataUrl: rendered.dataUrl,
+              width: rendered.width,
+              height: rendered.height,
+              translatedDataUrl: undefined,
+              translatedBlocks: undefined,
+              translatedLang: undefined,
+              ...(rotDelta !== 0 ? { ocrBlocks: [], ocrSource: undefined } : {}),
+            };
+          }
+          applyDocUpdate({
+            ...cur,
+            pages: nextPages,
+            sizeBytes: nextPages.reduce(
+              (sum, p) => sum + Math.round(((p.processedDataUrl || '').length * 3) / 4),
+              0
+            ),
+            updatedAt: new Date().toISOString(),
+          });
+          setShowTranslated(false);
+          onToast(
+            applyAll
+              ? 'Retouche appliquée à toutes les pages.'
+              : `Page ${targetIndexes[0] + 1} retouchée.`
+          );
+          return {
+            id: makeActionId(),
+            name,
+            label: applyAll
+              ? 'Toutes les pages retouchées'
+              : `Page ${targetIndexes[0] + 1} retouchée`,
+            detail: [
+              nextLookOpt === 'bw' ? 'Noir & Blanc' : nextLookOpt === 'auto' ? 'Original couleur' : '',
+              rotDelta ? `Rotation ${rotNum}°` : '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            status: 'done',
+            undoSnapshot: snapshot,
+          };
+        } finally {
+          setReprocessing(false);
+        }
+      }
+
+      case 'translate_all_pages': {
+        const rawLang = String(args.language || 'Anglais').trim();
+        const matched = filterLanguages(rawLang)[0];
+        const language = matched ? matched.name : rawLang || 'Anglais';
+        if (cur.pages.length === 0) {
+          return { id: makeActionId(), name, label: 'Aucune page image', status: 'warning' };
+        }
+        setDrawer('none');
+        void (async () => {
+          for (const pg of cur.pages) {
+            await startPageTranslation({
+              doc: docRef.current,
+              pageId: pg.id,
+              targetLanguage: language,
+              existingCategories,
+              galleryContext,
+              onPromotedDocs,
+              onPatchDocument,
+              onToast,
+              onRevealReady: (readyDocId, readyPageId) => {
+                const active = docRef.current.pages[pageIdxRef.current];
+                if (readyDocId === docRef.current.id && active?.id === readyPageId) {
+                  setShowTranslated(true);
+                }
+              },
+            });
+          }
+        })();
+        return {
+          id: makeActionId(),
+          name,
+          label: `Traduction complète (${cur.pages.length} page${cur.pages.length > 1 ? 's' : ''})`,
+          detail: language,
+          status: 'done',
+        };
+      }
+
+      case 'propose_retake': {
+        const reqDocId = typeof args.docId === 'string' ? args.docId.trim() : '';
+        const targetDoc =
+          (reqDocId ? allDocsRef.current.find((d) => d.id === reqDocId) : null) || cur;
+        const total = targetDoc.pages.length;
+        const reqPageNum = Number(args.pageNumber);
+        const fallbackFlagged = assessDocumentQuality(targetDoc).flaggedPages[0];
+        const pageNumber =
+          Number.isFinite(reqPageNum) && reqPageNum >= 1 && reqPageNum <= Math.max(1, total)
+            ? Math.round(reqPageNum)
+            : targetDoc.id === cur.id && total > 1
+            ? fallbackFlagged?.pageNumber ?? pIdx + 1
+            : fallbackFlagged?.pageNumber ?? 1;
+        const pageIndex = Math.max(0, pageNumber - 1);
+        if (targetDoc.id === cur.id && pageIndex < total) {
+          setPageIdx(pageIndex);
+        }
+        const reason = String(
+          args.reason ||
+            fallbackFlagged?.reason ||
+            'Lisibilité incertaine — reprenez cette capture pour obtenir un résultat net.'
+        );
+        return {
+          id: makeActionId(),
+          name,
+          label:
+            total > 1
+              ? `Reprise recommandée · Page ${pageNumber}/${total}`
+              : `Reprise recommandée · ${targetDoc.title}`,
+          detail: reason,
+          status: 'warning',
+          retakeRequest: {
+            docId: targetDoc.id,
+            docTitle: targetDoc.title,
+            pageIndex,
+            pageNumber,
+            totalPages: total,
+            reason,
+            isSinglePage: total <= 1,
+          },
+        };
+      }
+
+      case 'audit_quality': {
+        const scope = args.scope === 'gallery' ? 'gallery' : 'current';
+        if (scope === 'gallery') {
+          const allFlagged = assessGalleryQuality(allDocsRef.current);
+          if (allFlagged.length === 0) {
+            return {
+              id: makeActionId(),
+              name,
+              label: 'Galerie saine et lisible',
+              detail: `${allDocsRef.current.length} document${allDocsRef.current.length > 1 ? 's' : ''} vérifié${allDocsRef.current.length > 1 ? 's' : ''}`,
+              status: 'done',
+            };
+          }
+          const worst = allFlagged[0];
+          return {
+            id: makeActionId(),
+            name,
+            label: `${allFlagged.length} page${allFlagged.length > 1 ? 's' : ''} douteuse${allFlagged.length > 1 ? 's' : ''}`,
+            detail: `${worst.docTitle} · page ${worst.pageNumber}`,
+            status: 'warning',
+            retakeRequest: {
+              docId: worst.docId,
+              docTitle: worst.docTitle,
+              pageIndex: worst.pageIndex,
+              pageNumber: worst.pageNumber,
+              totalPages: worst.totalPages,
+              reason: worst.reason,
+              isSinglePage: worst.totalPages <= 1,
+            },
+          };
+        }
+
+        const report = assessDocumentQuality(cur);
+        if (report.flaggedPages.length === 0) {
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Document net et lisible',
+            detail: `Score ${report.averageScore}/100`,
+            status: 'done',
+          };
+        }
+        const worst = report.flaggedPages[0];
+        setPageIdx(worst.pageIndex);
+        return {
+          id: makeActionId(),
+          name,
+          label:
+            cur.pages.length > 1
+              ? `Page ${worst.pageNumber} peu lisible`
+              : 'Lisibilité faible détectée',
+          detail: worst.reason,
+          status: 'warning',
+          retakeRequest: {
+            docId: cur.id,
+            docTitle: cur.title,
+            pageIndex: worst.pageIndex,
+            pageNumber: worst.pageNumber,
+            totalPages: cur.pages.length,
+            reason: worst.reason,
+            isSinglePage: cur.pages.length <= 1,
+          },
+        };
+      }
+
+      case 'sort_gallery': {
+        if (!onReplaceDocs) {
+          return { id: makeActionId(), name, label: 'Tri indisponible ici', status: 'warning' };
+        }
+        const ids = Array.isArray(args.orderedDocIds)
+          ? args.orderedDocIds.map((x) => String(x))
+          : [];
+        const sortLabel = String(args.sortLabel || 'Tri intelligent').trim();
+        if (ids.length === 0) {
+          return { id: makeActionId(), name, label: 'Ordre non précisé', status: 'warning' };
+        }
+        const snapshotList = [...allDocsRef.current];
+        const nextDocs = reorderGalleryByIds(allDocsRef.current, ids);
+        onReplaceDocs(() => nextDocs);
+        onToast(`Galerie triée : ${sortLabel}`);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Galerie réorganisée',
+          detail: sortLabel,
+          status: 'done',
+          undoDocsSnapshot: snapshotList,
+        };
+      }
+
+      case 'move_document_position': {
+        if (!onReplaceDocs) {
+          return { id: makeActionId(), name, label: 'Déplacement indisponible', status: 'warning' };
+        }
+        const targetId = String(args.docId || cur.id).trim();
+        const pos = Number(args.targetPosition);
+        const list = allDocsRef.current;
+        const match = list.find((d) => d.id === targetId);
+        if (!match || !Number.isFinite(pos)) {
+          return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
+        }
+        const snapshotList = [...list];
+        const idx = Math.max(0, Math.min(list.length - 1, Math.round(pos) - 1));
+        onReplaceDocs(() => moveDocumentPosition(list, targetId, idx));
+        onToast(`« ${match.title} » déplacé en position ${idx + 1}.`);
+        return {
+          id: makeActionId(),
+          name,
+          label: `Position ${idx + 1} dans la galerie`,
+          detail: match.title,
+          status: 'done',
+          undoDocsSnapshot: snapshotList,
+        };
+      }
+
+      case 'open_document': {
+        const targetId = String(args.docId || '').trim();
+        const match = allDocsRef.current.find((d) => d.id === targetId);
+        if (!match) {
+          return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
+        }
+        onOpenDocument?.(match.id);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Ouverture demandée',
+          detail: match.title,
+          status: 'done',
+          openDocId: match.id,
+        };
+      }
+
+      case 'batch_categorize': {
+        if (!onReplaceDocs) {
+          return { id: makeActionId(), name, label: 'Classement groupé indisponible', status: 'warning' };
+        }
+        const rawList = Array.isArray(args.assignments) ? args.assignments : [];
+        const map = new Map<string, string>();
+        for (const item of rawList) {
+          if (item && typeof item === 'object') {
+            const id = String((item as { docId?: unknown }).docId || '');
+            const cat = normalizeCategoryTag((item as { category?: unknown }).category);
+            if (id && cat) map.set(id, cat);
+          }
+        }
+        if (map.size === 0) {
+          return { id: makeActionId(), name, label: 'Aucun classement fourni', status: 'warning' };
+        }
+        const snapshotList = [...allDocsRef.current];
+        onReplaceDocs((prev) =>
+          prev.map((d) =>
+            map.has(d.id)
+              ? { ...d, category: map.get(d.id)!, updatedAt: new Date().toISOString() }
+              : d
+          )
+        );
+        onToast(`${map.size} document${map.size > 1 ? 's' : ''} classé${map.size > 1 ? 's' : ''}.`);
+        return {
+          id: makeActionId(),
+          name,
+          label: `${map.size} document${map.size > 1 ? 's' : ''} reclassé${map.size > 1 ? 's' : ''}`,
+          status: 'done',
+          undoDocsSnapshot: snapshotList,
+        };
+      }
+
+      case 'merge_document_pages': {
+        const sourceId = String(args.sourceDocId || '').trim();
+        const source = allDocsRef.current.find((d) => d.id === sourceId && d.id !== cur.id);
+        if (!source || source.pages.length === 0) {
+          return { id: makeActionId(), name, label: 'Document source introuvable', status: 'warning' };
+        }
+        const snapshot = cur;
+        const clonedPages = source.pages.map((p, i) => ({
+          ...p,
+          id: `${p.id}-merged-${Date.now()}-${i}`,
+        }));
+        const nextPages = [...cur.pages, ...clonedPages];
+        applyDocUpdate({
+          ...cur,
+          pages: nextPages,
+          ocrText: [cur.ocrText, source.ocrText].filter(Boolean).join('\n\n'),
+          sizeBytes: nextPages.reduce((s, p) => s + Math.round(((p.processedDataUrl || '').length * 3) / 4), 0),
+          updatedAt: new Date().toISOString(),
+        });
+        onToast(`${clonedPages.length} page${clonedPages.length > 1 ? 's' : ''} ajoutée${clonedPages.length > 1 ? 's' : ''} depuis « ${source.title} ».`);
+        return {
+          id: makeActionId(),
+          name,
+          label: `${clonedPages.length} page${clonedPages.length > 1 ? 's' : ''} fusionnée${clonedPages.length > 1 ? 's' : ''}`,
+          detail: source.title,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'update_key_field': {
+        const label = String(args.label || '').trim().slice(0, 60);
+        const value = String(args.value || '').trim().slice(0, 160);
+        if (!label || !value) {
+          return { id: makeActionId(), name, label: 'Champ incomplet', status: 'warning' };
+        }
+        const snapshot = cur;
+        const existsIdx = cur.keyFields.findIndex((f) => f.label.toLowerCase() === label.toLowerCase());
+        const nextFields =
+          existsIdx >= 0
+            ? cur.keyFields.map((f, i) => (i === existsIdx ? { label: f.label, value } : f))
+            : [...cur.keyFields, { label, value }];
+        applyDocUpdate({
+          ...cur,
+          keyFields: nextFields,
+          updatedAt: new Date().toISOString(),
+        });
+        onToast(`Champ « ${label} » enregistré.`);
+        return {
+          id: makeActionId(),
+          name,
+          label: `${label} mis à jour`,
+          detail: value,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'remove_tag': {
+        const tag = String(args.tag || '').trim().toLowerCase();
+        if (!tag) return { id: makeActionId(), name, label: 'Tag vide', status: 'warning' };
+        const nextTags = cur.tags.filter((t) => t.toLowerCase() !== tag);
+        if (nextTags.length === cur.tags.length) {
+          return { id: makeActionId(), name, label: 'Tag non présent', status: 'warning' };
+        }
+        const snapshot = cur;
+        applyDocUpdate({ ...cur, tags: nextTags, updatedAt: new Date().toISOString() });
+        onToast(`Tag retiré.`);
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Tag retiré',
+          detail: tag,
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'toggle_star': {
+        const starred = Boolean(args.starred);
+        const targetId = typeof args.docId === 'string' && args.docId.trim() ? args.docId.trim() : cur.id;
+        if (targetId !== cur.id && onReplaceDocs) {
+          const snapshotList = [...allDocsRef.current];
+          const match = snapshotList.find((d) => d.id === targetId);
+          if (!match) return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
+          onReplaceDocs((prev) => prev.map((d) => (d.id === targetId ? { ...d, starred } : d)));
+          return {
+            id: makeActionId(),
+            name,
+            label: starred ? 'Marqué prioritaire' : 'Retiré des favoris',
+            detail: match.title,
+            status: 'done',
+            undoDocsSnapshot: snapshotList,
+          };
+        }
+        const snapshot = cur;
+        applyDocUpdate({ ...cur, starred, updatedAt: new Date().toISOString() });
+        onToast(starred ? 'Ajouté aux favoris.' : 'Retiré des favoris.');
+        return {
+          id: makeActionId(),
+          name,
+          label: starred ? 'Document prioritaire' : 'Retiré des favoris',
+          status: 'done',
+          undoSnapshot: snapshot,
+        };
+      }
+
+      case 'copy_structured_brief': {
+        const includeFullText = Boolean(args.includeFullText);
+        const lines = [
+          `# ${cur.title}`,
+          `Catégorie : ${cur.category}${cur.tags.length ? ` · Tags : ${cur.tags.map((t) => `#${t}`).join(' ')}` : ''}`,
+          '',
+          `## Résumé`,
+          cur.summary || 'Aucun résumé.',
+        ];
+        if (cur.keyFields.length > 0) {
+          lines.push('', '## Informations clés', ...cur.keyFields.map((f) => `- **${f.label}** : ${f.value}`));
+        }
+        if (cur.actionItems.length > 0) {
+          lines.push('', '## Actions à faire', ...cur.actionItems.map((it) => `- [ ] ${it}`));
+        }
+        if (includeFullText && activeDisplayText.trim()) {
+          lines.push('', '## Texte complet', activeDisplayText.trim());
+        }
+        const brief = lines.join('\n');
+        try {
+          await navigator.clipboard.writeText(brief);
+          onToast('Fiche structurée copiée.');
+          return {
+            id: makeActionId(),
+            name,
+            label: 'Fiche structurée copiée',
+            detail: `${cur.keyFields.length} champs · ${cur.actionItems.length} tâches`,
+            status: 'done',
+          };
+        } catch {
+          return { id: makeActionId(), name, label: 'Copie bloquée par le navigateur', status: 'warning' };
+        }
+      }
+
+      default:
+        return null;
+    }
+  };
+
+  const handleUndoChatAction = (action: ExecutedChatAction) => {
+    if (undoneActionIds[action.id]) return;
+    if (action.undoDocsSnapshot && onReplaceDocs) {
+      onReplaceDocs(() => action.undoDocsSnapshot!);
+      setUndoneActionIds((prev) => ({ ...prev, [action.id]: true }));
+      onToast('Action sur la galerie annulée.');
+      return;
+    }
+    if (!action.undoSnapshot) return;
+    applyDocUpdate({
+      ...action.undoSnapshot,
+      updatedAt: new Date().toISOString(),
+    });
+    setTitle(action.undoSnapshot.title);
+    setUndoneActionIds((prev) => ({ ...prev, [action.id]: true }));
+    onToast('Action annulée.');
+  };
+
+  const handleTriggerInlineRetake = (flagged: FlaggedPageSummary) => {
+    const actionId = makeActionId();
+    const isSingle = docRef.current.pages.length <= 1;
+    if (!isSingle) {
+      setPageIdx(flagged.pageIndex);
+    }
+    appendAssistantActionMessage(
+      doc.id,
+      isSingle
+        ? `Ce document semble peu lisible — ${flagged.reason}. Prenez une nouvelle photo bien droite et nette ci-dessous pour le réanalyser automatiquement :`
+        : `La **page ${flagged.pageNumber}/${flagged.totalPages}** semble peu lisible — ${flagged.reason}. Vous pouvez la refaire directement ici :`,
+      {
+        id: actionId,
+        name: 'propose_retake',
+        label: isSingle ? 'Reprendre ce document' : `Reprendre la page ${flagged.pageNumber}`,
+        detail: flagged.reason,
+        status: 'warning',
+        retakeRequest: {
+          docId: doc.id,
+          docTitle: doc.title,
+          pageIndex: flagged.pageIndex,
+          pageNumber: flagged.pageNumber,
+          totalPages: doc.pages.length,
+          reason: flagged.reason,
+          isSinglePage: isSingle,
+        },
+      }
+    );
+  };
+
+  const handleApplyChatRetakeReplacement = (
+    targetDocId: string,
+    targetPageIndex: number,
+    payload: RetakeReplacementPayload,
+    actionId: string
+  ) => {
+    if (targetDocId === docRef.current.id) {
+      const updated = replacePageInDocument(docRef.current, targetPageIndex, payload);
+      applyDocUpdate(updated);
+      setPageIdx(Math.min(Math.max(0, targetPageIndex), Math.max(0, updated.pages.length - 1)));
+      setShowTranslated(false);
+    } else if (onReplaceDocs) {
+      onReplaceDocs((prev) =>
+        prev.map((d) =>
+          d.id === targetDocId ? replacePageInDocument(d, targetPageIndex, payload) : d
+        )
       );
-
-      onUpdate({
-        ...doc,
-        ...baseMetaUpdate,
-        pages: updatedPages,
-        updatedAt: new Date().toISOString(),
-      });
-      setShowTranslated(true);
-      setDrawer('none');
-      onToast(`Traduit en ${targetLanguage} (texte sélectionnable inclus).`);
-    } catch (err) {
-      setTranslateError(err instanceof Error ? err.message : 'Erreur pendant la traduction.');
-    } finally {
-      setTranslating(false);
     }
+    markRetakeResolved(
+      doc.id,
+      actionId,
+      `Score ${payload.quality.score}/100 · ${payload.quality.wordCount} mots`
+    );
+    onToast('Page remplacée et réanalysée avec succès.');
   };
 
-  const handleAskQuestion = async (e: React.FormEvent) => {
+  const dispatchChatPrompt = (promptText: string) => {
+    const cur = docRef.current;
+    const list = allDocsRef.current;
+    void sendChatQuestion({
+      doc: cur,
+      question: promptText,
+      extraContext: buildChatExtraContext(),
+      galleryContext: buildRichGalleryContext(list, cur.id),
+      qualityContext: buildQualityContext(list, cur),
+      onAction: executeChatAction,
+    });
+  };
+
+  const sendQuickPrompt = (promptText: string) => {
+    if (chatLoading) return;
+    dispatchChatPrompt(promptText);
+  };
+
+  const handleAskQuestion = (e: React.FormEvent) => {
     e.preventDefault();
+    if (chatLoading) {
+      stopChat(doc.id);
+      return;
+    }
     const q = chatInput.trim();
-    if (!q || chatLoading) return;
+    if (!q) return;
     setChatInput('');
-    const userMsg: InlineChatMessage = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      content: q,
-    };
-    const nextHistory = [...chatMessages, userMsg];
-    setChatMessages(nextHistory);
-    setChatLoading(true);
+    dispatchChatPrompt(q);
+  };
 
-    try {
-      const context = [
-        `Titre: ${doc.title}`,
-        doc.summary ? `Résumé: ${doc.summary}` : '',
-        doc.ocrText ? `Texte:\n${doc.ocrText}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-
-      const res = await fetch('/api/ai/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
-          documentContext: context,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Réponse indisponible.');
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          content: data.reply || 'Aucune réponse.',
-        },
-      ]);
-    } catch (err) {
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          id: `e-${Date.now()}`,
-          role: 'assistant',
-          content: '',
-          error: err instanceof Error ? err.message : 'Erreur réseau.',
-        },
-      ]);
-    } finally {
-      setChatLoading(false);
+  const handleRetryQuestion = (failedIndex: number) => {
+    // Find nearest preceding user question
+    for (let i = failedIndex - 1; i >= 0; i--) {
+      if (chatMessages[i]?.role === 'user' && chatMessages[i].content.trim()) {
+        dispatchChatPrompt(chatMessages[i].content);
+        return;
+      }
     }
   };
 
-  const handleExportPdf = async () => {
+  const handleExportPdf = async (useTranslatedOverride?: boolean) => {
     setExporting('pdf');
     try {
-      const { blob, filename } = await generateDocumentPdf(doc, isShowingTranslated);
+      const useTrans =
+        typeof useTranslatedOverride === 'boolean'
+          ? useTranslatedOverride
+          : showTranslatedRef.current;
+      const { blob, filename } = await generateDocumentPdf(docRef.current, useTrans);
       triggerBlobDownload(blob, filename);
       onToast(`PDF avec texte sélectionnable téléchargé (${filename}).`);
       setDrawer('none');
@@ -545,30 +1817,6 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     }
   };
 
-  const buildSelectedGmailAttachments = async () => {
-    const useBoth = hasTranslation && attachOriginalPdf && attachTranslatedPdf;
-    const attachments: Array<{ base64: string; filename: string; mimeType: string }> = [];
-    if (useBoth) {
-      const [origPdf, transPdf] = await Promise.all([
-        generateDocumentPdf(doc, false),
-        generateDocumentPdf(doc, true),
-      ]);
-      attachments.push(
-        { base64: origPdf.base64, filename: origPdf.filename, mimeType: 'application/pdf' },
-        { base64: transPdf.base64, filename: transPdf.filename, mimeType: 'application/pdf' }
-      );
-    } else {
-      const wantTranslated = hasTranslation && attachTranslatedPdf && !attachOriginalPdf;
-      const pdf = await generateDocumentPdf(doc, wantTranslated ? true : isShowingTranslated && !hasTranslation ? false : Boolean(hasTranslation && attachTranslatedPdf));
-      attachments.push({
-        base64: pdf.base64,
-        filename: pdf.filename,
-        mimeType: 'application/pdf',
-      });
-    }
-    return attachments;
-  };
-
   const handleSaveToDriveFolder = async (folderId: string | null, folderName: string) => {
     if (!accessToken) {
       onToast('Connectez-vous à Google pour continuer.', 'error');
@@ -577,36 +1825,31 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     setExporting('drive');
     try {
       const { base64, filename } = await generateDocumentPdf(doc, isShowingTranslated);
-      const res = await fetch('/api/workspace/drive/upload', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({
-          filename,
-          mimeType: 'application/pdf',
-          base64,
-          ...(folderId ? { folderId } : {}),
-        }),
+      const res = await uploadFileToDrive({
+        accessToken,
+        filename,
+        mimeType: 'application/pdf',
+        base64,
+        folderId,
       });
       if (res.status === 401) {
         onUnauthorized();
         onToast('Session Google expirée. Reconnectez-vous.', 'error');
         return;
       }
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error?.message || data.error || 'Échec upload Google Drive.');
+      if (res.error || !res.data) {
+        throw new Error(res.error || 'Échec upload Google Drive.');
+      }
       onUpdate({
         ...doc,
-        driveFileId: data.id,
+        driveFileId: res.data.id,
         updatedAt: new Date().toISOString(),
       });
       setShowDrivePicker(false);
-      if (data.webViewLink) {
-        setDriveSavedLink({ url: data.webViewLink, folder: folderName });
+      if (res.data.webViewLink) {
+        setDriveSavedLink({ url: res.data.webViewLink, folder: folderName });
       }
-      onToast(`Enregistré dans « ${folderName} » (${data.name || filename}).`);
+      onToast(`Enregistré dans « ${folderName} » (${res.data.name || filename}).`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erreur Google Drive.', 'error');
     } finally {
@@ -614,106 +1857,81 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     }
   };
 
-  const handleCreateGmailDraft = async () => {
-    if (!accessToken) {
+  // Direct 1-click Gmail draft creation & immediate launch (no intermediate form!)
+  const handleOpenInGmailDirect = async (overrides?: {
+    to?: string;
+    subject?: string;
+    body?: string;
+  }): Promise<boolean> => {
+    const token = accessTokenRef.current;
+    if (!token) {
       onToast('Connectez-vous à Google pour continuer.', 'error');
-      return;
+      return false;
     }
-    if (hasTranslation && !attachOriginalPdf && !attachTranslatedPdf) {
-      onToast('Sélectionnez au moins un PDF à joindre.', 'error');
-      return;
-    }
+    const currentDoc = docRef.current;
+    setShowDrivePicker(false);
     setExporting('gmail-draft');
     setGmailDraftUrl(null);
     try {
-      const attachments = await buildSelectedGmailAttachments();
-      const bodyText = `${doc.summary ? `${doc.summary}\n\n` : ''}Veuillez trouver ci-joint le document scanné « ${doc.title} ».`;
-      const res = await fetch('/api/workspace/gmail/draft', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({
-          to: emailTo.trim(),
-          subject: emailSubject.trim() || doc.title,
-          body: bodyText,
-          attachments,
-        }),
+      // Generate crisp lightweight 1650px PDF so Gmail draft uploads fast & cleanly under attachment limits
+      const pdf = await generateDocumentPdf(currentDoc, showTranslatedRef.current, 1650);
+      const bodyText =
+        overrides?.body?.trim() ||
+        `${currentDoc.summary ? `${currentDoc.summary}\n\n` : ''}Veuillez trouver ci-joint le document scanné « ${currentDoc.title} ».`;
+      const res = await createGmailDraftWithAttachment({
+        accessToken: token,
+        to: overrides?.to?.trim() || '',
+        subject: overrides?.subject?.trim() || currentDoc.title,
+        body: bodyText,
+        userEmail: user?.email || '',
+        attachments: [
+          {
+            base64: pdf.base64,
+            filename: pdf.filename,
+            mimeType: 'application/pdf',
+          },
+        ],
       });
       if (res.status === 401) {
         onUnauthorized();
         onToast('Session Google expirée. Reconnectez-vous.', 'error');
-        return;
+        return false;
       }
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error?.message || data.error || 'Erreur Gmail.');
-      const composeId = data?.message?.id || data?.id || '';
-      const draftUrl = composeId
-        ? `https://mail.google.com/mail/u/0/#drafts?compose=${encodeURIComponent(composeId)}`
-        : 'https://mail.google.com/mail/u/0/#drafts';
+      if (res.error) throw new Error(res.error);
+      const composeId = res.messageId || '';
+      const draftUrl =
+        typeof res.openUrl === 'string' && res.openUrl.startsWith('https://mail.google.com/')
+          ? res.openUrl
+          : composeId
+          ? `https://mail.google.com/mail/u/0/#inbox?compose=${encodeURIComponent(composeId)}`
+          : 'https://mail.google.com/mail/u/0/#drafts';
       setGmailDraftUrl(draftUrl);
-      onToast(
-        attachments.length > 1
-          ? `Brouillon prêt avec ${attachments.length} PDF joints.`
-          : 'Brouillon créé dans Gmail avec le PDF joint.'
-      );
+
+      // Launch Gmail directly on the created draft via safe anchor click (no window.open restrictions)
+      const link = document.createElement('a');
+      link.href = draftUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      onToast('Brouillon Gmail créé avec PDF et objet.');
+      return true;
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erreur Gmail.', 'error');
+      return false;
     } finally {
       setExporting(null);
     }
   };
 
-  const runConfirmedAction = async () => {
+  const runConfirmedAction = () => {
     if (!confirmAction) return;
     const action = confirmAction;
     setConfirmAction(null);
-
     if (action.kind === 'delete') {
       onDelete(doc.id);
-      return;
-    }
-
-    if (!accessToken) {
-      onToast('Connectez-vous à Google pour continuer.', 'error');
-      return;
-    }
-
-    if (action.kind === 'gmail-send') {
-      setExporting('gmail-send');
-      try {
-        const attachments = await buildSelectedGmailAttachments();
-        const bodyText = `${doc.summary ? `${doc.summary}\n\n` : ''}Veuillez trouver ci-joint le document scanné « ${doc.title} ».`;
-        const res = await fetch('/api/workspace/gmail/send', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`,
-          },
-          body: JSON.stringify({
-            to: emailTo.trim(),
-            subject: emailSubject.trim() || doc.title,
-            body: bodyText,
-            attachments,
-          }),
-        });
-        if (res.status === 401) {
-          onUnauthorized();
-          onToast('Session Google expirée. Reconnectez-vous.', 'error');
-          return;
-        }
-        const data = await res.json();
-        if (!res.ok) throw new Error(data?.error?.message || data.error || 'Erreur Gmail.');
-        onToast(`E-mail envoyé à ${emailTo.trim()}.`);
-        setShowGmailForm(false);
-        setGmailDraftUrl(null);
-        setDrawer('none');
-      } catch (err) {
-        onToast(err instanceof Error ? err.message : 'Erreur Gmail.', 'error');
-      } finally {
-        setExporting(null);
-      }
     }
   };
 
@@ -722,6 +1940,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     label: string;
     icon: React.ReactNode;
     active: boolean;
+    busy?: boolean;
     onClick: () => void;
   }> = [
     ...(activePage
@@ -731,6 +1950,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
             label: 'Retoucher',
             icon: <SlidersHorizontal className="w-5 h-5" />,
             active: drawer === 'retouch',
+            busy: reprocessing,
             onClick: () => setDrawer((d) => (d === 'retouch' ? 'none' : 'retouch')),
           },
         ]
@@ -740,47 +1960,62 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       label: 'Traduire',
       icon: <Languages className="w-5 h-5" />,
       active: drawer === 'translate',
+      busy: anyPageTranslating,
       onClick: () => setDrawer((d) => (d === 'translate' ? 'none' : 'translate')),
     },
     {
       id: 'insights',
       label: 'Analyser',
-      icon: <Sparkles className="w-5 h-5" />,
+      icon: (
+        <GeminiSparkle
+          id="editor-nav-sparkle"
+          className={`w-5 h-5 ${chatLoading ? 'animate-sparkle-breathe' : ''}`}
+          solid={drawer !== 'insights' && !chatLoading}
+        />
+      ),
       active: drawer === 'insights',
+      busy: chatLoading,
       onClick: () => setDrawer((d) => (d === 'insights' ? 'none' : 'insights')),
     },
     {
       id: 'export',
       label: 'Exporter',
-      icon: <Download className="w-5 h-5" />,
+      icon: <ExportDocIcon className="w-5 h-5" active={drawer === 'export'} />,
       active: drawer === 'export',
+      busy: Boolean(exporting),
       onClick: () => setDrawer((d) => (d === 'export' ? 'none' : 'export')),
     },
   ];
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 18 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: 18 }}
-      transition={{ duration: 0.22 }}
+      initial={fromScanner ? { opacity: 1, scale: 1.015 } : { opacity: 0, scale: 0.98 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.985 }}
+      transition={{ duration: fromScanner ? 0.46 : 0.3, ease: [0.22, 1, 0.36, 1] }}
       className="fixed inset-0 z-40 flex flex-col bg-[#F5F4F0] dark:bg-[#101012]"
       role="dialog"
       aria-modal="true"
       aria-label={doc.title}
     >
-      {/* Clean Header with Generous Padding — always sharp & interactive above drawer backdrop */}
-      <header className="relative z-50 flex items-center gap-2.5 px-4 sm:px-6 h-16 border-b border-[#E5E2DB] dark:border-[#26262A] bg-white dark:bg-[#17171A] shrink-0">
+      {/* Subtle Gemini ambient intelligence wash at the top of the editor studio */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-x-0 top-0 h-[240px] gemini-aurora-surface opacity-70 -z-0"
+      />
+
+      {/* Clean Frosted Glass Header — compact h-14 on mobile for clean vertical breathing room */}
+      <header className="relative z-50 flex items-center gap-2 px-3 sm:px-6 h-14 sm:h-16 gemini-glass border-x-0 border-t-0 shrink-0">
         <button
           type="button"
           onClick={onClose}
           aria-label="Retour"
-          className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-full text-[#141413] dark:text-[#F5F4F0] hover:bg-[#EFEDE8] dark:hover:bg-[#242429] transition cursor-pointer shrink-0"
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-[#141413] dark:text-[#F5F4F0] hover:bg-[#EFEDE8] dark:hover:bg-[#242429] transition cursor-pointer shrink-0"
         >
           <ChevronLeft className="w-5 h-5" />
         </button>
 
-        <div className="flex-1 min-w-0 px-1">
+        <div className="flex-1 min-w-0 px-0.5">
           <input
             type="text"
             value={title}
@@ -793,52 +2028,88 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
             className="w-full bg-transparent text-sm sm:text-base font-semibold text-[#141413] dark:text-[#F5F4F0] truncate focus:outline-none focus:ring-2 focus:ring-[#D94126]/30 rounded-md px-1"
           />
           <p className="px-1 text-[11px] font-mono text-[#78716C] dark:text-[#A1A1AA] truncate">
-            {doc.category} · {formatShortDate(doc.updatedAt)} · {formatBytes(doc.sizeBytes)}
+            {doc.pages.length > 1 ? `Page ${pageIdx + 1}/${doc.pages.length} · ` : ''}
+            {doc.category} · {formatShortDate(doc.updatedAt)}
+            <span className="hidden sm:inline"> · {formatBytes(doc.sizeBytes)}</span>
           </p>
         </div>
 
-        {/* Original / Translated pill toggle */}
+        {/* Original / Translated pill toggle with smooth spring layoutId indicator */}
         {hasTranslation && !adjustingEdges && (
-          <div className="inline-flex rounded-full bg-[#EFEDE8] dark:bg-[#25252B] p-0.5 shrink-0">
+          <div className="inline-flex rounded-full bg-[#EFEDE8] dark:bg-[#25252B] p-0.5 shrink-0 relative">
             <button
               type="button"
               onClick={() => setShowTranslated(false)}
-              className={`h-8 px-2.5 rounded-full text-[11px] font-medium transition cursor-pointer ${
+              className={`relative z-10 min-h-[36px] px-2.5 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
                 !isShowingTranslated
-                  ? 'bg-white dark:bg-[#383841] text-[#141413] dark:text-white shadow-xs'
+                  ? 'text-[#141413] dark:text-white'
                   : 'text-[#78716C] dark:text-[#A1A1AA]'
               }`}
             >
+              {!isShowingTranslated && (
+                <motion.span
+                  layoutId="editor-orig-trans-pill"
+                  transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+                  className="absolute inset-0 -z-10 rounded-full bg-white dark:bg-[#383841] shadow-xs"
+                />
+              )}
               Orig.
             </button>
             <button
               type="button"
               onClick={() => setShowTranslated(true)}
-              className={`h-8 px-2.5 rounded-full text-[11px] font-medium transition cursor-pointer ${
+              className={`relative z-10 min-h-[36px] px-2.5 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
                 isShowingTranslated
-                  ? 'bg-[#D94126] text-white shadow-xs'
+                  ? 'text-white'
                   : 'text-[#78716C] dark:text-[#A1A1AA]'
               }`}
             >
-              {LANG_CODES[activePage?.translatedLang || ''] ||
-                activePage?.translatedLang?.slice(0, 2).toUpperCase() ||
-                'TR'}
+              {isShowingTranslated && (
+                <motion.span
+                  layoutId="editor-orig-trans-pill"
+                  transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+                  className="absolute inset-0 -z-10 rounded-full bg-[#D94126] shadow-xs"
+                />
+              )}
+              {getLanguageShortCode(activePage?.translatedLang)}
             </button>
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => setConfirmAction({ kind: 'delete' })}
-          aria-label="Supprimer le document"
-          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full text-[#78716C] dark:text-[#A1A1AA] hover:text-[#B91C1C] hover:bg-[#FEF2F2] dark:hover:bg-[#2B1718] transition cursor-pointer shrink-0"
-        >
-          <Trash2 className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setDrawer('none');
+              setAddingPageScanner(true);
+            }}
+            aria-label="Ajouter une page au document"
+            title="Ajouter une page"
+            data-testid="add-page-button"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-[#141413] dark:text-[#F5F4F0] hover:bg-[#EFEDE8] dark:hover:bg-[#242429] transition cursor-pointer shrink-0"
+          >
+            <Plus className="w-[19px] h-[19px]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setConfirmAction({ kind: 'delete' })}
+            aria-label="Supprimer le document"
+            title="Supprimer tout le document"
+            data-testid="delete-doc-button"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-[#78716C] dark:text-[#A1A1AA] hover:text-[#B91C1C] hover:bg-[#FEF2F2] dark:hover:bg-[#2B1718] transition cursor-pointer shrink-0"
+          >
+            <Trash2 className="w-[18px] h-[18px]" />
+          </button>
+        </div>
       </header>
 
       {/* Main Document Canvas */}
-      <main className="relative flex-1 min-h-0 flex flex-col items-center justify-center overflow-auto p-4 sm:p-7 gap-3">
+      <main
+        className={`relative flex-1 min-h-0 flex flex-col items-center justify-center p-3 sm:p-6 gap-2.5 ${
+          activeImageUrl && !adjustingEdges ? 'overflow-hidden' : 'overflow-auto'
+        }`}
+      >
         {adjustingEdges && activePage ? (
           <div className="flex flex-col items-center gap-4 w-full h-full justify-center">
             <div
@@ -912,88 +2183,157 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
             </div>
           </div>
         ) : activeImageUrl ? (
-          <div className="relative inline-flex max-h-full max-w-full rounded-2xl bg-white shadow-[0_18px_56px_rgba(20,20,19,0.16)] dark:shadow-[0_22px_68px_rgba(0,0,0,0.65)] border border-[#E5E2DB] dark:border-[#2C2C32] overflow-hidden">
-            <img
-              ref={imgRef}
-              src={activeImageUrl}
-              alt={doc.title}
-              draggable={false}
-              onLoad={(e) => {
-                const rect = e.currentTarget.getBoundingClientRect();
-                if (rect.width > 0 && rect.height > 0) {
-                  setImgSize({ w: rect.width, h: rect.height });
-                }
-              }}
-              className="block max-h-[calc(100vh-12.5rem)] w-auto max-w-full object-contain select-none"
-            />
+          <>
+            <ZoomablePageStage
+              resetKey={activePage?.id || doc.id}
+              canSwipePages={doc.pages.length > 1 && !translating}
+              canGoPrev={pageIdx > 0}
+              canGoNext={pageIdx < doc.pages.length - 1}
+              onSwipePage={(dir) =>
+                setPageIdx((i) =>
+                  dir === 'next' ? Math.min(doc.pages.length - 1, i + 1) : Math.max(0, i - 1)
+                )
+              }
+              className="flex-1 min-h-0 w-full"
+            >
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.div
+                  key={activePage?.id || pageIdx}
+                  initial={{ opacity: 0.72, scale: 0.985 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0.65, scale: 0.985 }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  className="relative inline-flex max-h-full max-w-full rounded-2xl bg-white shadow-[0_18px_56px_rgba(20,20,19,0.16)] dark:shadow-[0_22px_68px_rgba(0,0,0,0.65)] border border-[#E5E2DB] dark:border-[#2C2C32] overflow-hidden"
+                >
+                  <img
+                    ref={imgRef}
+                    src={activeImageUrl}
+                    alt={doc.title}
+                    draggable={false}
+                    onLoad={(e) => {
+                      const el = e.currentTarget;
+                      const w = el.offsetWidth || el.getBoundingClientRect().width;
+                      const h = el.offsetHeight || el.getBoundingClientRect().height;
+                      if (w > 0 && h > 0) {
+                        setImgSize({ w, h });
+                      }
+                    }}
+                    className={`block w-auto max-w-full object-contain select-none ${
+                      doc.pages.length > 1
+                        ? 'max-h-[calc(100vh-17.5rem)] sm:max-h-[calc(100vh-16rem)]'
+                        : 'max-h-[calc(100vh-12.5rem)]'
+                    }`}
+                  />
 
-            {/* Pixel-Calibrated Invisible Selectable Text Layer matching exact glyph height, width & rotation */}
-            {activeBlocks.length > 0 && imgSize.w > 0 && imgSize.h > 0 && (
-              <div
-                aria-label="Couche de texte sélectionnable"
-                data-ocr-layer="true"
-                className="absolute inset-0 pointer-events-auto overflow-hidden"
-              >
-                {activeBlocks.map((block, idx) => {
-                  const text = block.text?.trim();
-                  if (!text) return null;
-                  const unitW = measureTextWidthAt100Px(text, Boolean(block.bold));
-                  const m = computeCalibratedOcrMetrics(
-                    block.box,
-                    imgSize.w,
-                    imgSize.h,
-                    unitW,
-                    block.angleDeg ?? 0
-                  );
-                  const originX =
-                    block.align === 'center' ? 'center' : block.align === 'right' ? 'right' : 'left';
-                  return (
+                  {/* Pixel-Calibrated Invisible Selectable Text Layer matching exact glyph height, width & rotation */}
+                  {activeBlocks.length > 0 && imgSize.w > 0 && imgSize.h > 0 && (
                     <div
-                      key={idx}
-                      style={{
-                        left: `${m.leftPx}px`,
-                        top: `${m.topPx}px`,
-                        width: `${m.widthPx}px`,
-                        height: `${m.heightPx}px`,
-                        transform: m.rotateDeg !== 0 ? `rotate(${m.rotateDeg}deg)` : undefined,
-                        transformOrigin: 'center center',
-                      }}
-                      className="absolute overflow-visible pointer-events-none"
+                      aria-label="Couche de texte sélectionnable"
+                      data-ocr-layer="true"
+                      className="absolute inset-0 pointer-events-auto overflow-hidden"
                     >
-                      <span
-                        style={{
-                          fontSize: `${m.fontSizePx}px`,
-                          lineHeight: `${m.heightPx}px`,
-                          fontWeight: block.bold ? 700 : 400,
-                          fontFamily: '"DM Sans", "Helvetica Neue", Arial, sans-serif',
-                          transform: `scaleX(${m.scaleX})`,
-                          transformOrigin: `${originX} center`,
-                          left: block.align === 'right' ? 'auto' : 0,
-                          right: block.align === 'right' ? 0 : 'auto',
-                        }}
-                        className="absolute top-0 whitespace-nowrap text-transparent selection:bg-[#D94126]/32 selection:text-transparent cursor-text pointer-events-auto"
-                        title={text}
-                      >
-                        {text}
-                      </span>
+                      {activeBlocks.map((block, idx) => {
+                        const text = block.text?.trim();
+                        if (!text) return null;
+                        const unitW = measureTextWidthAt100Px(text, Boolean(block.bold));
+                        const m = computeCalibratedOcrMetrics(
+                          block.box,
+                          imgSize.w,
+                          imgSize.h,
+                          unitW,
+                          block.angleDeg ?? 0
+                        );
+                        const originX =
+                          block.align === 'center' ? 'center' : block.align === 'right' ? 'right' : 'left';
+                        const typo = resolveBlockTypography(block);
+                        const runs = parseInlineBoldRuns(
+                          block.formattedText || block.text || '',
+                          Boolean(block.bold)
+                        );
+                        return (
+                          <div
+                            key={idx}
+                            style={{
+                              left: `${m.leftPx}px`,
+                              top: `${m.topPx}px`,
+                              width: `${m.widthPx}px`,
+                              height: `${m.heightPx}px`,
+                              transform: m.rotateDeg !== 0 ? `rotate(${m.rotateDeg}deg)` : undefined,
+                              transformOrigin: 'center center',
+                            }}
+                            className="absolute overflow-visible pointer-events-none"
+                          >
+                            <span
+                              style={{
+                                fontSize: `${m.fontSizePx}px`,
+                                lineHeight: `${m.heightPx}px`,
+                                fontWeight: typo.fontWeight,
+                                fontStyle: typo.fontStyleCss,
+                                textDecoration: typo.underline ? 'underline' : 'none',
+                                fontFamily: typo.fontFamily,
+                                transform: `scaleX(${m.scaleX})`,
+                                transformOrigin: `${originX} center`,
+                                left: block.align === 'right' ? 'auto' : 0,
+                                right: block.align === 'right' ? 0 : 'auto',
+                              }}
+                              className="absolute top-0 whitespace-nowrap text-transparent selection:bg-[#D94126]/32 selection:text-transparent cursor-text pointer-events-auto"
+                              title={text}
+                            >
+                              {runs.map((run, rIdx) => (
+                                <span
+                                  key={rIdx}
+                                  style={{
+                                    fontWeight: run.bold ? Math.max(700, typo.fontWeight) : typo.fontWeight,
+                                  }}
+                                >
+                                  {run.text}
+                                </span>
+                              ))}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                  )}
 
-            {/* Smooth luminous overlay while translating or retouching */}
-            {(translating || reprocessing) && (
-              <div className="absolute inset-0 bg-white/80 dark:bg-[#141416]/80 backdrop-blur-xs flex flex-col items-center justify-center gap-3 text-[#141413] dark:text-white">
-                <div className="w-11 h-11 rounded-full gemini-ring-glow flex items-center justify-center">
-                  <Loader2 className="w-5 h-5 animate-spin text-white" />
-                </div>
-                <p className="text-sm font-medium">
-                  {translating ? 'Traduction & placement intelligent…' : 'Mise à jour du scan…'}
-                </p>
+                  {/* Creative multi-stage Translation Motion Design + optical reveal wipe */}
+                  {translating && activePage && (
+                    <TranslationRevealOverlay
+                      phase={transState.phase}
+                      targetLanguage={transState.targetLanguage}
+                      blocks={activePage.ocrBlocks || []}
+                      revealUrl={transState.revealUrl}
+                      onRevealComplete={handleTranslationRevealComplete}
+                      onCancel={() => stopPageTranslation(doc.id, activePage.id)}
+                    />
+                  )}
+
+                  {/* Non-blocking hairline optical shimmer sweep while swapping Original <-> N&B */}
+                  {reprocessing && !translating && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl"
+                    >
+                      <div className="absolute inset-y-0 w-2/5 -skew-x-12 bg-gradient-to-r from-transparent via-white/45 dark:via-white/20 to-transparent animate-paper-sweep" />
+                    </div>
+                  )}
+                </motion.div>
+              </AnimatePresence>
+            </ZoomablePageStage>
+
+            {/* Tactile multi-page strip for tap switching, long-press drag reorder, and drag-to-trash */}
+            {doc.pages.length > 1 && (
+              <div className="shrink-0 w-full flex justify-center">
+                <PageStripBar
+                  pages={doc.pages}
+                  activeIdx={pageIdx}
+                  onSelectPage={setPageIdx}
+                  onReorderPages={handleReorderPages}
+                  onDeletePage={handleDeleteSinglePage}
+                />
               </div>
             )}
-          </div>
+          </>
         ) : (
           <div className="max-w-xl w-full rounded-2xl bg-white dark:bg-[#19191D] border border-[#E5E2DB] dark:border-[#2C2C32] p-6 space-y-4">
             <h2 className="text-lg font-semibold text-[#141413] dark:text-[#F5F4F0]">{doc.title}</h2>
@@ -1003,7 +2343,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
           </div>
         )}
 
-        {/* Multi-page Arrows */}
+        {/* Desktop Multi-page Arrows */}
         {doc.pages.length > 1 && !adjustingEdges && (
           <>
             <button
@@ -1011,7 +2351,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               disabled={pageIdx === 0}
               onClick={() => setPageIdx((i) => Math.max(0, i - 1))}
               aria-label="Page précédente"
-              className="absolute left-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 dark:bg-[#222228]/90 shadow-md flex items-center justify-center disabled:opacity-30 cursor-pointer"
+              className="hidden sm:flex absolute left-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 dark:bg-[#222228]/90 shadow-md items-center justify-center disabled:opacity-30 cursor-pointer"
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
@@ -1020,7 +2360,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               disabled={pageIdx === doc.pages.length - 1}
               onClick={() => setPageIdx((i) => Math.min(doc.pages.length - 1, i + 1))}
               aria-label="Page suivante"
-              className="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 dark:bg-[#222228]/90 shadow-md flex items-center justify-center disabled:opacity-30 cursor-pointer"
+              className="hidden sm:flex absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 dark:bg-[#222228]/90 shadow-md items-center justify-center disabled:opacity-30 cursor-pointer"
             >
               <ChevronRight className="w-5 h-5" />
             </button>
@@ -1036,22 +2376,22 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 onClick={() => setDrawer('none')}
-                className="fixed inset-x-0 top-16 bottom-[70px] z-40 bg-black/28 backdrop-blur-[2px]"
+                className="fixed inset-x-0 top-14 sm:top-16 bottom-[64px] z-40 bg-black/26 backdrop-blur-[4px]"
               />
               <motion.div
                 initial={{ y: '100%' }}
                 animate={{ y: 0 }}
                 exit={{ y: '100%' }}
                 transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-                className="fixed inset-x-0 bottom-[70px] z-40 mx-auto max-w-xl rounded-t-3xl bg-white dark:bg-[#19191D] border-t border-x border-[#E5E2DB] dark:border-[#2C2C32] shadow-[0_-12px_40px_rgba(0,0,0,0.22)] max-h-[72vh] flex flex-col overflow-hidden"
+                className="fixed inset-x-0 bottom-[64px] z-40 mx-auto max-w-xl rounded-t-3xl bg-white/94 dark:bg-[#17171B]/95 backdrop-blur-xl border-t border-x border-[#E5E2DB] dark:border-white/10 shadow-[0_-18px_48px_rgba(0,0,0,0.24)] max-h-[74vh] flex flex-col overflow-hidden"
               >
-                <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#E5E2DB] dark:border-[#2C2C32] shrink-0">
+                <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#E5E2DB]/80 dark:border-white/10 shrink-0">
                   <h3 className="text-sm font-semibold text-[#141413] dark:text-[#F5F4F0] flex items-center gap-2">
                     {drawer === 'retouch' && 'Retoucher le scan'}
                     {drawer === 'translate' && 'Traduire sur l’image'}
                     {drawer === 'insights' && (
                       <>
-                        <Sparkles className="w-4 h-4 text-[#D94126]" />
+                        <GeminiSparkle id="drawer-title-sp" className="w-4 h-4 animate-sparkle-breathe" />
                         <span>Analyse &amp; questions</span>
                       </>
                     )}
@@ -1132,46 +2472,204 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                           Pivoter
                         </button>
                       </div>
-                    </div>
-                  )}
 
-                  {/* TRANSLATE IN PLACE */}
-                  {drawer === 'translate' && (
-                    <div className="space-y-3">
-                      <p className="text-xs text-[#78716C] dark:text-[#A1A1AA]">
-                        Détecte l’angle exact de chaque ligne, remplace le texte proprement sur l’image et superpose le texte traduit sélectionnable.
-                      </p>
-                      {translateError && (
-                        <p className="text-xs text-[#B91C1C] bg-[#FEF2F2] dark:bg-[#2B1718] rounded-xl px-3.5 py-2.5">
-                          {translateError}
-                        </p>
+                      {doc.pages.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetIdx = pageIdx;
+                            setDrawer('none');
+                            handleDeleteSinglePage(targetIdx);
+                          }}
+                          className="w-full h-11 rounded-2xl border border-[#FECACA] dark:border-[#5C2324] bg-[#FEF2F2] dark:bg-[#2B1718] hover:bg-[#FEE2E2] text-xs font-semibold text-[#B91C1C] dark:text-[#F87171] flex items-center justify-center gap-2 transition cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          <span>Supprimer la page {pageIdx + 1} sur {doc.pages.length}</span>
+                        </button>
                       )}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        {LANGUAGES.map((lang) => (
-                          <button
-                            key={lang}
-                            type="button"
-                            disabled={translating}
-                            onClick={() => handleTranslatePage(lang)}
-                            className="h-11 rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] text-sm font-medium text-[#141413] dark:text-[#F5F4F0] hover:border-[#D94126] hover:text-[#D94126] hover:bg-[#FDF1EE] dark:hover:bg-[#2A1916] transition cursor-pointer disabled:opacity-50"
-                          >
-                            {lang}
-                          </button>
-                        ))}
-                      </div>
                     </div>
                   )}
 
-                  {/* UNIFIED ANALYSER: Summary opening message + live conversation */}
+                  {/* TRANSLATE IN PLACE — Ergonomic Smart Search & Flags */}
+                  {drawer === 'translate' && (() => {
+                    const filteredLangs = filterLanguages(langSearch, doc.language);
+                    const suggestedLang = getSuggestedTargetLanguage(doc.language);
+                    const hasQuery = langSearch.trim().length > 0;
+                    const visibleLangs =
+                      hasQuery || showAllLanguages ? filteredLangs : filteredLangs.slice(0, 10);
+
+                    return (
+                      <div className="space-y-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs text-[#78716C] dark:text-[#A1A1AA]">
+                            Remplacement visuel sur la page avec mise en page et gras conservés.
+                          </p>
+                          {doc.language && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[#F5F4F0] dark:bg-[#232329] px-2.5 py-1 text-[11px] font-medium text-[#57534E] dark:text-[#D4D4D8]">
+                              Source : {doc.language}
+                            </span>
+                          )}
+                        </div>
+
+                        {translateError && (
+                          <p className="text-xs text-[#B91C1C] bg-[#FEF2F2] dark:bg-[#2B1718] rounded-xl px-3.5 py-2.5">
+                            {translateError}
+                          </p>
+                        )}
+
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (filteredLangs[0] && !translating) {
+                              handleTranslatePage(filteredLangs[0].name);
+                            }
+                          }}
+                          className="relative"
+                        >
+                          <Search className="w-4 h-4 text-[#78716C] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="search"
+                            value={langSearch}
+                            onChange={(e) => setLangSearch(e.target.value)}
+                            placeholder="Rechercher une langue (ex : Japonais, Español, pt…)"
+                            aria-label="Rechercher une langue cible"
+                            className="w-full h-11 pl-10 pr-10 rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] bg-[#F5F4F0]/70 dark:bg-[#232329]/80 text-sm text-[#141413] dark:text-[#F5F4F0] placeholder:text-[#A8A29E] focus:outline-none focus:ring-2 focus:ring-[#D94126]/30 focus:border-[#D94126]"
+                          />
+                          {langSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setLangSearch('')}
+                              aria-label="Effacer la recherche de langue"
+                              className="w-8 h-8 flex items-center justify-center rounded-full text-[#78716C] hover:bg-[#E5E2DB]/70 dark:hover:bg-[#32323A] absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </form>
+
+                        {visibleLangs.length === 0 ? (
+                          <div className="py-6 text-center rounded-2xl border border-dashed border-[#E5E2DB] dark:border-[#2C2C32] space-y-2">
+                            <p className="text-xs text-[#78716C] dark:text-[#A1A1AA]">
+                              Aucune langue trouvée pour « {langSearch} ».
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => setLangSearch('')}
+                              className="text-xs font-semibold text-[#D94126] hover:underline cursor-pointer"
+                            >
+                              Afficher les langues populaires
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {visibleLangs.map((lang) => {
+                              const isCurrent = activePage?.translatedLang === lang.name;
+                              const isSuggested = !hasQuery && lang.name === suggestedLang && !isCurrent;
+                              return (
+                                <button
+                                  key={lang.code}
+                                  type="button"
+                                  disabled={translating}
+                                  onClick={() => handleTranslatePage(lang.name)}
+                                  className={`min-h-[52px] px-3 py-2 rounded-2xl border flex items-center justify-between gap-2.5 text-left transition cursor-pointer disabled:opacity-50 ${
+                                    isCurrent
+                                      ? 'border-[#D94126] bg-[#FDF1EE] dark:bg-[#2A1916]'
+                                      : 'border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126]/65 hover:bg-[#F5F4F0]/75 dark:hover:bg-[#222228]'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <LanguageFlag
+                                      countryCode={lang.countryCode}
+                                      className="w-7 h-7 shrink-0"
+                                    />
+                                    <div className="min-w-0">
+                                      <p className="text-sm font-semibold text-[#141413] dark:text-[#F5F4F0] truncate">
+                                        {lang.name}
+                                      </p>
+                                      <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA] truncate">
+                                        {lang.nativeName}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  {isCurrent ? (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-[#D94126] text-white px-2 py-0.5 text-[10px] font-semibold shrink-0">
+                                      <Check className="w-3 h-3" />
+                                      Actif
+                                    </span>
+                                  ) : isSuggested ? (
+                                    <span className="rounded-full bg-[#EFEDE8] dark:bg-[#2E2E36] px-2 py-0.5 text-[10px] font-medium text-[#57534E] dark:text-[#D4D4D8] shrink-0">
+                                      Suggéré
+                                    </span>
+                                  ) : (
+                                    <span className="text-[11px] font-mono text-[#A8A29E] shrink-0">
+                                      {lang.code.toUpperCase()}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {!hasQuery && TRANSLATION_LANGUAGES.length > 10 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllLanguages((v) => !v)}
+                            className="w-full h-10 rounded-xl bg-[#F5F4F0] dark:bg-[#232329] hover:bg-[#EFEDE8] dark:hover:bg-[#2C2C34] text-xs font-semibold text-[#57534E] dark:text-[#D4D4D8] transition cursor-pointer"
+                          >
+                            {showAllLanguages
+                              ? 'Réduire la liste'
+                              : `Voir toutes les langues (${TRANSLATION_LANGUAGES.length})`}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* UNIFIED ANALYSER: Proactive quality banner + Summary + live conversation */}
                   {drawer === 'insights' && (
                     <div className="flex-1 min-h-0 flex flex-col gap-3">
                       <div className="flex-1 min-h-0 space-y-3 overflow-y-auto pr-1">
+                        {/* Proactive Readability Warning when any page looks blurry, empty, or doubtful */}
+                        {docQualityReport.flaggedPages.length > 0 && (
+                          <div
+                            data-testid="proactive-quality-alert"
+                            className="rounded-2xl bg-[#FFFBEB] dark:bg-[#2A2010] border border-[#FDE68A] dark:border-[#5C4418] p-3.5 space-y-2.5"
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <p className="text-xs font-semibold text-[#92400E] dark:text-[#FCD34D]">
+                                  {doc.pages.length > 1
+                                    ? `Page ${docQualityReport.flaggedPages[0].pageNumber}/${doc.pages.length} peu lisible ou douteuse`
+                                    : 'Lisibilité fragile détectée sur ce document'}
+                                </p>
+                                <p className="text-[11px] text-[#B45309] dark:text-[#FDE68A]/85 leading-snug">
+                                  {docQualityReport.flaggedPages[0].reason}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleTriggerInlineRetake(docQualityReport.flaggedPages[0])}
+                              className="w-full h-9 px-3 rounded-xl bg-[#D94126] hover:bg-[#BE351D] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition cursor-pointer"
+                            >
+                              <Camera className="w-3.5 h-3.5" />
+                              <span>
+                                {doc.pages.length > 1
+                                  ? `Refaire la page ${docQualityReport.flaggedPages[0].pageNumber} avec la caméra`
+                                  : 'Refaire ce document avec la caméra'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+
                         {/* Opening assistant card with summary, key fields & actions */}
                         <div className="rounded-2xl bg-[#F5F4F0] dark:bg-[#232329] p-4 space-y-3 border border-[#E5E2DB]/70 dark:border-[#2F2F38]">
                           <div className="flex items-start justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[#D94126]">
-                              <Sparkles className="w-3.5 h-3.5" />
-                              Résumé
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide">
+                              <GeminiSparkle id="summary-card-sp" className="w-3.5 h-3.5 shrink-0" solid />
+                              <span className="gemini-text-gradient">Résumé</span>
                             </span>
                             {activeDisplayText?.trim() && (
                               <button
@@ -1234,27 +2732,230 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                           )}
                         </div>
 
-                        {/* Follow-up conversation thread */}
-                        {chatMessages.map((m) => (
-                          <div
+                        {/* Quick-action chips when conversation hasn't started yet */}
+                        {chatMessages.length === 0 && (
+                          <motion.div
+                            initial={{ opacity: 0, y: 6 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            transition={{ duration: 0.25, delay: 0.06 }}
+                            className="flex flex-wrap gap-1.5 pt-0.5"
+                          >
+                            {[
+                              { label: 'Vérifier la lisibilité', prompt: 'Vérifie si ce document ou une de ses pages est illisible ou floue' },
+                              { label: 'Traduire en anglais', prompt: 'Traduis ce document en anglais' },
+                              { label: 'Renommer proprement', prompt: 'Renomme ce document avec un titre court et clair en français' },
+                              ...(allDocs && allDocs.length > 1
+                                ? [{ label: 'Trier ma galerie', prompt: 'Analyse tous mes documents et trie ma galerie du plus urgent ou important au moins urgent' }]
+                                : []),
+                              ...(activePage
+                                ? [{ label: 'Passer en N&B', prompt: 'Passe ce document en noir et blanc' }]
+                                : []),
+                              { label: 'Exporter en PDF', prompt: 'Exporte ce document en PDF' },
+                              { label: 'Ouvrir dans Gmail', prompt: 'Prépare ce document dans Gmail' },
+                            ].map((chip) => (
+                              <motion.button
+                                key={chip.label}
+                                type="button"
+                                whileHover={{ scale: 1.02 }}
+                                whileTap={{ scale: 0.96 }}
+                                onClick={() => sendQuickPrompt(chip.prompt)}
+                                disabled={chatLoading}
+                                className="h-8 px-3 rounded-full border border-[#E5E2DB] dark:border-[#2F2F38] bg-white dark:bg-[#1E1E24] hover:border-[#D94126] hover:text-[#D94126] text-[11px] font-medium text-[#57534E] dark:text-[#D4D4D8] transition cursor-pointer disabled:opacity-45"
+                              >
+                                {chip.label}
+                              </motion.button>
+                            ))}
+                          </motion.div>
+                        )}
+
+                        {/* Follow-up conversation thread with live streaming, action cards, retake camera & undo */}
+                        {chatMessages.map((m, idx) => (
+                          <motion.div
                             key={m.id}
-                            className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                            initial={{ opacity: 0, y: 8, scale: 0.985 }}
+                            animate={{ opacity: 1, y: 0, scale: 1 }}
+                            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                            className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed space-y-2 ${
                               m.role === 'user'
                                 ? 'bg-[#141413] text-white dark:bg-[#F5F4F0] dark:text-[#141413] ml-8'
                                 : m.error
-                                ? 'bg-[#FEF2F2] text-[#B91C1C] mr-4'
+                                ? 'bg-[#FEF2F2] dark:bg-[#2B1718] text-[#B91C1C] dark:text-[#FCA5A5] mr-4'
+                                : m.stopped && !m.content.trim() && !m.actions?.length
+                                ? 'bg-[#F5F4F0] dark:bg-[#232329] text-[#78716C] dark:text-[#A1A1AA] mr-4 italic text-xs'
                                 : 'bg-[#F5F4F0] dark:bg-[#232329] text-[#141413] dark:text-[#F5F4F0] mr-4'
                             }`}
                           >
-                            {m.error || m.content}
-                          </div>
+                            {m.error ? (
+                              <>
+                                <p>{m.error}</p>
+                                {!chatLoading && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRetryQuestion(idx)}
+                                    className="text-xs font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                                  >
+                                    Réessayer
+                                  </button>
+                                )}
+                              </>
+                            ) : m.streaming && !m.content && !m.actions?.length ? (
+                              <span className="inline-flex items-center gap-2 text-xs text-[#78716C] dark:text-[#A1A1AA]">
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94126]" />
+                                <span>Analyse en cours…</span>
+                              </span>
+                            ) : m.content ? (
+                              <>
+                                <p className="whitespace-pre-wrap">
+                                  {m.role === 'assistant'
+                                    ? m.content.split(/(\*\*[^*\n]+\*\*)/g).map((part, pIdx) =>
+                                        part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+                                          <strong key={pIdx} className="font-semibold">
+                                            {part.slice(2, -2)}
+                                          </strong>
+                                        ) : (
+                                          <React.Fragment key={pIdx}>{part}</React.Fragment>
+                                        )
+                                      )
+                                    : m.content}
+                                  {m.streaming && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-[#D94126] animate-pulse rounded-[1px]"
+                                    />
+                                  )}
+                                </p>
+                                {m.stopped && m.content !== 'Requête interrompue.' && (
+                                  <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA] italic">
+                                    Réponse interrompue
+                                  </p>
+                                )}
+                              </>
+                            ) : null}
+
+                            {m.actions && m.actions.length > 0 && (
+                              <div className="space-y-1.5">
+                                {m.actions.map((act) => {
+                                  if (act.retakeRequest) {
+                                    return (
+                                      <ChatCameraRetakeCard
+                                        key={act.id}
+                                        request={act.retakeRequest}
+                                        existingCategories={existingCategories}
+                                        galleryContext={galleryContext}
+                                        onApplyReplacement={(targetDocId, targetPageIdx, payload) =>
+                                          handleApplyChatRetakeReplacement(
+                                            targetDocId,
+                                            targetPageIdx,
+                                            payload,
+                                            act.id
+                                          )
+                                        }
+                                      />
+                                    );
+                                  }
+
+                                  const isUndone = Boolean(undoneActionIds[act.id]);
+                                  const ActionIcon =
+                                    act.status === 'error' || act.status === 'warning'
+                                      ? AlertTriangle
+                                      : act.name === 'translate_document' ||
+                                        act.name === 'translate_all_pages' ||
+                                        act.name === 'toggle_translation_view'
+                                      ? Languages
+                                      : act.name === 'export_pdf'
+                                      ? FileDown
+                                      : act.name === 'export_image'
+                                      ? ImageIcon
+                                      : act.name === 'open_gmail_draft'
+                                      ? Mail
+                                      : act.name === 'save_to_drive'
+                                      ? FolderUp
+                                      : act.name === 'add_tag' ||
+                                        act.name === 'remove_tag' ||
+                                        act.name === 'change_category' ||
+                                        act.name === 'batch_categorize'
+                                      ? Tag
+                                      : act.name === 'sort_gallery' ||
+                                        act.name === 'move_document_position' ||
+                                        act.name === 'reorder_pages'
+                                      ? ArrowUpDown
+                                      : act.name === 'delete_pages' || act.name === 'delete_document'
+                                      ? Trash2
+                                      : act.name === 'toggle_star'
+                                      ? Star
+                                      : act.name === 'apply_filter' ||
+                                        act.name === 'rotate_page' ||
+                                        act.name === 'retouch_page'
+                                      ? Wand2
+                                      : CheckCircle2;
+                                  return (
+                                    <motion.div
+                                      key={act.id}
+                                      initial={{ opacity: 0, y: 6, scale: 0.96 }}
+                                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                                      transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                                      className={`flex items-center justify-between gap-2.5 rounded-xl px-3 py-2 border text-xs ${
+                                        act.status === 'error'
+                                          ? 'bg-[#FEF2F2] dark:bg-[#2B1718] border-[#FECACA] dark:border-[#5C2020] text-[#991B1B] dark:text-[#FCA5A5]'
+                                          : act.status === 'warning'
+                                          ? 'bg-[#FFFBEB] dark:bg-[#2A2112] border-[#FDE68A] dark:border-[#5C4418] text-[#92400E] dark:text-[#FCD34D]'
+                                          : isUndone
+                                          ? 'bg-white/60 dark:bg-[#1A1A20] border-[#E5E2DB] dark:border-[#2F2F38] text-[#78716C] line-through'
+                                          : 'bg-white dark:bg-[#19191E] border-[#10B981]/35 text-[#141413] dark:text-[#F5F4F0]'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <ActionIcon
+                                          className={`w-3.5 h-3.5 shrink-0 ${
+                                            act.status === 'error'
+                                              ? 'text-[#DC2626]'
+                                              : act.status === 'warning'
+                                              ? 'text-[#D97706]'
+                                              : isUndone
+                                              ? 'text-[#78716C]'
+                                              : 'text-[#10B981]'
+                                          }`}
+                                        />
+                                        <div className="min-w-0">
+                                          <p className="font-semibold truncate">{act.label}</p>
+                                          {act.detail && (
+                                            <p className="text-[11px] opacity-75 truncate">{act.detail}</p>
+                                          )}
+                                        </div>
+                                      </div>
+                                      {act.openDocId && onOpenDocument && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenDocument(act.openDocId!)}
+                                          className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-[#D94126] text-white shrink-0 cursor-pointer"
+                                        >
+                                          <span>Ouvrir</span>
+                                          <ExternalLink className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                      {(act.undoSnapshot || (act.undoDocsSnapshot && onReplaceDocs)) &&
+                                        !isUndone && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleUndoChatAction(act)}
+                                            className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-[#78716C] hover:text-[#141413] dark:hover:text-white hover:bg-[#EFEDE8] dark:hover:bg-[#2A2A32] shrink-0 transition cursor-pointer"
+                                          >
+                                            <Undo2 className="w-3 h-3" />
+                                            <span>Annuler</span>
+                                          </button>
+                                        )}
+                                      {isUndone && (
+                                        <span className="text-[10px] font-medium shrink-0 no-underline">
+                                          Annulé
+                                        </span>
+                                      )}
+                                    </motion.div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </motion.div>
                         ))}
-                        {chatLoading && (
-                          <div className="inline-flex items-center gap-2 text-xs text-[#78716C] pl-1">
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>Analyse en cours…</span>
-                          </div>
-                        )}
                         <div ref={chatEndRef} />
                       </div>
 
@@ -1263,17 +2964,29 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                           type="text"
                           value={chatInput}
                           onChange={(e) => setChatInput(e.target.value)}
-                          placeholder="Poser une question sur ce document…"
+                          placeholder="Demander une action ou poser une question…"
                           className="flex-1 h-11 rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] bg-transparent px-4 text-sm text-[#141413] dark:text-white focus:outline-none focus:border-[#D94126]"
                         />
-                        <button
-                          type="submit"
-                          disabled={!chatInput.trim() || chatLoading}
-                          aria-label="Envoyer la question"
-                          className="h-11 w-11 rounded-2xl bg-[#D94126] hover:bg-[#BE351D] text-white flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
-                        >
-                          <Send className="w-4 h-4" />
-                        </button>
+                        {chatLoading ? (
+                          <button
+                            type="button"
+                            onClick={() => stopChat(doc.id)}
+                            aria-label="Arrêter la requête"
+                            title="Arrêter la requête"
+                            className="h-11 w-11 rounded-2xl bg-[#141413] dark:bg-[#F5F4F0] hover:bg-[#D94126] dark:hover:bg-[#D94126] text-white dark:text-[#141413] dark:hover:text-white flex items-center justify-center shrink-0 cursor-pointer transition"
+                          >
+                            <Square className="w-3.5 h-3.5 fill-current" />
+                          </button>
+                        ) : (
+                          <button
+                            type="submit"
+                            disabled={!chatInput.trim()}
+                            aria-label="Envoyer la question"
+                            className="h-11 w-11 rounded-2xl bg-[#D94126] hover:bg-[#BE351D] text-white flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 transition"
+                          >
+                            <Send className="w-4 h-4" />
+                          </button>
+                        )}
                       </form>
                     </div>
                   )}
@@ -1281,29 +2994,36 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                   {/* EXPORT OPTIONS */}
                   {drawer === 'export' && (
                     <div className="space-y-3">
-                      <button
+                      <motion.button
                         type="button"
+                        whileTap={{ scale: 0.985 }}
                         disabled={Boolean(exporting)}
-                        onClick={handleExportPdf}
-                        className="w-full h-14 px-4 rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126] flex items-center justify-between transition cursor-pointer"
+                        onClick={() => handleExportPdf()}
+                        className="group relative w-full overflow-hidden rounded-2xl p-[1.5px] bg-gradient-to-r from-[#D94126] via-[#F59E0B] to-[#9B72CB] shadow-[0_12px_28px_rgba(217,65,38,0.2)] hover:shadow-[0_16px_34px_rgba(217,65,38,0.28)] transition-shadow cursor-pointer disabled:opacity-55"
                       >
-                        <div className="flex items-center gap-3">
-                          <FileText className="w-5 h-5 text-[#D94126]" />
-                          <div className="text-left">
-                            <p className="text-sm font-medium text-[#141413] dark:text-[#F5F4F0]">
-                              PDF avec texte sélectionnable
-                            </p>
-                            <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA]">
-                              {isShowingTranslated ? 'Version traduite' : 'Version originale'} · qualité HD
-                            </p>
-                          </div>
-                        </div>
-                        {exporting === 'pdf' ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <Download className="w-4 h-4 text-[#78716C]" />
-                        )}
-                      </button>
+                        <span className="relative flex items-center justify-between gap-3 rounded-[14.5px] bg-[#141413] dark:bg-[#F5F4F0] px-4 py-3.5 text-white dark:text-[#141413]">
+                          <span className="flex items-center gap-3.5 min-w-0">
+                            <span className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#D94126] to-[#F59E0B] text-white flex items-center justify-center shrink-0 shadow-md">
+                              <FileText className="w-5 h-5" />
+                            </span>
+                            <span className="text-left min-w-0">
+                              <span className="block text-sm font-semibold truncate">
+                                Exporter en PDF HD
+                              </span>
+                              <span className="block text-[11px] opacity-75 truncate">
+                                {isShowingTranslated ? 'Version traduite' : 'Version originale'} · texte sélectionnable
+                              </span>
+                            </span>
+                          </span>
+                          <span className="w-9 h-9 rounded-full bg-white/14 dark:bg-black/10 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                            {exporting === 'pdf' ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Download className="w-4 h-4" />
+                            )}
+                          </span>
+                        </span>
+                      </motion.button>
 
                       <div className="rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] p-3.5 space-y-2.5">
                         <div className="flex items-center gap-2.5">
@@ -1338,10 +3058,13 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
 
                       <div className="pt-2 border-t border-[#E5E2DB] dark:border-[#2C2C32] space-y-2.5">
                         {!user || !accessToken ? (
-                          <div className="flex flex-col items-center gap-2.5 py-2 text-center">
+                          <div className="flex flex-col items-center gap-3 py-2 text-center">
                             <p className="text-xs text-[#78716C] dark:text-[#A1A1AA]">
                               Connectez votre compte Google pour choisir un dossier Drive ou ouvrir un brouillon Gmail.
                             </p>
+                            {authError && (
+                              <AuthDiagnosticCard error={authError} isDomainError={authIsDomainError} />
+                            )}
                             <GoogleSignInButton onClick={onSignIn} loading={isSigningIn} />
                           </div>
                         ) : (
@@ -1349,10 +3072,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                             <button
                               type="button"
                               disabled={Boolean(exporting)}
-                              onClick={() => {
-                                setShowDrivePicker((v) => !v);
-                                setShowGmailForm(false);
-                              }}
+                              onClick={() => setShowDrivePicker((v) => !v)}
                               className={`w-full h-12 px-4 rounded-2xl border flex items-center justify-between transition cursor-pointer ${
                                 showDrivePicker
                                   ? 'border-[#D94126] bg-[#FDF1EE]/60 dark:bg-[#2A1916]/60'
@@ -1394,112 +3114,36 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
 
                             <button
                               type="button"
-                              onClick={() => {
-                                setShowGmailForm((v) => !v);
-                                setShowDrivePicker(false);
-                              }}
-                              className={`w-full h-12 px-4 rounded-2xl border flex items-center justify-between transition cursor-pointer ${
-                                showGmailForm
-                                  ? 'border-[#D94126] bg-[#FDF1EE]/60 dark:bg-[#2A1916]/60'
-                                  : 'border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126]'
-                              }`}
+                              disabled={Boolean(exporting)}
+                              onClick={() => handleOpenInGmailDirect()}
+                              className="w-full h-12 px-4 rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126] flex items-center justify-between transition cursor-pointer disabled:opacity-55"
                             >
                               <span className="flex items-center gap-3 text-sm font-medium text-[#141413] dark:text-[#F5F4F0]">
                                 <GmailIcon className="w-5 h-5 shrink-0" />
                                 Ouvrir dans Gmail (PDF joint)
                               </span>
+                              {exporting === 'gmail-draft' ? (
+                                <Loader2 className="w-4 h-4 animate-spin text-[#D94126]" />
+                              ) : (
+                                <ExternalLink className="w-4 h-4 text-[#78716C]" />
+                              )}
                             </button>
 
-                            {showGmailForm && (
-                              <div className="rounded-2xl bg-[#F5F4F0] dark:bg-[#232329] p-3.5 space-y-2.5 border border-[#E5E2DB] dark:border-[#2C2C32]">
-                                <input
-                                  type="text"
-                                  value={emailSubject}
-                                  onChange={(e) => setEmailSubject(e.target.value)}
-                                  placeholder="Objet"
-                                  aria-label="Objet de l’e-mail"
-                                  className="w-full h-10 rounded-xl border border-[#E5E2DB] dark:border-[#2C2C32] bg-white dark:bg-[#19191D] px-3 text-sm text-[#141413] dark:text-white"
-                                />
-                                <input
-                                  type="email"
-                                  value={emailTo}
-                                  onChange={(e) => setEmailTo(e.target.value)}
-                                  placeholder="Destinataire (optionnel pour brouillon)"
-                                  aria-label="Destinataire de l’e-mail"
-                                  className="w-full h-10 rounded-xl border border-[#E5E2DB] dark:border-[#2C2C32] bg-white dark:bg-[#19191D] px-3 text-sm text-[#141413] dark:text-white"
-                                />
-
-                                {hasTranslation && (
-                                  <div className="flex flex-wrap gap-3 pt-0.5 text-xs text-[#141413] dark:text-[#F5F4F0]">
-                                    <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                                      <input
-                                        type="checkbox"
-                                        checked={attachOriginalPdf}
-                                        onChange={(e) => setAttachOriginalPdf(e.target.checked)}
-                                        className="accent-[#D94126] rounded"
-                                      />
-                                      PDF original
-                                    </label>
-                                    <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                                      <input
-                                        type="checkbox"
-                                        checked={attachTranslatedPdf}
-                                        onChange={(e) => setAttachTranslatedPdf(e.target.checked)}
-                                        className="accent-[#D94126] rounded"
-                                      />
-                                      PDF traduit ({activePage?.translatedLang || 'TR'})
-                                    </label>
-                                  </div>
-                                )}
-
-                                {gmailDraftUrl ? (
-                                  <div className="space-y-2 pt-1">
-                                    <a
-                                      href={gmailDraftUrl}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="w-full h-11 rounded-xl bg-[#D94126] hover:bg-[#BE351D] text-white text-sm font-semibold flex items-center justify-center gap-2 transition"
-                                    >
-                                      <GmailIcon className="w-4 h-4 shrink-0" />
-                                      <span>Ouvrir le brouillon dans Gmail</span>
-                                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                                    </a>
-                                    <button
-                                      type="button"
-                                      onClick={() => setGmailDraftUrl(null)}
-                                      className="w-full text-[11px] font-medium text-[#78716C] hover:text-[#141413] dark:hover:text-white cursor-pointer"
-                                    >
-                                      Modifier les pièces jointes ou l’objet
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <div className="flex gap-2 pt-0.5">
-                                    <button
-                                      type="button"
-                                      disabled={Boolean(exporting)}
-                                      onClick={handleCreateGmailDraft}
-                                      className="flex-1 h-10 rounded-xl bg-[#D94126] hover:bg-[#BE351D] text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
-                                    >
-                                      {exporting === 'gmail-draft' ? (
-                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                      ) : (
-                                        <ExternalLink className="w-3.5 h-3.5" />
-                                      )}
-                                      <span>Préparer dans Gmail</span>
-                                    </button>
-                                    {/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailTo.trim()) && (
-                                      <button
-                                        type="button"
-                                        disabled={Boolean(exporting)}
-                                        onClick={() => setConfirmAction({ kind: 'gmail-send' })}
-                                        className="px-4 h-10 rounded-xl border border-[#E5E2DB] dark:border-[#2C2C32] bg-white dark:bg-[#19191D] text-xs font-semibold text-[#141413] dark:text-white cursor-pointer"
-                                      >
-                                        Envoyer
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
-                              </div>
+                            {gmailDraftUrl && (
+                              <a
+                                href={gmailDraftUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="w-full px-3.5 py-2.5 rounded-xl bg-[#FDF1EE] dark:bg-[#2A1916] border border-[#D94126]/20 text-[#D94126] dark:text-[#FF8A65] text-xs font-semibold flex items-center justify-between gap-2"
+                              >
+                                <span className="min-w-0">
+                                  <span className="block truncate">Ouvrir le brouillon Gmail</span>
+                                  <span className="block text-[10px] font-normal opacity-80 truncate">
+                                    Objet et PDF joint déjà prêts dans votre compte
+                                  </span>
+                                </span>
+                                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                              </a>
                             )}
                           </>
                         )}
@@ -1513,19 +3157,19 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
         </AnimatePresence>
       </main>
 
-      {/* Symmetric Animated Bottom Action Bar — always sharp & interactive above drawer backdrop */}
+      {/* Symmetric Animated Bottom Action Bar — compact height, >= 48px touch ergonomics */}
       <nav
         aria-label="Actions du document"
-        className="relative z-50 h-[70px] pb-[env(safe-area-inset-bottom)] border-t border-[#E5E2DB] dark:border-[#26262A] bg-white dark:bg-[#17171A] flex items-center justify-around px-2 shrink-0"
+        className="relative z-50 min-h-[64px] pb-[env(safe-area-inset-bottom)] gemini-glass border-x-0 border-b-0 flex items-center justify-around px-2 shrink-0"
       >
         {navItems.map((item) => (
           <button
             key={item.id}
             type="button"
             onClick={item.onClick}
-            className={`relative min-h-[48px] flex-1 max-w-[96px] flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition cursor-pointer ${
+            className={`relative min-h-[48px] py-1.5 flex-1 max-w-[96px] flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition cursor-pointer ${
               item.active
-                ? 'text-[#D94126]'
+                ? 'text-[#141413] dark:text-white'
                 : 'text-[#57534E] dark:text-[#A1A1AA] hover:text-[#141413] dark:hover:text-white'
             }`}
           >
@@ -1533,10 +3177,18 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               <motion.span
                 layoutId="editor-nav-indicator"
                 transition={{ type: 'spring', stiffness: 460, damping: 32 }}
-                className="absolute top-0 inset-x-4 h-0.5 rounded-full bg-[#D94126]"
+                className="absolute top-0 inset-x-3 h-[2.5px] rounded-full gemini-progress-fill"
               />
             )}
-            {item.icon}
+            <span className="relative">
+              {item.icon}
+              {item.busy && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[#9B72CB] animate-pulse ring-2 ring-white dark:ring-[#17171B]"
+                />
+              )}
+            </span>
             <span className="truncate max-w-full">{item.label}</span>
           </button>
         ))}
@@ -1544,17 +3196,29 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
 
       <ConfirmDialog
         open={Boolean(confirmAction)}
-        title={confirmAction?.kind === 'delete' ? 'Supprimer ce document ?' : 'Envoyer par Gmail ?'}
-        description={
-          confirmAction?.kind === 'delete'
-            ? `« ${doc.title} » sera retiré définitivement de votre appareil.`
-            : `Un e-mail avec le(s) PDF joint(s) sera envoyé à ${emailTo.trim()}.`
-        }
-        confirmLabel={confirmAction?.kind === 'delete' ? 'Supprimer' : 'Envoyer'}
-        danger={confirmAction?.kind === 'delete'}
+        title="Supprimer ce document ?"
+        description={`« ${doc.title} » sera retiré définitivement de votre appareil.`}
+        confirmLabel="Supprimer"
+        danger
         onConfirm={runConfirmedAction}
         onCancel={() => setConfirmAction(null)}
       />
+
+      <AnimatePresence>
+        {addingPageScanner && (
+          <ScannerView
+            appendMode
+            appendTargetDocId={doc.id}
+            isOnline={typeof navigator !== 'undefined' ? navigator.onLine : true}
+            existingCategories={existingCategories}
+            galleryContext={galleryContext}
+            onPromotedDocs={onPromotedDocs}
+            onPatchDocument={onPatchDocument}
+            onClose={() => setAddingPageScanner(false)}
+            onAppendPages={handleAppendPages}
+          />
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 };

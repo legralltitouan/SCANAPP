@@ -5,7 +5,10 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
-import { cosineSimilarity, normalizeCategoryTag } from './src/utils/scannerMath.js';
+import { cosineSimilarity, normalizeCategoryTag, stripBoldMarkers } from './src/utils/scannerMath.js';
+import { buildGmailDraftOpenUrl, buildRawMimeEmail } from './src/utils/gmailMime.js';
+import { filterValidGeminiModels, normalizeModelId, pickBestAvailableModel, scoreGeminiModel } from './src/utils/aiSettings.js';
+import { FOLIOSCAN_DRIVE_FOLDER_NAME, FOLIOSCAN_SYNC_FILENAME } from './src/utils/driveSync.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,6 +21,76 @@ const ai = new GoogleGenAI({
   apiKey,
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
+
+function getUserGeminiKey(req: Request): string {
+  const raw = req.headers['x-user-gemini-key'];
+  return typeof raw === 'string' && raw.trim().length > 10 ? raw.trim() : '';
+}
+
+function getAiClientAndModel(
+  req: Request,
+  defaultModel: string
+): { client: GoogleGenAI; model: string; hasKey: boolean } {
+  const userKey = getUserGeminiKey(req);
+  const rawModel = req.headers['x-user-gemini-model'];
+  const requestedModel = typeof rawModel === 'string' ? normalizeModelId(rawModel) : '';
+  const model =
+    requestedModel && scoreGeminiModel(requestedModel) >= 0 ? requestedModel : defaultModel;
+  const effectiveKey = userKey || apiKey;
+  const client = userKey
+    ? new GoogleGenAI({
+        apiKey: userKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      })
+    : ai;
+  return { client, model, hasKey: Boolean(effectiveKey) };
+}
+
+const SERVER_CASCADE_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+];
+
+async function callAiInteractionWithFallback<T = any>(
+  client: GoogleGenAI,
+  primaryModel: string,
+  createParams: any,
+  timeoutMs = 45000
+): Promise<T> {
+  const modelsToTry = [
+    primaryModel,
+    ...SERVER_CASCADE_FALLBACK_MODELS.filter((m) => m !== primaryModel),
+  ];
+  let lastErr: unknown;
+  for (const m of modelsToTry) {
+    try {
+      return (await withTimeout(
+        client.interactions.create({
+          ...createParams,
+          model: m,
+        }),
+        timeoutMs
+      )) as T;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const lower = msg.toLowerCase();
+      if (
+        lower.includes('not found') ||
+        lower.includes('not supported') ||
+        lower.includes('404') ||
+        lower.includes('unsupported')
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 
 const ALLOWED_DOC_MIMES = new Set([
   'application/pdf',
@@ -54,16 +127,16 @@ const ALLOWED_DOC_MIMES = new Set([
   'image/jxl',
 ]);
 
-function formatGeminiError(err: unknown): { status: number; message: string; code: string } {
+function formatGeminiError(err: unknown, hasKey = Boolean(process.env.GEMINI_API_KEY)): { status: number; message: string; code: string } {
   const raw = err instanceof Error ? err.message : String(err);
   const statusMatch = raw.match(/\b(400|401|403|404|429|500|503)\b/);
   const status = statusMatch ? Number(statusMatch[1]) : 500;
 
-  if (!process.env.GEMINI_API_KEY) {
+  if (!hasKey) {
     return {
       status: 503,
       code: 'MISSING_API_KEY',
-      message: 'Clé API serveur non configurée.',
+      message: 'Clé API non configurée. Ajoutez votre clé Gemini dans votre profil.',
     };
   }
   if (raw.includes('API_KEY_INVALID') || status === 401) {
@@ -94,85 +167,29 @@ function formatGeminiError(err: unknown): { status: number; message: string; cod
   };
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Délai dépassé'): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} (${Math.round(ms / 1000)} s).`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 function getBearerToken(req: Request): string | null {
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith('Bearer ')) return null;
   const token = auth.slice(7).trim();
   return token.length > 10 ? token : null;
-}
-
-function sanitizeBase64Header(value: string): string {
-  return value.replace(/[\r\n]+/g, ' ').trim();
-}
-
-interface EmailAttachment {
-  base64: string;
-  filename: string;
-  mimeType?: string;
-}
-
-function buildMimeEmailWithAttachment(params: {
-  to: string;
-  subject: string;
-  body: string;
-  attachmentBase64?: string;
-  attachmentFilename?: string;
-  attachmentMimeType?: string;
-  attachments?: EmailAttachment[];
-}): string {
-  const boundary = `folioscan_${Date.now().toString(16)}`;
-  const encodedSubject = `=?UTF-8?B?${Buffer.from(sanitizeBase64Header(params.subject), 'utf8').toString('base64')}?=`;
-  const lines: string[] = [
-    ...(params.to.trim() ? [`To: ${sanitizeBase64Header(params.to)}`] : []),
-    `Subject: ${encodedSubject}`,
-    'MIME-Version: 1.0',
-  ];
-
-  const allAttachments: EmailAttachment[] = [];
-  if (Array.isArray(params.attachments)) {
-    for (const att of params.attachments) {
-      if (att?.base64 && att?.filename) allAttachments.push(att);
-    }
-  } else if (params.attachmentBase64 && params.attachmentFilename) {
-    allAttachments.push({
-      base64: params.attachmentBase64,
-      filename: params.attachmentFilename,
-      mimeType: params.attachmentMimeType,
-    });
-  }
-
-  if (allAttachments.length > 0) {
-    lines.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
-    lines.push('');
-    lines.push(`--${boundary}`);
-    lines.push('Content-Type: text/plain; charset="UTF-8"');
-    lines.push('Content-Transfer-Encoding: base64');
-    lines.push('');
-    lines.push(Buffer.from(params.body, 'utf8').toString('base64'));
-    for (const att of allAttachments) {
-      const safeFilename = sanitizeBase64Header(att.filename).replace(/["\\]/g, '_');
-      const safeMime = att.mimeType || 'application/pdf';
-      lines.push(`--${boundary}`);
-      lines.push(`Content-Type: ${safeMime}; name="${safeFilename}"`);
-      lines.push('Content-Transfer-Encoding: base64');
-      lines.push(`Content-Disposition: attachment; filename="${safeFilename}"`);
-      lines.push('');
-      const chunks = att.base64.match(/.{1,76}/g) ?? [];
-      lines.push(...chunks);
-    }
-    lines.push(`--${boundary}--`);
-  } else {
-    lines.push('Content-Type: text/plain; charset="UTF-8"');
-    lines.push('Content-Transfer-Encoding: base64');
-    lines.push('');
-    lines.push(Buffer.from(params.body, 'utf8').toString('base64'));
-  }
-
-  return Buffer.from(lines.join('\r\n'), 'utf8')
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
 }
 
 function normalizeBox(raw: unknown): [number, number, number, number] | null {
@@ -194,9 +211,70 @@ async function startServer() {
     res.json({ ok: true, hasServerKey: Boolean(process.env.GEMINI_API_KEY) });
   });
 
+  // 0. Live available Gemini models discovery (respects optional user API key, never leaks server key)
+  app.get('/api/ai/models', async (req: Request, res: Response) => {
+    const userKey = getUserGeminiKey(req);
+    const effectiveKey = userKey || apiKey;
+    const source = userKey ? 'user-key' : 'server';
+
+    if (!effectiveKey) {
+      res.status(400).json({
+        models: [],
+        bestModel: 'gemini-3.5-flash-lite',
+        source: 'fallback',
+        error: 'Aucune clé API Gemini disponible.',
+      });
+      return;
+    }
+
+    try {
+      const upstream = await withTimeout(
+        fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(effectiveKey)}&pageSize=60`
+        ),
+        10_000,
+        'Récupération des modèles trop longue'
+      );
+      const data = (await upstream.json().catch(() => ({}))) as {
+        models?: Array<{
+          name?: string;
+          displayName?: string;
+          description?: string;
+          supportedGenerationMethods?: string[];
+        }>;
+        error?: { message?: string };
+      };
+      if (!upstream.ok) {
+        res.status(upstream.status).json({
+          models: [],
+          bestModel: 'gemini-3.5-flash-lite',
+          source,
+          error: data.error?.message || 'Clé API Gemini invalide ou refusée.',
+        });
+        return;
+      }
+
+      const models = filterValidGeminiModels(data.models || []);
+      const bestModel = pickBestAvailableModel(models);
+      res.json({ models, bestModel, source });
+    } catch (err) {
+      res.status(500).json({
+        models: [],
+        bestModel: 'gemini-3.5-flash-lite',
+        source,
+        error: err instanceof Error ? err.message : 'Erreur lors du chargement des modèles.',
+      });
+    }
+  });
+
   // 1. Layout-aware OCR + metadata extraction on rectified flatbed scan
   app.post('/api/ai/ocr-layout', async (req: Request, res: Response) => {
-    const { imageBase64, mimeType = 'image/jpeg', existingCategories = [] } = req.body ?? {};
+    const {
+      imageBase64,
+      mimeType = 'image/jpeg',
+      existingCategories = [],
+      galleryContext = [],
+    } = req.body ?? {};
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       res.status(400).json({ error: 'Image manquante pour l’OCR.' });
       return;
@@ -205,114 +283,188 @@ async function startServer() {
     const safeMime = allowedImageMimes.has(mimeType) ? mimeType : 'image/jpeg';
     const knownTags = Array.isArray(existingCategories)
       ? existingCategories
-          .filter((c): c is string => typeof c === 'string' && c.trim().length > 0 && c !== 'Tous')
-          .slice(0, 20)
+          .filter((c): c is string => typeof c === 'string' && c.trim().length > 0 && c !== 'Tous' && c !== 'Autre')
+          .slice(0, 25)
       : [];
-    const categoryHint =
+    const peerOthers = Array.isArray(galleryContext)
+      ? galleryContext
+          .filter(
+            (d: { id?: unknown; title?: unknown; category?: unknown; summary?: unknown }) =>
+              d && typeof d.id === 'string' && normalizeCategoryTag(d.category) === 'Autre'
+          )
+          .slice(0, 16)
+          .map((d: { id: string; title?: string; summary?: string }) => ({
+            id: d.id,
+            title: String(d.title || '').slice(0, 60),
+            summary: String(d.summary || '').slice(0, 120),
+          }))
+      : [];
+    const categoryHint = [
       knownTags.length > 0
-        ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise l'une d'elles si elle correspond vraiment ; sinon crée un nouveau tag français très court (1 mot ou 2 max, ex: Formulaires, Santé, Courriers, Billets, Assurance, Identité, Factures, Contrats, Notes, Reçus) ; si le type n'est pas clair, réponds exactement "Autre".`
-        : `Choisis un tag français très court et pertinent (1 mot ou 2 max, ex: Factures, Contrats, Notes, Reçus, Formulaires, Santé, Identité, Courriers) ; si le type n'est pas clair, réponds exactement "Autre".`;
-    const model = 'gemini-3.5-flash-lite';
+        ? `Catégories déjà existantes dans la galerie : ${knownTags.join(', ')}. Si ce document appartient clairement à l'une d'elles, réutilise EXACTEMENT son nom.`
+        : `Aucune catégorie créée pour l'instant.`,
+      peerOthers.length > 0
+        ? `Documents non classés ("Autre") actuellement dans la galerie : ${JSON.stringify(peerOthers)}. Si ce nouveau document forme un groupe cohérent (même domaine/type) avec un ou plusieurs de ces documents "Autre", invente un tag français court (1 à 2 mots, au pluriel si naturel) adapté à ce groupe, mets ce tag dans "category" ET liste leurs "id" dans "promotedDocIds".`
+        : `S'il n'y a aucun autre document similaire dans la galerie pour le moment, n'invente PAS de catégorie isolée : réponds exactement "Autre".`,
+      `Sinon, réponds exactement "Autre".`,
+    ].join(' ');
+    const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
 
     try {
-      const interaction = await ai.interactions.create({
+      const interaction = await callAiInteractionWithFallback<any>(
+        activeAi,
         model,
-        generation_config: { thinking_level: 'minimal' },
-        system_instruction:
-          'Tu es un moteur OCR géométrique haute précision. Extrais chaque ligne de texte visible avec des coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 qui épousent AU PIXEL PRÈS la hauteur et la largeur exactes des lettres imprimées (aucune marge vide autour), ainsi que les métadonnées documentaires en français.',
-        input: [
-          {
-            type: 'image',
-            mime_type: safeMime,
-            data: imageBase64,
-          },
-          {
-            type: 'text',
-            text: `Analyse ce document scanné. Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), language (ex: Français, Anglais), summary (résumé clair en 2 phrases max), ocrText (tout le texte fidèle ligne par ligne), blocks (liste ordonnée de chaque ligne lisible avec text fidèle dans la langue d’origine, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux majuscules/jambages et au premier/dernier caractère SANS marge blanche ni chevauchement entre 0 et 1000, bold boolean si titre/gras, align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
-          },
-        ],
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              title: { type: 'string' },
-              category: { type: 'string' },
-              language: { type: 'string' },
-              summary: { type: 'string' },
-              ocrText: { type: 'string' },
-              blocks: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    text: { type: 'string' },
-                    box: {
-                      type: 'array',
-                      items: { type: 'number' },
-                    },
-                    bold: { type: 'boolean' },
-                    align: {
-                      type: 'string',
-                      enum: ['left', 'center', 'right'],
-                    },
-                    angleDeg: { type: 'number' },
-                  },
-                  required: ['text', 'box'],
-                },
-              },
-              keyFields: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    label: { type: 'string' },
-                    value: { type: 'string' },
-                  },
-                  required: ['label', 'value'],
-                },
-              },
-              actionItems: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              tags: {
-                type: 'array',
-                items: { type: 'string' },
-              },
+        {
+          generation_config: { thinking_level: 'low' },
+          system_instruction:
+            'Tu es un moteur OCR géométrique et typographique haute précision. Extrais chaque ligne de texte visible avec des coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 qui épousent AU PIXEL PRÈS la hauteur et la largeur exactes des lettres imprimées (aucune marge vide autour), sa typographie fidèle (sans/serif/mono, graisse, italique, souligné), son inclinaison exacte, ainsi que les métadonnées documentaires en français. Si une ligne contient certains mots en gras mélangés à des mots normaux, entoure UNIQUEMENT ces mots en gras avec **...** dans text.',
+          input: [
+            {
+              type: 'image',
+              mime_type: safeMime,
+              data: imageBase64,
             },
-            required: ['title', 'category', 'language', 'summary', 'ocrText', 'blocks', 'keyFields', 'actionItems', 'tags'],
+            {
+              type: 'text',
+              text: `Analyse ce document scanné avec une grande précision de lecture. Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper avec celui-ci dans cette nouvelle catégorie, ou []), language (ex: Français, Anglais), summary (résumé clair en 2 phrases max), ocrText (tout le texte fidèle ligne par ligne), blocks (liste ordonnée de chaque ligne lisible avec text fidèle dans la langue d’origine — si seuls certains mots de la ligne sont visuellement en gras, entoure ces mots de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux majuscules/jambages et au premier/dernier caractère SANS marge blanche ni chevauchement entre 0 et 1000, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
+            },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                category: { type: 'string' },
+                promotedDocIds: {
+                  type: 'array',
+                  items: { type: 'string' },
+                },
+                language: { type: 'string' },
+                summary: { type: 'string' },
+                ocrText: { type: 'string' },
+                blocks: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      text: { type: 'string' },
+                      box: {
+                        type: 'array',
+                        items: { type: 'number' },
+                      },
+                      bold: { type: 'boolean' },
+                      italic: { type: 'boolean' },
+                      underline: { type: 'boolean' },
+                      fontStyle: {
+                        type: 'string',
+                        enum: ['sans', 'serif', 'mono'],
+                      },
+                      weight: {
+                        type: 'string',
+                        enum: ['normal', 'medium', 'semibold', 'bold'],
+                      },
+                      align: {
+                        type: 'string',
+                        enum: ['left', 'center', 'right'],
+                      },
+                      angleDeg: { type: 'number' },
+                    },
+                    required: ['text', 'box'],
+                  },
+                },
+                keyFields: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      label: { type: 'string' },
+                      value: { type: 'string' },
+                    },
+                    required: ['label', 'value'],
+                  },
+                },
+                actionItems: {
+                  type: 'array',
+                  items: { type: 'string' },
+                },
+                tags: {
+                  type: 'array',
+                  items: { type: 'string' },
+                },
+              },
+              required: ['title', 'category', 'language', 'summary', 'ocrText', 'blocks', 'keyFields', 'actionItems', 'tags'],
+            },
           },
+          store: false,
         },
-        store: false,
-      });
+        55_000
+      );
 
       const rawJson = interaction.output_text?.trim() || '{}';
       const parsed = JSON.parse(rawJson);
       const rawBlocks = Array.isArray(parsed.blocks) ? parsed.blocks : [];
       const blocks = rawBlocks
-        .map((b: { text?: unknown; box?: unknown; bold?: unknown; align?: unknown; angleDeg?: unknown }) => {
+        .map((b: {
+          text?: unknown;
+          box?: unknown;
+          bold?: unknown;
+          italic?: unknown;
+          underline?: unknown;
+          fontStyle?: unknown;
+          weight?: unknown;
+          align?: unknown;
+          angleDeg?: unknown;
+        }) => {
           const box = normalizeBox(b.box);
-          const text = typeof b.text === 'string' ? b.text.trim() : '';
-          if (!box || !text) return null;
+          const rawText = typeof b.text === 'string' ? b.text.trim() : '';
+          const cleanText = stripBoldMarkers(rawText);
+          if (!box || !cleanText) return null;
           const align = b.align === 'center' || b.align === 'right' ? b.align : 'left';
+          const fontStyle = b.fontStyle === 'serif' || b.fontStyle === 'mono' ? b.fontStyle : 'sans';
+          const weight =
+            b.weight === 'bold' || b.weight === 'semibold' || b.weight === 'medium'
+              ? b.weight
+              : b.bold
+              ? 'bold'
+              : 'normal';
           const angleRaw = Number(b.angleDeg);
           const angleDeg =
             Number.isFinite(angleRaw) && Math.abs(angleRaw) >= 1.2
               ? Math.max(-45, Math.min(45, Math.round(angleRaw * 10) / 10))
               : 0;
-          return { text, box, bold: Boolean(b.bold), align, angleDeg };
+          return {
+            text: cleanText,
+            ...(rawText !== cleanText ? { formattedText: rawText } : {}),
+            box,
+            bold: Boolean(b.bold || weight === 'bold'),
+            italic: Boolean(b.italic),
+            underline: Boolean(b.underline),
+            fontStyle,
+            weight,
+            align,
+            angleDeg,
+          };
         })
         .filter(Boolean);
+
+      const cleanCategory = normalizeCategoryTag(parsed.category);
+      const validPeerIds = new Set(peerOthers.map((p: { id: string }) => p.id));
+      const promotedDocIds = Array.isArray(parsed.promotedDocIds)
+        ? parsed.promotedDocIds.filter((id: unknown): id is string => typeof id === 'string' && validPeerIds.has(id))
+        : [];
 
       res.json({
         result: {
           title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : 'Document scanné',
-          category: normalizeCategoryTag(parsed.category),
+          category: cleanCategory,
+          promotedDocIds,
           language: typeof parsed.language === 'string' ? parsed.language : 'Français',
           summary: typeof parsed.summary === 'string' ? parsed.summary : '',
-          ocrText: typeof parsed.ocrText === 'string' ? parsed.ocrText : blocks.map((b: { text: string }) => b.text).join('\n'),
+          ocrText: stripBoldMarkers(
+            typeof parsed.ocrText === 'string' ? parsed.ocrText : blocks.map((b: { text: string }) => b.text).join('\n')
+          ),
           blocks,
           keyFields: Array.isArray(parsed.keyFields) ? parsed.keyFields.slice(0, 6) : [],
           actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems.slice(0, 5) : [],
@@ -321,12 +473,12 @@ async function startServer() {
         model,
       });
     } catch (err) {
-      const formatted = formatGeminiError(err);
+      const formatted = formatGeminiError(err, hasKey);
       res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
-  // 2. Translate OCR blocks 1-to-1 preserving bounding box coordinates and rotation for in-place visual translation
+  // 2. Translate OCR blocks 1-to-1 preserving bounding box coordinates, rotation & word-level bold for in-place visual translation
   app.post('/api/ai/translate-blocks', async (req: Request, res: Response) => {
     const { blocks = [], targetLanguage = 'Français' } = req.body ?? {};
     if (!Array.isArray(blocks) || blocks.length === 0) {
@@ -338,7 +490,18 @@ async function startServer() {
       .slice(0, 80)
       .map(
         (
-          b: { text?: unknown; box?: unknown; bold?: unknown; align?: unknown; angleDeg?: unknown },
+          b: {
+            text?: unknown;
+            formattedText?: unknown;
+            box?: unknown;
+            bold?: unknown;
+            italic?: unknown;
+            underline?: unknown;
+            fontStyle?: unknown;
+            weight?: unknown;
+            align?: unknown;
+            angleDeg?: unknown;
+          },
           i: number
         ) => {
           const angleRaw = Number(b.angleDeg);
@@ -346,47 +509,74 @@ async function startServer() {
             Number.isFinite(angleRaw) && Math.abs(angleRaw) >= 1.2
               ? Math.max(-45, Math.min(45, Math.round(angleRaw * 10) / 10))
               : 0;
+          const fontStyle = b.fontStyle === 'serif' || b.fontStyle === 'mono' ? b.fontStyle : 'sans';
+          const weight =
+            b.weight === 'bold' || b.weight === 'semibold' || b.weight === 'medium'
+              ? b.weight
+              : b.bold
+              ? 'bold'
+              : 'normal';
+          const plain = stripBoldMarkers(String(b.text || '').trim());
+          const formatted =
+            typeof b.formattedText === 'string' && b.formattedText.trim()
+              ? b.formattedText.trim()
+              : plain;
           return {
             index: i,
-            text: String(b.text || '').trim(),
+            text: plain,
+            formattedText: formatted,
             box: normalizeBox(b.box) ?? [0, 0, 40, 1000],
-            bold: Boolean(b.bold),
+            bold: Boolean(b.bold || weight === 'bold'),
+            italic: Boolean(b.italic),
+            underline: Boolean(b.underline),
+            fontStyle,
+            weight,
             align: b.align === 'center' || b.align === 'right' ? b.align : 'left',
             angleDeg,
           };
         }
       );
 
-    const model = 'gemini-3.5-flash-lite';
+    const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
     try {
-      const interaction = await ai.interactions.create({
+      const interaction = await callAiInteractionWithFallback<any>(
+        activeAi,
         model,
-        generation_config: { thinking_level: 'minimal' },
-        system_instruction: `Tu es un traducteur éditorial de précision. Traduis chaque élément vers "${String(targetLanguage).slice(0, 40)}" en gardant une longueur compacte qui tient visuellement à la place du texte d’origine. Conserve exactement les nombres, devises, dates, noms propres et sigles. Retourne exactement le même nombre d’éléments dans le même ordre.`,
-        input: JSON.stringify(safeBlocks.map((b) => ({ index: b.index, text: b.text }))),
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              items: {
-                type: 'array',
+        {
+          generation_config: { thinking_level: 'minimal' },
+          system_instruction: `Tu es un traducteur éditorial de précision. Traduis chaque élément vers "${String(targetLanguage).slice(0, 40)}" en gardant une longueur compacte qui tient visuellement à la place du texte d’origine. Conserve exactement les nombres, devises, dates, noms propres et sigles. IMPORTANT POUR LE GRAS : si un élément contient des mots entourés de **...** dans son texte source, entoure EXACTEMENT les mots ou expressions correspondants en gras dans la traduction avec **...** (ex: "**Date :** 14 Oct" -> "**Date:** Oct 14", "Check **only** one box" -> "Cochez **une seule** case"). Si le champ bold est false et qu'aucun ** n'apparaît mais qu'un libellé court avant ':' ou mot mis en valeur est clairement en gras, tu peux préserver ce style avec **...** sinon n'ajoute pas d'astérisques superflus. Retourne exactement le même nombre d’éléments dans le même ordre.`,
+          input: JSON.stringify(
+            safeBlocks.map((b) => ({
+              index: b.index,
+              text: b.formattedText,
+              ...(b.bold ? { bold: true } : {}),
+            }))
+          ),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
                 items: {
-                  type: 'object',
-                  properties: {
-                    index: { type: 'number' },
-                    text: { type: 'string' },
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      index: { type: 'number' },
+                      text: { type: 'string' },
+                    },
+                    required: ['index', 'text'],
                   },
-                  required: ['index', 'text'],
                 },
               },
+              required: ['items'],
             },
-            required: ['items'],
           },
+          store: false,
         },
-        store: false,
-      });
+        45_000
+      );
 
       const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
       const items = Array.isArray(parsed.items) ? parsed.items : [];
@@ -397,13 +587,22 @@ async function startServer() {
         }
       }
 
-      const translatedBlocks = safeBlocks.map((orig, idx) => ({
-        text: translatedByIndex.get(orig.index) || translatedByIndex.get(idx) || orig.text,
-        box: orig.box,
-        bold: orig.bold,
-        align: orig.align,
-        angleDeg: orig.angleDeg,
-      }));
+      const translatedBlocks = safeBlocks.map((orig, idx) => {
+        const rawOut = translatedByIndex.get(orig.index) || translatedByIndex.get(idx) || orig.formattedText || orig.text;
+        const cleanOut = stripBoldMarkers(rawOut);
+        return {
+          text: cleanOut,
+          ...(rawOut !== cleanOut ? { formattedText: rawOut } : {}),
+          box: orig.box,
+          bold: orig.bold,
+          italic: orig.italic,
+          underline: orig.underline,
+          fontStyle: orig.fontStyle,
+          weight: orig.weight,
+          align: orig.align,
+          angleDeg: orig.angleDeg,
+        };
+      });
 
       res.json({
         translatedBlocks,
@@ -412,14 +611,20 @@ async function startServer() {
         model,
       });
     } catch (err) {
-      const formatted = formatGeminiError(err);
+      const formatted = formatGeminiError(err, hasKey);
       res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
-  // 3. Analyze imported PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) with gemini-helium
+  // 3. Analyze imported PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) with gemini-helium + emergent clustering
   app.post('/api/ai/analyze-doc', async (req: Request, res: Response) => {
-    const { fileBase64, mimeType, fileName, existingCategories = [] } = req.body ?? {};
+    const {
+      fileBase64,
+      mimeType,
+      fileName,
+      existingCategories = [],
+      galleryContext = [],
+    } = req.body ?? {};
     if (!fileBase64 || typeof fileBase64 !== 'string' || !mimeType || typeof mimeType !== 'string') {
       res.status(400).json({ error: 'Fichier ou type MIME manquant.' });
       return;
@@ -431,21 +636,40 @@ async function startServer() {
 
     const knownTags = Array.isArray(existingCategories)
       ? existingCategories
-          .filter((c): c is string => typeof c === 'string' && c.trim().length > 0 && c !== 'Tous')
-          .slice(0, 20)
+          .filter((c): c is string => typeof c === 'string' && c.trim().length > 0 && c !== 'Tous' && c !== 'Autre')
+          .slice(0, 25)
       : [];
-    const categoryHint =
+    const peerOthers = Array.isArray(galleryContext)
+      ? galleryContext
+          .filter(
+            (d: { id?: unknown; category?: unknown }) =>
+              d && typeof d.id === 'string' && normalizeCategoryTag(d.category) === 'Autre'
+          )
+          .slice(0, 16)
+          .map((d: { id: string; title?: string; summary?: string }) => ({
+            id: d.id,
+            title: String(d.title || '').slice(0, 60),
+            summary: String(d.summary || '').slice(0, 120),
+          }))
+      : [];
+    const categoryHint = [
       knownTags.length > 0
-        ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise l'une d'elles si elle correspond ; sinon invente un nouveau tag français court (1 à 2 mots) ; si tu ne sais pas, réponds exactement "Autre".`
-        : `Choisis un tag français court et précis (1 à 2 mots) ; si tu ne sais pas, réponds exactement "Autre".`;
+        ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise EXACTEMENT l'une d'elles si ce document y appartient.`
+        : `Aucune catégorie existante pour l'instant.`,
+      peerOthers.length > 0
+        ? `Documents non classés ("Autre") dans la galerie : ${JSON.stringify(peerOthers)}. Si ce document forme un groupe cohérent avec au moins 1 de ces documents "Autre", invente un tag français court adapté (1-2 mots), mets-le dans "category" ET ajoute leurs id dans "promotedDocIds".`
+        : `S'il est seul de son type, réponds exactement "Autre" sans créer de catégorie isolée.`,
+    ].join(' ');
 
-    const model = 'gemini-helium';
+    const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-helium');
     try {
-      const interaction = await ai.interactions.create({
+      const interaction = await callAiInteractionWithFallback<any>(
+        activeAi,
         model,
-        system_instruction:
-          'Tu es un analyste documentaire rigoureux. Extrais les informations clés en français sans inventer de données.',
-        input: [
+        {
+          system_instruction:
+            'Tu es un analyste documentaire rigoureux. Extrais les informations clés en français sans inventer de données.',
+          input: [
           {
             type: 'document',
             mime_type: mimeType,
@@ -453,7 +677,7 @@ async function startServer() {
           },
           {
             type: 'text',
-            text: `Fichier: ${fileName || 'document'}. Extrais le titre concis, la catégorie (${categoryHint}), la langue, un résumé de 2 phrases, le texte principal, les champs clés et les actions recommandées.`,
+            text: `Fichier: ${fileName || 'document'}. Extrais le titre concis, la catégorie (${categoryHint}), promotedDocIds (ids de documents "Autre" similaires à regrouper ou []), la langue, un résumé de 2 phrases, le texte principal, les champs clés et les actions recommandées.`,
           },
         ],
         response_format: {
@@ -464,6 +688,10 @@ async function startServer() {
             properties: {
               title: { type: 'string' },
               category: { type: 'string' },
+              promotedDocIds: {
+                type: 'array',
+                items: { type: 'string' },
+              },
               language: { type: 'string' },
               summary: { type: 'string' },
               ocrText: { type: 'string' },
@@ -495,52 +723,931 @@ async function startServer() {
 
       const rawJson = interaction.output_text?.trim() || '{}';
       const parsed = JSON.parse(rawJson);
+      const validPeerIds = new Set(peerOthers.map((p: { id: string }) => p.id));
+      const promotedDocIds = Array.isArray(parsed.promotedDocIds)
+        ? parsed.promotedDocIds.filter((id: unknown): id is string => typeof id === 'string' && validPeerIds.has(id))
+        : [];
       res.json({
         result: {
           ...parsed,
           category: normalizeCategoryTag(parsed.category),
+          promotedDocIds,
         },
         model,
       });
     } catch (err) {
-      const formatted = formatGeminiError(err);
+      const formatted = formatGeminiError(err, hasKey);
       res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
-  // 4. Compact inline contextual Q&A for the active document
+  // 3b. Emergent dynamic gallery clustering: inspects uncategorized ("Autre") documents & existing categories
+  app.post('/api/ai/recluster-categories', async (req: Request, res: Response) => {
+    const { documents = [] } = req.body ?? {};
+    if (!Array.isArray(documents) || documents.length === 0) {
+      res.json({ assignments: [] });
+      return;
+    }
+
+    const existingTags = Array.from(
+      new Set(
+        documents
+          .map((d: { category?: unknown }) => normalizeCategoryTag(d?.category))
+          .filter((c) => c !== 'Autre')
+      )
+    );
+    const others = documents
+      .filter(
+        (d: { id?: unknown; category?: unknown }) =>
+          d && typeof d.id === 'string' && normalizeCategoryTag(d.category) === 'Autre'
+      )
+      .slice(0, 24)
+      .map((d: { id: string; title?: string; summary?: string; tags?: string[] }) => ({
+        id: d.id,
+        title: String(d.title || '').slice(0, 80),
+        summary: String(d.summary || '').slice(0, 140),
+        tags: Array.isArray(d.tags) ? d.tags.slice(0, 4) : [],
+      }));
+
+    if (others.length === 0) {
+      res.json({ assignments: [] });
+      return;
+    }
+
+    const { client: activeAi, model } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
+    try {
+      const interaction = await callAiInteractionWithFallback<any>(
+        activeAi,
+        model,
+        {
+          generation_config: { thinking_level: 'low' },
+          system_instruction:
+            'Tu organises dynamiquement une bibliothèque de documents. Tu ne crées une nouvelle catégorie (tag français court de 1 à 2 mots) QUE lorsqu’au moins 2 documents partagent clairement le même thème/type, ou tu classes un document isolé dans une catégorie déjà existante si elle correspond vraiment. Un document vraiment unique reste dans "Autre" (ne pas le retourner).',
+          input: JSON.stringify({
+            existingCategories: existingTags,
+            uncategorizedDocuments: others,
+          }),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                groups: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      category: { type: 'string' },
+                      docIds: {
+                        type: 'array',
+                        items: { type: 'string' },
+                      },
+                    },
+                    required: ['category', 'docIds'],
+                  },
+                },
+              },
+              required: ['groups'],
+            },
+          },
+          store: false,
+        },
+        20_000
+      );
+
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+      const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
+      const validIds = new Set(others.map((o: { id: string }) => o.id));
+      const existingSet = new Set(existingTags);
+
+      const assignments: Array<{ category: string; docIds: string[] }> = [];
+      for (const g of groups) {
+        const cat = normalizeCategoryTag(g?.category);
+        if (cat === 'Autre') continue;
+        const ids = Array.isArray(g?.docIds)
+          ? g.docIds.filter((id: unknown): id is string => typeof id === 'string' && validIds.has(id))
+          : [];
+        // Only allow brand-new emergent category when >= 2 docs are grouped together (unless matching an existing tag)
+        if (ids.length >= 2 || (ids.length === 1 && existingSet.has(cat))) {
+          assignments.push({ category: cat, docIds: ids });
+        }
+      }
+
+      res.json({ assignments });
+    } catch {
+      res.json({ assignments: [] });
+    }
+  });
+
+  // 4. Streaming inline contextual Q&A + real function-calling actions for the active document
+  const CHAT_ACTION_TOOLS = [
+    {
+      type: 'function' as const,
+      name: 'translate_document',
+      description: 'Traduit visuellement la page active du document directement sur l’image dans la langue demandée.',
+      parameters: {
+        type: 'object',
+        properties: {
+          language: {
+            type: 'string',
+            enum: ['Anglais', 'Français', 'Espagnol', 'Allemand', 'Italien', 'Portugais', 'Arabe', 'Japonais'],
+            description: 'Langue cible de la traduction.',
+          },
+        },
+        required: ['language'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'rename_document',
+      description: 'Renomme immédiatement le titre du document actif.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Nouveau titre clair et concis en français.' },
+        },
+        required: ['title'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'change_category',
+      description: 'Change la catégorie du document actif (ex: Factures, Santé, Formulaires, Contrats, Reçus, Courriers, Identité, Notes, Autre).',
+      parameters: {
+        type: 'object',
+        properties: {
+          category: { type: 'string', description: 'Tag catégorie court en français.' },
+        },
+        required: ['category'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'apply_filter',
+      description: 'Change le rendu papier du scan (Original couleur propre ou Noir & Blanc haute netteté).',
+      parameters: {
+        type: 'object',
+        properties: {
+          look: { type: 'string', enum: ['auto', 'bw'], description: '"auto" pour Original couleur propre, "bw" pour Noir & Blanc.' },
+        },
+        required: ['look'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'rotate_page',
+      description: 'Fait pivoter la page active de 90, 180 ou -90 degrés.',
+      parameters: {
+        type: 'object',
+        properties: {
+          degrees: { type: 'number', enum: [90, 180, -90], description: 'Angle de rotation horaire en degrés.' },
+        },
+        required: ['degrees'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'export_pdf',
+      description: 'Télécharge immédiatement un PDF HD avec texte sélectionnable.',
+      parameters: {
+        type: 'object',
+        properties: {
+          useTranslated: { type: 'boolean', description: 'True pour exporter la version traduite si disponible.' },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'export_image',
+      description: 'Télécharge ou partage la page active en image JPG, PNG ou WebP.',
+      parameters: {
+        type: 'object',
+        properties: {
+          format: { type: 'string', enum: ['jpg', 'png', 'webp'], description: 'Format image souhaité.' },
+        },
+        required: ['format'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'copy_text',
+      description: 'Copie le texte détecté (ou traduit) du document dans le presse-papiers.',
+      parameters: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['current', 'original', 'translated'], description: 'Version du texte à copier.' },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'toggle_translation_view',
+      description: 'Bascule l’affichage entre l’image originale et la version traduite.',
+      parameters: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['original', 'translated'] },
+        },
+        required: ['mode'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'save_to_drive',
+      description: 'Enregistre le PDF du document sur Google Drive (ouvre le sélecteur ou sauvegarde si connecté).',
+      parameters: {
+        type: 'object',
+        properties: {
+          openFolderPicker: { type: 'boolean', description: 'True pour laisser l’utilisateur choisir le dossier Drive.' },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'open_gmail_draft',
+      description: 'Crée un brouillon Gmail avec le PDF du document joint et ouvre Gmail directement.',
+      parameters: {
+        type: 'object',
+        properties: {
+          to: { type: 'string', description: 'Adresse email destinataire optionnelle.' },
+          subject: { type: 'string', description: 'Objet optionnel de l’email.' },
+          body: { type: 'string', description: 'Corps optionnel du message en français.' },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'update_summary',
+      description: 'Met à jour le résumé enregistré du document actif.',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string', description: 'Nouveau résumé clair en français.' },
+        },
+        required: ['summary'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'add_tag',
+      description: 'Ajoute un mot-clé (tag) au document actif.',
+      parameters: {
+        type: 'object',
+        properties: {
+          tag: { type: 'string', description: 'Mot-clé court.' },
+        },
+        required: ['tag'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'add_action_item',
+      description: 'Ajoute une tâche à faire sur le document actif.',
+      parameters: {
+        type: 'object',
+        properties: {
+          item: { type: 'string', description: 'Action concrète à effectuer.' },
+        },
+        required: ['item'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'complete_action_item',
+      description: 'Supprime / marque comme terminée une tâche à faire par son index (0-based).',
+      parameters: {
+        type: 'object',
+        properties: {
+          index: { type: 'number', description: 'Index de la tâche dans la liste actionItems.' },
+        },
+        required: ['index'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'switch_panel',
+      description: 'Ouvre ou ferme un panneau d’outils dans l’éditeur (retouch, translate, insights, export, none).',
+      parameters: {
+        type: 'object',
+        properties: {
+          panel: { type: 'string', enum: ['retouch', 'translate', 'insights', 'export', 'none'] },
+        },
+        required: ['panel'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'reorder_pages',
+      description:
+        'Réorganise les pages du document actif (par un ordre 1-based explicite, un déplacement moveFrom->moveTo, ou une inversion).',
+      parameters: {
+        type: 'object',
+        properties: {
+          order: {
+            type: 'array',
+            items: { type: 'number' },
+            description: 'Nouvel ordre complet des numéros de page (1-based, ex: [2, 1, 3]).',
+          },
+          moveFrom: { type: 'number', description: 'Numéro de page source (1-based).' },
+          moveTo: { type: 'number', description: 'Position cible souhaitée (1-based).' },
+          reverse: { type: 'boolean', description: 'True pour inverser l’ordre de toutes les pages.' },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'delete_pages',
+      description: 'Supprime une ou plusieurs pages précises du document actif selon leurs numéros (1-based).',
+      parameters: {
+        type: 'object',
+        properties: {
+          pageNumbers: {
+            type: 'array',
+            items: { type: 'number' },
+            description: 'Liste des numéros de pages à supprimer (1-based).',
+          },
+        },
+        required: ['pageNumbers'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'delete_document',
+      description: 'Supprime le document actif ou un document précis de la galerie (avec annulation possible).',
+      parameters: {
+        type: 'object',
+        properties: {
+          docId: { type: 'string', description: 'ID du document à supprimer (omise = document actif).' },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'go_to_page',
+      description: 'Affiche directement une page précise (1-based) dans l’aperçu du document.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pageNumber: { type: 'number', description: 'Numéro de page à afficher (1-based).' },
+        },
+        required: ['pageNumber'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'retouch_page',
+      description: 'Applique un filtre (auto ou bw) et/ou une rotation sur une page précise (1-based) ou sur toutes les pages.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pageNumber: { type: 'number', description: 'Numéro de page (1-based). Omis = page active.' },
+          look: { type: 'string', enum: ['auto', 'bw'], description: 'Rendu couleur ou Noir & Blanc.' },
+          rotation: { type: 'number', enum: [90, 180, -90], description: 'Rotation en degrés.' },
+          applyToAllPages: { type: 'boolean', description: 'True pour appliquer à toutes les pages.' },
+        },
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'translate_all_pages',
+      description: 'Lance la traduction visuelle de toutes les pages du document actif vers la langue choisie.',
+      parameters: {
+        type: 'object',
+        properties: {
+          language: {
+            type: 'string',
+            enum: ['Anglais', 'Français', 'Espagnol', 'Allemand', 'Italien', 'Portugais', 'Arabe', 'Japonais'],
+          },
+        },
+        required: ['language'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'propose_retake',
+      description:
+        'Ouvre directement dans la discussion un aperçu caméra interactif permettant de refaire et réanalyser une page précise (ou le document entier) jugée floue, coupée, sombre ou illisible.',
+      parameters: {
+        type: 'object',
+        properties: {
+          docId: { type: 'string', description: 'ID du document concerné (omise = document actif).' },
+          pageNumber: { type: 'number', description: 'Numéro exact de la page à refaire (1-based).' },
+          reason: { type: 'string', description: 'Explication concise de ce qui pose problème sur ce scan.' },
+        },
+        required: ['reason'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'audit_quality',
+      description:
+        'Inspecte la lisibilité de toutes les pages du document actif ou de toute la galerie pour détecter les scans flous, vides ou douteux.',
+      parameters: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['current', 'gallery'], description: 'Périmètre de l’audit.' },
+        },
+        required: ['scope'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'sort_gallery',
+      description:
+        'Réorganise tous les documents de la galerie dans un ordre précis selon le critère demandé (urgence, montant, date, qualité, importance, thème, ordre alphabétique…).',
+      parameters: {
+        type: 'object',
+        properties: {
+          orderedDocIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Liste ordonnée des IDs de documents de la galerie, du 1er au dernier.',
+          },
+          sortLabel: {
+            type: 'string',
+            description: 'Libellé court décrivant le critère de tri appliqué (ex: "Par urgence").',
+          },
+        },
+        required: ['orderedDocIds', 'sortLabel'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'move_document_position',
+      description: 'Déplace un document précis de la galerie à une nouvelle position (1 = tout en haut / en premier).',
+      parameters: {
+        type: 'object',
+        properties: {
+          docId: { type: 'string', description: 'ID du document à déplacer.' },
+          targetPosition: { type: 'number', description: 'Position cible 1-based (ex: 1 pour mettre en premier).' },
+        },
+        required: ['docId', 'targetPosition'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'open_document',
+      description: 'Ouvre un autre document de la galerie dans la vue d’édition.',
+      parameters: {
+        type: 'object',
+        properties: {
+          docId: { type: 'string', description: 'ID exact du document à ouvrir.' },
+        },
+        required: ['docId'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'batch_categorize',
+      description: 'Classe et attribue des catégories cohérentes à plusieurs documents de la galerie en une fois.',
+      parameters: {
+        type: 'object',
+        properties: {
+          assignments: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                docId: { type: 'string' },
+                category: { type: 'string' },
+              },
+              required: ['docId', 'category'],
+            },
+          },
+        },
+        required: ['assignments'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'merge_document_pages',
+      description: 'Fusionne les pages d’un autre document de la galerie à la fin du document actif.',
+      parameters: {
+        type: 'object',
+        properties: {
+          sourceDocId: { type: 'string', description: 'ID du document source à ajouter au document actif.' },
+        },
+        required: ['sourceDocId'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'update_key_field',
+      description: 'Ajoute ou met à jour une information clé (label + valeur) sur le document actif.',
+      parameters: {
+        type: 'object',
+        properties: {
+          label: { type: 'string', description: 'Nom du champ (ex: Montant, Échéance, Référence).' },
+          value: { type: 'string', description: 'Valeur extraite ou corrigée.' },
+        },
+        required: ['label', 'value'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'remove_tag',
+      description: 'Retire un mot-clé (tag) existant du document actif.',
+      parameters: {
+        type: 'object',
+        properties: {
+          tag: { type: 'string' },
+        },
+        required: ['tag'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'toggle_star',
+      description: 'Marque ou retire un document comme favori / prioritaire.',
+      parameters: {
+        type: 'object',
+        properties: {
+          starred: { type: 'boolean' },
+          docId: { type: 'string', description: 'ID optionnel (omise = document actif).' },
+        },
+        required: ['starred'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'copy_structured_brief',
+      description: 'Copie une fiche récapitulative structurée (titre, résumé, champs clés, actions) dans le presse-papiers.',
+      parameters: {
+        type: 'object',
+        properties: {
+          includeFullText: { type: 'boolean', description: 'True pour inclure le texte OCR complet.' },
+        },
+      },
+    },
+  ];
+
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
-    const { messages = [], documentContext = '' } = req.body ?? {};
+    const {
+      messages = [],
+      documentContext = '',
+      galleryContext = '',
+      qualityContext = '',
+      isGalleryMode = false,
+    } = req.body ?? {};
     if (!Array.isArray(messages) || messages.length === 0) {
       res.status(400).json({ error: 'Question vide.' });
       return;
     }
 
-    const model = 'gemini-helium';
-    const sys = [
-      'Tu es intégré dans le lecteur de documents FolioScan. Réponds en français, très clairement et en 2 à 5 phrases maximum, uniquement à partir du document actif lorsque c’est pertinent.',
-    ];
-    if (typeof documentContext === 'string' && documentContext.trim()) {
-      sys.push(`\n\nContenu du document actif :\n${documentContext.slice(0, 22000)}`);
+    const cleanHistory = messages
+      .slice(-12)
+      .map((m: { role?: string; content?: string }) => ({
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m?.content || '').trim(),
+      }))
+      .filter((m: { content: string }) => m.content.length > 0);
+
+    if (cleanHistory.length === 0) {
+      res.status(400).json({ error: 'Question vide.' });
+      return;
     }
 
-    const inputSteps = messages.slice(-12).map((m: { role?: string; content?: string }) => ({
-      type: m.role === 'assistant' ? ('model_output' as const) : ('user_input' as const),
-      content: [{ type: 'text' as const, text: String(m.content || '') }],
-    }));
+    const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
+    const sys = [
+      'Tu es l’assistant intelligent intégré de FolioScan. Tu réponds en français clair, naturel et précis (1 à 6 phrases), et tu exécutes DE VRAIES ACTIONS sur le document actif et sur l’ensemble de la galerie grâce aux outils fournis.',
+      'Règles strictes : ne invente jamais de chiffre, date, nom ou contenu absent du contexte ; cite uniquement des éléments vérifiés. Si une action est demandée (ou évidente), appelle IMMÉDIATEMENT l’outil correspondant — tu peux enchaîner plusieurs appels d’outils en une seule réponse.',
+      'Lisibilité & reprise caméra : vérifie toujours le bloc "Diagnostic de lisibilité" ci-dessous. Si une page ou un document y est signalé illisible, vide, flou ou douteux (ou si l’utilisateur signale un problème de lisibilité/netteté), préviens clairement quel document / quelle page exacte pose problème ET appelle IMMÉDIATEMENT `propose_retake` pour ouvrir l’aperçu caméra de reprise directement dans la discussion !',
+      isGalleryMode
+        ? 'Mode Galerie globale actif : l’utilisateur s’adresse à toute sa bibliothèque. Utilise surtout `sort_gallery`, `move_document_position`, `batch_categorize`, `delete_document`, `open_document`, `audit_quality`, `propose_retake` et `toggle_star`. Pour trier la galerie selon un critère (montants, échéances, urgence, dates, taille, qualité, catégories…), passe TOUS les `docId` concernés dans `orderedDocIds`.'
+        : 'Capacités sur le document et la galerie : traduire (1 page ou toutes les pages), renommer, classer, retoucher N&B/pivoter, naviguer vers une page, réordonner ou supprimer des pages, fusionner un autre document, mettre à jour résumé/champs clés/tags/tâches/favoris, copier texte ou fiche Markdown, exporter PDF/image, enregistrer sur Drive, préparer un brouillon Gmail, auditer la lisibilité avec reprise caméra intégrée, et trier ou ouvrir des documents de la galerie.',
+    ];
+    if (typeof documentContext === 'string' && documentContext.trim()) {
+      sys.push(`\n\nContenu et état du document actif :\n${documentContext.slice(0, 18000)}`);
+    }
+    if (typeof qualityContext === 'string' && qualityContext.trim()) {
+      sys.push(`\n\nDiagnostic de lisibilité détecté :\n${qualityContext.slice(0, 6000)}`);
+    }
+    if (typeof galleryContext === 'string' && galleryContext.trim()) {
+      sys.push(`\n\nVue d’ensemble de tous les documents de la galerie (avec IDs exacts) :\n${galleryContext.slice(0, 14000)}`);
+    }
+
+    let promptInput: string;
+    if (cleanHistory.length === 1) {
+      promptInput = cleanHistory[0].content;
+    } else {
+      const prior = cleanHistory.slice(0, -1);
+      const last = cleanHistory[cleanHistory.length - 1];
+      const transcript = prior
+        .map((m: { role: string; content: string }) =>
+          `${m.role === 'assistant' ? 'Assistant' : 'Utilisateur'} : ${m.content}`
+        )
+        .join('\n');
+      promptInput = `Historique récent de la conversation :\n${transcript}\n\nNouvelle demande de l’utilisateur :\n${last.content}`;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(': connected\n\n');
+    }
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    let clientClosed = false;
+    let timedOut = false;
+    const hardTimer = setTimeout(() => {
+      timedOut = true;
+      if (!clientClosed && !res.writableEnded) {
+        sendEvent({
+          type: 'error',
+          code: 'TIMEOUT',
+          error: 'La réponse a pris trop de temps. Réessayez.',
+        });
+        res.end();
+      }
+    }, 38_000);
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        clearTimeout(hardTimer);
+      }
+    });
 
     try {
-      const interaction = await ai.interactions.create({
-        model,
-        system_instruction: sys.join(''),
-        input: inputSteps,
-        store: false,
-      });
+      if (!hasKey) {
+        clearTimeout(hardTimer);
+        sendEvent({
+          type: 'error',
+          code: 'MISSING_API_KEY',
+          error: 'Clé API non configurée. Ajoutez votre clé Gemini dans votre profil.',
+        });
+        res.end();
+        return;
+      }
 
-      res.json({ reply: interaction.output_text || '', model });
+      let stream: any;
+      const chatModelsToTry = [
+        model,
+        ...SERVER_CASCADE_FALLBACK_MODELS.filter((m) => m !== model),
+      ];
+      let lastChatErr: unknown;
+      for (const m of chatModelsToTry) {
+        try {
+          stream = await withTimeout(
+            activeAi.interactions.create({
+              model: m,
+              system_instruction: sys.join(''),
+              input: promptInput,
+              tools: CHAT_ACTION_TOOLS,
+              generation_config: { thinking_level: 'minimal' },
+              stream: true,
+              store: false,
+            }),
+            22_000,
+            'Connexion au modèle trop longue'
+          );
+          break;
+        } catch (err) {
+          lastChatErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (
+            msg.includes('not found') ||
+            msg.includes('404') ||
+            msg.includes('unsupported') ||
+            msg.includes('NOT_FOUND')
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!stream) throw lastChatErr;
+
+      let emittedChars = 0;
+      const detectedCalls: Array<{ id?: string; name: string; arguments: Record<string, unknown> }> = [];
+      const detectedCallIds = new Set<string>();
+      const thoughtSteps = new Map<number, { type: 'thought'; signature?: string }>();
+      const streamingCalls = new Map<
+        number,
+        { id?: string; name: string; argsBuffer: string; initialArgs?: Record<string, unknown>; flushed?: boolean }
+      >();
+
+      const flushStreamingCall = (idx: number) => {
+        const entry = streamingCalls.get(idx);
+        if (!entry || entry.flushed) return;
+        entry.flushed = true;
+        let parsedArgs: Record<string, unknown> = entry.initialArgs ? { ...entry.initialArgs } : {};
+        const rawBuf = entry.argsBuffer.trim();
+        if (rawBuf) {
+          try {
+            const obj = JSON.parse(rawBuf);
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+              parsedArgs = obj as Record<string, unknown>;
+            }
+          } catch {
+            // Keep initialArgs fallback if JSON chunk was malformed
+          }
+        }
+        const callKey = entry.id || `${idx}:${entry.name}:${JSON.stringify(parsedArgs)}`;
+        if (detectedCallIds.has(callKey)) return;
+        detectedCallIds.add(callKey);
+        const finalizedCall = {
+          id: entry.id || `call-${Date.now()}-${idx}`,
+          name: entry.name,
+          arguments: parsedArgs,
+        };
+        detectedCalls.push(finalizedCall);
+        if (!clientClosed && !timedOut && !res.writableEnded) {
+          sendEvent({
+            type: 'action',
+            callId: finalizedCall.id,
+            name: finalizedCall.name,
+            args: finalizedCall.arguments,
+          });
+        }
+      };
+
+      for await (const event of stream) {
+        if (clientClosed || timedOut || res.writableEnded) break;
+        const ev = event as {
+          event_type?: string;
+          index?: number;
+          delta?: { type?: string; text?: string; arguments?: string; signature?: string };
+          output_text?: string;
+          step?: { type?: string; id?: string; name?: string; arguments?: Record<string, unknown> };
+          interaction?: { steps?: unknown[]; output_text?: string };
+        };
+        const stepIdx = typeof ev.index === 'number' ? ev.index : -1;
+
+        if (ev.event_type === 'step.start' && stepIdx >= 0) {
+          if (ev.step?.type === 'thought') {
+            thoughtSteps.set(stepIdx, { type: 'thought' });
+          } else if (ev.step?.type === 'function_call' && ev.step.name) {
+            streamingCalls.set(stepIdx, {
+              id: ev.step.id,
+              name: ev.step.name,
+              argsBuffer: '',
+              initialArgs:
+                ev.step.arguments && typeof ev.step.arguments === 'object'
+                  ? ev.step.arguments
+                  : undefined,
+            });
+          }
+        } else if (ev.event_type === 'step.delta') {
+          if (ev.delta?.type === 'text' && ev.delta.text) {
+            emittedChars += ev.delta.text.length;
+            sendEvent({ type: 'delta', text: ev.delta.text });
+          } else if (ev.delta?.type === 'arguments_delta' && stepIdx >= 0 && ev.delta.arguments) {
+            const entry = streamingCalls.get(stepIdx);
+            if (entry) entry.argsBuffer += ev.delta.arguments;
+          } else if (ev.delta?.type === 'thought_signature' && stepIdx >= 0 && ev.delta.signature) {
+            const t = thoughtSteps.get(stepIdx) ?? { type: 'thought' as const };
+            t.signature = ev.delta.signature;
+            thoughtSteps.set(stepIdx, t);
+          }
+        } else if (ev.event_type === 'step.stop' && stepIdx >= 0) {
+          if (streamingCalls.has(stepIdx)) {
+            flushStreamingCall(stepIdx);
+          }
+        } else if (ev.event_type === 'interaction.completed') {
+          // Flush any open streamed calls first
+          for (const idx of streamingCalls.keys()) {
+            flushStreamingCall(idx);
+          }
+          // Fallback in case a non-streamed completed event carries interaction.steps
+          const steps = Array.isArray(ev.interaction?.steps) ? ev.interaction.steps : [];
+          for (let i = 0; i < steps.length; i++) {
+            const s = steps[i] as {
+              type?: string;
+              id?: string;
+              name?: string;
+              arguments?: Record<string, unknown>;
+            };
+            if (s?.type === 'function_call' && s.name) {
+              const argsObj = s.arguments && typeof s.arguments === 'object' ? s.arguments : {};
+              const callKey = s.id || `${i}:${s.name}:${JSON.stringify(argsObj)}`;
+              if (!detectedCallIds.has(callKey)) {
+                detectedCallIds.add(callKey);
+                const finalizedCall = {
+                  id: s.id || `call-${Date.now()}-${i}`,
+                  name: s.name,
+                  arguments: argsObj,
+                };
+                detectedCalls.push(finalizedCall);
+                if (!clientClosed && !timedOut && !res.writableEnded) {
+                  sendEvent({
+                    type: 'action',
+                    callId: finalizedCall.id,
+                    name: finalizedCall.name,
+                    args: finalizedCall.arguments,
+                  });
+                }
+              }
+            }
+          }
+          if (emittedChars === 0 && (ev.output_text || ev.interaction?.output_text)) {
+            const text = ev.output_text || ev.interaction?.output_text || '';
+            if (text) {
+              emittedChars += text.length;
+              sendEvent({ type: 'delta', text });
+            }
+          }
+        }
+      }
+
+      // Safety flush in case stream closed cleanly without step.stop
+      for (const idx of streamingCalls.keys()) {
+        flushStreamingCall(idx);
+      }
+
+      // If the model executed actions without companion prose, run a crisp Turn 2 confirmation reply
+      if (detectedCalls.length > 0 && emittedChars === 0 && !clientClosed && !timedOut && !res.writableEnded) {
+        try {
+          const orderedThoughtSteps = Array.from(thoughtSteps.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([, val]) => val);
+          const callSteps = detectedCalls.map((call, idx) => ({
+            type: 'function_call' as const,
+            id: call.id || `call-${idx}`,
+            name: call.name,
+            arguments: call.arguments,
+          }));
+          const resultSteps = detectedCalls.map((call, idx) => ({
+            type: 'function_result' as const,
+            call_id: call.id || `call-${idx}`,
+            name: call.name,
+            result: JSON.stringify({ status: 'dispatched', action: call.name, args: call.arguments }),
+          }));
+          const followUp = await withTimeout(
+            activeAi.interactions.create({
+              model,
+              system_instruction:
+                'Confirme en 1 à 2 phrases naturelles et concises en français les actions que tu viens de déclencher sur le document.',
+              input: [
+                { type: 'user_input', content: [{ type: 'text', text: promptInput }] },
+                ...(orderedThoughtSteps as []),
+                ...(callSteps as []),
+                ...(resultSteps as []),
+              ],
+              tools: CHAT_ACTION_TOOLS,
+              generation_config: { thinking_level: 'minimal' },
+              stream: false,
+              store: false,
+            }),
+            10_000,
+            'Confirmation trop longue'
+          );
+          const reply = followUp.output_text?.trim();
+          if (reply) {
+            emittedChars += reply.length;
+            sendEvent({ type: 'delta', text: reply });
+          } else {
+            const fallback =
+              detectedCalls.length === 1
+                ? 'C’est fait, l’action a été exécutée sur ce document.'
+                : `C’est fait, ${detectedCalls.length} actions ont été exécutées sur ce document.`;
+            emittedChars += fallback.length;
+            sendEvent({ type: 'delta', text: fallback });
+          }
+        } catch {
+          // Graceful fallback text when actions were already dispatched successfully
+          const fallback =
+            detectedCalls.length === 1
+              ? 'C’est fait, l’action a été exécutée sur ce document.'
+              : `C’est fait, ${detectedCalls.length} actions ont été exécutées sur ce document.`;
+          emittedChars += fallback.length;
+          sendEvent({ type: 'delta', text: fallback });
+        }
+      }
+
+      clearTimeout(hardTimer);
+      if (!clientClosed && !timedOut && !res.writableEnded) {
+        if (emittedChars === 0 && detectedCalls.length === 0) {
+          sendEvent({
+            type: 'error',
+            code: 'EMPTY_RESPONSE',
+            error: 'Aucune réponse reçue pour cette question. Réessayez.',
+          });
+        } else {
+          sendEvent({ type: 'done', model, actionCount: detectedCalls.length });
+        }
+        res.end();
+      }
     } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+      clearTimeout(hardTimer);
+      console.error('[/api/ai/chat] error:', err);
+      if (!clientClosed && !timedOut && !res.writableEnded) {
+        const formatted = formatGeminiError(err, hasKey);
+        sendEvent({
+          type: 'error',
+          code: formatted.code,
+          error: formatted.message,
+        });
+        res.end();
+      }
     }
   });
 
@@ -556,6 +1663,7 @@ async function startServer() {
       return;
     }
 
+    const { client: activeAi, hasKey } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
     try {
       const texts = [
         query.trim(),
@@ -564,7 +1672,7 @@ async function startServer() {
         ),
       ];
 
-      const embedRes = await ai.models.embedContent({
+      const embedRes = await activeAi.models.embedContent({
         model: 'gemini-embedding-2',
         contents: texts,
       });
@@ -587,7 +1695,7 @@ async function startServer() {
 
       res.json({ results: ranked });
     } catch (err) {
-      const formatted = formatGeminiError(err);
+      const formatted = formatGeminiError(err, hasKey);
       res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
@@ -682,6 +1790,185 @@ async function startServer() {
     }
   });
 
+  // 6b. Per-account FolioScan Google Drive Sync Folder (FolioScan/folioscan-sync.json)
+  async function findFolioScanFolders(token: string): Promise<{ status: number; folders: Array<{ id: string; name: string }> }> {
+    const q = `mimeType='application/vnd.google-apps.folder' and name='${FOLIOSCAN_DRIVE_FOLDER_NAME}' and trashed=false`;
+    const url = `https://www.googleapis.com/drive/v3/files?pageSize=20&fields=files(id,name)&q=${encodeURIComponent(q)}`;
+    const upstream = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (!upstream.ok) return { status: upstream.status, folders: [] };
+    const data = (await upstream.json()) as { files?: Array<{ id: string; name: string }> };
+    return { status: upstream.status, folders: Array.isArray(data.files) ? data.files : [] };
+  }
+
+  async function findSyncFileInFolder(token: string, folderId: string): Promise<string | null> {
+    const q = `'${folderId}' in parents and name='${FOLIOSCAN_SYNC_FILENAME}' and trashed=false`;
+    const url = `https://www.googleapis.com/drive/v3/files?pageSize=5&fields=files(id,name)&q=${encodeURIComponent(q)}`;
+    const upstream = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (!upstream.ok) return null;
+    const data = (await upstream.json()) as { files?: Array<{ id: string }> };
+    return data.files?.[0]?.id ?? null;
+  }
+
+  app.get('/api/workspace/drive/sync', async (req: Request, res: Response) => {
+    const token = getBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Connexion Google requise.' });
+      return;
+    }
+    try {
+      const { status, folders } = await findFolioScanFolders(token);
+      if (status === 401) {
+        res.status(401).json({ error: 'Session Google expirée.' });
+        return;
+      }
+      if (folders.length === 0) {
+        res.json({ payload: null });
+        return;
+      }
+      const fileId = await findSyncFileInFolder(token, folders[0].id);
+      if (!fileId) {
+        res.json({ payload: null });
+        return;
+      }
+      const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (dl.status === 401) {
+        res.status(401).json({ error: 'Session Google expirée.' });
+        return;
+      }
+      if (!dl.ok) {
+        res.json({ payload: null });
+        return;
+      }
+      const payload = await dl.json();
+      res.json({ payload });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur de lecture Drive Sync' });
+    }
+  });
+
+  app.put('/api/workspace/drive/sync', async (req: Request, res: Response) => {
+    const token = getBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Connexion Google requise.' });
+      return;
+    }
+    if (!req.body || typeof req.body !== 'object') {
+      res.status(400).json({ error: 'Données de synchronisation invalides.' });
+      return;
+    }
+    try {
+      const { status, folders } = await findFolioScanFolders(token);
+      if (status === 401) {
+        res.status(401).json({ error: 'Session Google expirée.' });
+        return;
+      }
+      let folderId = folders[0]?.id;
+      if (!folderId) {
+        const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name: FOLIOSCAN_DRIVE_FOLDER_NAME,
+            mimeType: 'application/vnd.google-apps.folder',
+          }),
+        });
+        if (createRes.status === 401) {
+          res.status(401).json({ error: 'Session Google expirée.' });
+          return;
+        }
+        const created = (await createRes.json()) as { id?: string; error?: { message?: string } };
+        if (!createRes.ok || !created.id) {
+          res.status(createRes.status).json({ error: created.error?.message || 'Impossible de créer le dossier FolioScan.' });
+          return;
+        }
+        folderId = created.id;
+      }
+
+      const existingFileId = await findSyncFileInFolder(token, folderId);
+      const boundary = `fs_sync_${Date.now().toString(16)}`;
+      const metadata = JSON.stringify(
+        existingFileId
+          ? { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json' }
+          : { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json', parents: [folderId] }
+      );
+      const jsonStr = JSON.stringify(req.body);
+      const preamble = Buffer.from(
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
+        'utf8'
+      );
+      const contentBuf = Buffer.from(jsonStr, 'utf8');
+      const closing = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+      const body = Buffer.concat([preamble, contentBuf, closing]);
+
+      const uploadUrl = existingFileId
+        ? `https://www.googleapis.com/upload/drive/v3/files/${existingFileId}?uploadType=multipart`
+        : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
+
+      const upstream = await fetch(uploadUrl, {
+        method: existingFileId ? 'PATCH' : 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body,
+      });
+      const data = await upstream.json();
+      res.status(upstream.status).json(data);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur écriture Drive Sync' });
+    }
+  });
+
+  app.delete('/api/workspace/drive/sync', async (req: Request, res: Response) => {
+    const token = getBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Connexion Google requise.' });
+      return;
+    }
+    try {
+      const { status, folders } = await findFolioScanFolders(token);
+      if (status === 401) {
+        res.status(401).json({ error: 'Session Google expirée.' });
+        return;
+      }
+      let deletedCount = 0;
+      for (const folder of folders) {
+        const q = `'${folder.id}' in parents and trashed=false`;
+        const listRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files?pageSize=100&fields=files(id)&q=${encodeURIComponent(q)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (listRes.ok) {
+          const listData = (await listRes.json()) as { files?: Array<{ id: string }> };
+          for (const child of listData.files ?? []) {
+            const delChild = await fetch(`https://www.googleapis.com/drive/v3/files/${child.id}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (delChild.ok) deletedCount++;
+          }
+        }
+        const delFolder = await fetch(`https://www.googleapis.com/drive/v3/files/${folder.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (delFolder.status === 401) {
+          res.status(401).json({ error: 'Session Google expirée.' });
+          return;
+        }
+        if (delFolder.ok) deletedCount++;
+      }
+      res.json({ deletedCount });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur suppression dossier FolioScan' });
+    }
+  });
+
   // 7. Gmail Proxy Routes
   app.post('/api/workspace/gmail/send', async (req: Request, res: Response) => {
     const token = getBearerToken(req);
@@ -708,7 +1995,7 @@ async function startServer() {
     }
 
     try {
-      const raw = buildMimeEmailWithAttachment({
+      const rawMime = buildRawMimeEmail({
         to: to.trim(),
         subject: subject.trim(),
         body: String(body || ''),
@@ -718,14 +2005,17 @@ async function startServer() {
         attachments: Array.isArray(attachments) ? attachments : undefined,
       });
 
-      const upstream = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ raw }),
-      });
+      const upstream = await fetch(
+        'https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'message/rfc822',
+          },
+          body: Buffer.from(rawMime, 'utf8'),
+        }
+      );
       const data = await upstream.json();
       res.status(upstream.status).json(data);
     } catch (err) {
@@ -743,15 +2033,16 @@ async function startServer() {
       to,
       subject,
       body,
+      userEmail,
       attachmentBase64,
       attachmentFilename,
       attachmentMimeType,
       attachments,
     } = req.body ?? {};
     try {
-      const raw = buildMimeEmailWithAttachment({
+      const rawMime = buildRawMimeEmail({
         to: typeof to === 'string' ? to.trim() : '',
-        subject: typeof subject === 'string' ? subject.trim() : 'Document FolioScan',
+        subject: typeof subject === 'string' && subject.trim() ? subject.trim() : 'Document FolioScan',
         body: String(body || ''),
         attachmentBase64: typeof attachmentBase64 === 'string' ? attachmentBase64 : undefined,
         attachmentFilename: typeof attachmentFilename === 'string' ? attachmentFilename : undefined,
@@ -759,16 +2050,31 @@ async function startServer() {
         attachments: Array.isArray(attachments) ? attachments : undefined,
       });
 
-      const upstream = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/drafts', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ message: { raw } }),
-      });
+      // Use Gmail's media upload endpoint (supports raw RFC 2822 attachments up to 35 MB reliably)
+      const upstream = await fetch(
+        'https://gmail.googleapis.com/upload/gmail/v1/users/me/drafts?uploadType=media',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'message/rfc822',
+          },
+          body: Buffer.from(rawMime, 'utf8'),
+        }
+      );
       const data = await upstream.json();
-      res.status(upstream.status).json(data);
+      if (!upstream.ok) {
+        res.status(upstream.status).json(data);
+        return;
+      }
+
+      const messageId = typeof data?.message?.id === 'string' ? data.message.id : '';
+      const openUrl = buildGmailDraftOpenUrl(
+        messageId,
+        typeof userEmail === 'string' ? userEmail : ''
+      );
+
+      res.status(200).json({ ...data, messageId, openUrl });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur de création du brouillon Gmail' });
     }
@@ -778,7 +2084,7 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
