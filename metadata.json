@@ -1,0 +1,6 @@
+{
+  "name": "FolioScan",
+  "description": "Studio mobile de numérisation de documents avec redressement de perspective, OCR intelligent, traduction vocale en direct, calques SVG éditables et export PDF, Google Drive et Gmail.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

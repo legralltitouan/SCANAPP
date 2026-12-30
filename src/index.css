@@ -1,0 +1,146 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Bricolage Grotesque', system-ui, sans-serif;
+    --font-body: 'DM Sans', system-ui, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  }
+
+  html {
+    font-family: var(--font-body);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+@keyframes scanLaser {
+  0% {
+    transform: translateY(0%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(100%);
+    opacity: 0;
+  }
+}
+
+.animate-scan-laser {
+  animation: scanLaser 2.6s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+@keyframes subtleFloat {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+.animate-subtle-float {
+  animation: subtleFloat 4s ease-in-out infinite;
+}
+
+.gemini-beam {
+  background: linear-gradient(90deg, transparent 0%, #D94126 30%, #F59E0B 52%, #6366F1 75%, transparent 100%);
+  box-shadow: 0 0 26px rgba(217, 65, 38, 0.72), 0 0 42px rgba(245, 158, 11, 0.42);
+}
+
+.gemini-ring-glow {
+  background: linear-gradient(135deg, #D94126, #F59E0B, #6366F1);
+  box-shadow: 0 8px 28px rgba(217, 65, 38, 0.35);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-scan-laser,
+  .animate-subtle-float {
+    animation: none;
+  }
+}
+
+/* Custom hairline scrollbar for refined feel */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 113, 108, 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 113, 108, 0.45);
+}
+
+/* Keep invisible OCR overlay glyphs strictly transparent when selected across all browsers */
+[data-ocr-layer] span::selection {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  background-color: rgba(217, 65, 38, 0.26);
+}
+
+/* Official-inspired Google Sign-In button */
+.gsi-material-button {
+  user-select: none;
+  background-color: #ffffff;
+  border: 1px solid #d4d1c9;
+  border-radius: 10px;
+  color: #1f1f1f;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 500;
+  height: 44px;
+  padding: 0 18px;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms ease, transform 150ms ease;
+}
+.gsi-material-button:hover:not(:disabled) {
+  background-color: #f8f7f4;
+  border-color: #b8b3a8;
+}
+.gsi-material-button:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.gsi-material-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.dark .gsi-material-button {
+  background-color: #1f1f1d;
+  border-color: #3a3935;
+  color: #f5f4f0;
+}
+.dark .gsi-material-button:hover:not(:disabled) {
+  background-color: #292926;
+}

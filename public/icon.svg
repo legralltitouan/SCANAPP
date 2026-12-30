@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#141413"/>
+  <!-- Corner viewfinder brackets -->
+  <path d="M124 188V148C124 134.745 134.745 124 148 124H188" stroke="#D94126" stroke-width="24" stroke-linecap="round"/>
+  <path d="M388 188V148C388 134.745 377.255 124 364 124H324" stroke="#D94126" stroke-width="24" stroke-linecap="round"/>
+  <path d="M124 324V364C124 377.255 134.745 388 148 388H188" stroke="#D94126" stroke-width="24" stroke-linecap="round"/>
+  <path d="M388 324V364C388 377.255 377.255 388 364 388H324" stroke="#D94126" stroke-width="24" stroke-linecap="round"/>
+  <!-- Clean paper sheet -->
+  <rect x="176" y="164" width="160" height="184" rx="18" fill="#F7F6F3"/>
+  <!-- Text lines -->
+  <rect x="206" y="206" width="100" height="16" rx="8" fill="#141413"/>
+  <rect x="206" y="242" width="76" height="14" rx="7" fill="#78716C"/>
+  <!-- Active laser scan bar -->
+  <rect x="158" y="276" width="196" height="14" rx="7" fill="#D94126"/>
+</svg>
