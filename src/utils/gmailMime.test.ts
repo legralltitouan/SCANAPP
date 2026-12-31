@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildGmailDraftOpenUrl,
+  buildGmailMobileAppUrl,
   buildRawMimeEmail,
+  detectMobilePlatform,
   stripBase64PrefixAndWhitespace,
   toAsciiFilename,
 } from './gmailMime';
@@ -67,5 +69,34 @@ test('buildGmailDraftOpenUrl binds authuser when signed-in email is present and 
   assert.equal(
     buildGmailDraftOpenUrl('', 'user@example.com'),
     'https://mail.google.com/mail/?authuser=user%40example.com#drafts'
+  );
+});
+
+test('detectMobilePlatform and buildGmailMobileAppUrl route iOS/Android to native Gmail app schemes', () => {
+  assert.equal(
+    detectMobilePlatform('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15'),
+    'ios'
+  );
+  assert.equal(
+    detectMobilePlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', 'MacIntel', 5),
+    'ios'
+  );
+  assert.equal(
+    detectMobilePlatform('Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36'),
+    'android'
+  );
+  assert.equal(
+    detectMobilePlatform('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36', 'Linux x86_64', 0),
+    'desktop'
+  );
+
+  assert.equal(buildGmailMobileAppUrl('ios'), 'googlegmail://');
+  assert.equal(
+    buildGmailMobileAppUrl('android'),
+    'intent://#Intent;scheme=googlegmail;package=com.google.android.gm;end'
+  );
+  assert.equal(
+    buildGmailMobileAppUrl('desktop', 'https://mail.google.com/mail/u/0/#inbox?compose=abc'),
+    'https://mail.google.com/mail/u/0/#inbox?compose=abc'
   );
 });

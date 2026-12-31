@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyEdgeAwareTextCrispen,
+  applyVectorCrispScanFilter,
   applyHomography,
   buildCenterRotationInverseHomography,
   clampOcrAngle,
@@ -97,6 +98,10 @@ test('normalizeFlatbedPixel erases grey folds/creases, preserves ink & color, an
   // Thin mid-dark ink stays legible instead of blowing out
   const [fr, fg, fb] = normalizeFlatbedPixel(108, 106, 102, 215, 214, 210, 'auto');
   assert.ok(fr < 120 && fg < 120 && fb < 120, `expected preserved thin ink, got ${fr},${fg},${fb}`);
+
+  // Faint printed gray text / thin table lines remain legible instead of bleaching to white
+  const [gr, gg, gb] = normalizeFlatbedPixel(182, 182, 182, 240, 240, 240, 'auto');
+  assert.ok(gr < 200 && gg < 200 && gb < 200, `expected preserved faint gray ink, got ${gr},${gg},${gb}`);
 
   // Dark ink stays razor dark
   const [ir, ig, ib] = normalizeFlatbedPixel(32, 34, 38, 195, 192, 188, 'auto');
@@ -496,5 +501,55 @@ test('rotateRgbaOrthogonal performs lossless 90/180/270 rotations with exact pix
   assert.equal(r270.height, h);
   assert.deepEqual(r270.data, rgba);
 });
+
+test('applyVectorCrispScanFilter sharpens blurred strokes, keeps paper white, and despeckles bw', () => {
+  const w = 24;
+  const h = 24;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+
+  for (let y = 4; y < 20; y++) {
+    const vals: Array<[number, number]> = [
+      [10, 210],
+      [11, 130],
+      [12, 60],
+      [13, 130],
+      [14, 210],
+    ];
+    for (const [x, v] of vals) {
+      const i = (y * w + x) * 4;
+      rgba[i] = v;
+      rgba[i + 1] = v;
+      rgba[i + 2] = v;
+    }
+  }
+
+  const speckIdx = (5 * w + 3) * 4;
+  rgba[speckIdx] = 90;
+  rgba[speckIdx + 1] = 90;
+  rgba[speckIdx + 2] = 90;
+
+  applyVectorCrispScanFilter(rgba, w, h, { mode: 'bw', strength: 0.92 });
+
+  const marginIdx = (2 * w + 2) * 4;
+  assert.equal(rgba[marginIdx], 255);
+  assert.equal(rgba[marginIdx + 1], 255);
+  assert.equal(rgba[marginIdx + 2], 255);
+
+  const coreIdx = (12 * w + 12) * 4;
+  const haloIdx = (12 * w + 10) * 4;
+  assert.ok(rgba[coreIdx] < 60, `expected crisp darker ink core, got ${rgba[coreIdx]}`);
+  assert.ok(rgba[haloIdx] > 210, `expected cleaner white halo, got ${rgba[haloIdx]}`);
+
+  assert.equal(rgba[speckIdx], 255);
+
+  let maxStep = 0;
+  for (let l = 1; l <= 255; l++) {
+    const [a] = normalizeFlatbedPixel(l - 1, l - 1, l - 1, 254, 254, 254, 'bw');
+    const [b] = normalizeFlatbedPixel(l, l, l, 254, 254, 254, 'bw');
+    maxStep = Math.max(maxStep, Math.abs(b - a));
+  }
+  assert.ok(maxStep <= 6, `expected smooth anti-aliased bw ramp without cliff, maxStep=${maxStep}`);
+});
+
 
 

@@ -151,7 +151,8 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
             width: rendered.width,
             height: rendered.height,
             ocrBlocks,
-            ocrSource: 'ai',
+            ocrSource:
+              ocrBlocks.length > 0 || ocrFallback.trim().length > 0 ? 'ai' : undefined,
           },
           ocrFallback
         );

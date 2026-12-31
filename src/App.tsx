@@ -170,7 +170,6 @@ function FolioScanApp() {
     try {
       localStorage.setItem('folioscan_docs_v3', JSON.stringify([]));
       localStorage.removeItem('folioscan_theme_v1');
-      localStorage.removeItem('folioscan_ai_preferences');
     } catch {
       // Ignore storage errors
     }
@@ -434,7 +433,7 @@ function FolioScanApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSignIn = async () => {
+  const handleSignIn = async (): Promise<string | null> => {
     setIsSigningIn(true);
     setAuthError(null);
     setAuthIsDomainError(false);
@@ -442,7 +441,7 @@ function FolioScanApp() {
       const result = await signInWithGoogleWorkspace(
         user && !accessToken && user.email ? { loginHint: user.email } : undefined
       );
-      if (!result) return;
+      if (!result) return null;
 
       const prevUid = getLastSyncedAccountUid();
       idbMutationSeqRef.current += 1;
@@ -465,6 +464,7 @@ function FolioScanApp() {
       setAuthError(null);
       setAuthIsDomainError(false);
       showToast('Compte Google connecté.');
+      return result.accessToken;
     } catch (err) {
       const isDomain = isUnauthorizedDomainError(err);
       const msg = formatFirebaseAuthError(err);
@@ -473,6 +473,7 @@ function FolioScanApp() {
       if (!isDomain) {
         showToast(msg, 'error');
       }
+      return null;
     } finally {
       setIsSigningIn(false);
     }
@@ -633,7 +634,16 @@ function FolioScanApp() {
     window.requestAnimationFrame(() => {
       setScannerOpen(false);
     });
-    showToast(doc.sourceType === 'upload' ? 'Image prête et enregistrée.' : 'Document scanné et enregistré.');
+    const hasText =
+      Boolean(doc.ocrText?.trim()) ||
+      doc.pages.some((p) => Array.isArray(p.ocrBlocks) && p.ocrBlocks.length > 0);
+    showToast(
+      hasText
+        ? doc.sourceType === 'upload'
+          ? 'Image prête et enregistrée.'
+          : 'Document scanné et enregistré.'
+        : 'Enregistré — analyse du texte en attente.'
+    );
   };
 
   const handleUpdateDoc = (updated: ScannedDocument) => {

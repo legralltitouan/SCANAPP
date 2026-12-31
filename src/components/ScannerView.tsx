@@ -32,8 +32,10 @@ import {
   decodeImageFileToDataUrl,
   detectQuadFromImage,
   renderPerspectiveScan,
+  renderTranslatedPageImage,
   toJpegDataUrl,
 } from '../utils/imageProcessor';
+import { runRobustPageOcr } from '../utils/robustOcr';
 import { postAiJson } from '../utils/aiClient';
 import { IMAGE_ACCEPT_ATTR } from '../utils/fileFormats';
 import { clamp, normalizeCategoryTag, orderQuadPoints } from '../utils/scannerMath';
@@ -135,7 +137,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const activeIdxRef = useRef(0);
   activeIdxRef.current = activeIdx;
   const [ocrMeta, setOcrMeta] = useState<PendingScanResult | null>(null);
-  const [ocrStatus, setOcrStatus] = useState<'idle' | 'running' | 'done'>('idle');
+  const [ocrStatus, setOcrStatus] = useState<'idle' | 'running' | 'done' | 'empty' | 'error'>('idle');
+  const [ocrErrorMsg, setOcrErrorMsg] = useState<string | null>(null);
   const [revealOcrBlocks, setRevealOcrBlocks] = useState<OcrBlock[]>([]);
   const [processingPreview, setProcessingPreview] = useState<string | null>(null);
   const [processedRevealUrl, setProcessedRevealUrl] = useState<string | null>(null);
@@ -179,38 +182,33 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setTorchSupported(false);
   }, []);
 
-  // Fast background OCR layout extraction (with rotation angleDeg) — never blocks UI
+  // Fast background OCR layout extraction (with raw-image fallback if whiteout hid faint ink)
   const runBackgroundOcr = useCallback(
-    async (pageId: string, processedDataUrl: string) => {
-      if (!isOnline) return;
+    async (pageId: string, processedDataUrl: string, rawFallbackUrl?: string) => {
+      if (!isOnline) {
+        setOcrStatus('idle');
+        setOcrErrorMsg(null);
+        return;
+      }
       setOcrStatus('running');
+      setOcrErrorMsg(null);
       try {
-        const { base64 } = await toJpegDataUrl(processedDataUrl, 1800);
-        const data = await postAiJson<{
-          result?: {
-            title?: string;
-            category?: string;
-            language?: string;
-            summary?: string;
-            ocrText?: string;
-            blocks?: OcrBlock[];
-            promotedDocIds?: string[];
-            keyFields?: ExtractedField[];
-            actionItems?: string[];
-            tags?: string[];
-          };
-        }>('ocr-layout', {
-          imageBase64: base64,
-          mimeType: 'image/jpeg',
+        const robust = await runRobustPageOcr({
+          imageUrl: processedDataUrl,
+          rawFallbackUrl,
           existingCategories,
           galleryContext,
         });
-        if (!data?.result) {
-          setOcrStatus('idle');
+        const r = robust.result ?? {};
+        const blocks: OcrBlock[] = robust.blocks;
+        const hasExtractedText = robust.hasExtractedText;
+
+        if (!robust.result && !hasExtractedText) {
+          setOcrStatus('error');
+          setOcrErrorMsg('Texte non récupéré. Touchez pour réessayer.');
           return;
         }
-        const r = data.result;
-        const blocks: OcrBlock[] = Array.isArray(r.blocks) ? r.blocks : [];
+
         const detectedCat = normalizeCategoryTag(r.category);
         const promotedIds: string[] = Array.isArray(r.promotedDocIds) ? r.promotedDocIds : [];
         if (promotedIds.length > 0 && detectedCat !== 'Autre') {
@@ -231,21 +229,36 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 : prev.category,
             language: r.language || prev.language,
             summary: prev.summary || r.summary || '',
-            ocrText: [prev.ocrText, r.ocrText].filter(Boolean).join('\n\n'),
+            ocrText: hasExtractedText
+              ? [prev.ocrText, robust.ocrText].filter(Boolean).join('\n\n')
+              : prev.ocrText,
             keyFields: prev.keyFields.length ? prev.keyFields : r.keyFields || [],
             actionItems: prev.actionItems.length ? prev.actionItems : r.actionItems || [],
             tags: prev.tags.length ? prev.tags : r.tags || [],
             pages: prev.pages.map((p) =>
-              p.id === pageId ? { ...p, ocrBlocks: blocks, ocrSource: 'ai' as const } : p
+              p.id === pageId
+                ? {
+                    ...p,
+                    ocrBlocks: blocks,
+                    ...(hasExtractedText ? { ocrSource: 'ai' as const } : { ocrSource: undefined }),
+                  }
+                : p
             ),
             updatedAt: new Date().toISOString(),
           }));
+          setOcrStatus(hasExtractedText ? 'done' : 'empty');
           return;
         }
 
         setPages((prev) =>
           prev.map((p) =>
-            p.id === pageId ? { ...p, ocrBlocks: blocks, ocrSource: 'ai' as const } : p
+            p.id === pageId
+              ? {
+                  ...p,
+                  ocrBlocks: blocks,
+                  ...(hasExtractedText ? { ocrSource: 'ai' as const } : { ocrSource: undefined }),
+                }
+              : p
           )
         );
         setOcrMeta((prev) => ({
@@ -253,15 +266,22 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           category: prev?.category && prev.category !== 'Autre' ? prev.category : detectedCat,
           language: prev?.language || r.language || 'Français',
           summary: prev?.summary || r.summary || '',
-          ocrText: [prev?.ocrText, r.ocrText].filter(Boolean).join('\n\n'),
+          ocrText: hasExtractedText
+            ? [prev?.ocrText, robust.ocrText].filter(Boolean).join('\n\n')
+            : prev?.ocrText || '',
           keyFields: prev?.keyFields?.length ? prev.keyFields : r.keyFields || [],
           actionItems: prev?.actionItems?.length ? prev.actionItems : r.actionItems || [],
           tags: prev?.tags?.length ? prev.tags : r.tags || [],
         }));
         setRevealOcrBlocks(blocks);
-        setOcrStatus('done');
-      } catch {
-        setOcrStatus('idle');
+        setOcrStatus(hasExtractedText ? 'done' : 'empty');
+      } catch (err) {
+        setOcrStatus('error');
+        setOcrErrorMsg(
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Lecture du texte impossible. Touchez pour réessayer.'
+        );
       }
     },
     [existingCategories, galleryContext, isOnline, onPatchDocument, onPromotedDocs]
@@ -311,7 +331,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             quad: item.quad,
             look: item.look,
             rotation: 0,
-            maxEdge: 2100,
+            maxEdge: 2300,
           });
           await decodeAndPreloadImage(rendered.dataUrl);
 
@@ -320,7 +340,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             rawDataUrl: item.sourceUrl,
             processedDataUrl: rendered.dataUrl,
             ocrBlocks: [],
-            ocrSource: 'ai',
+            ocrSource: undefined,
             quad: item.quad,
             look: item.look,
             hd: true,
@@ -346,7 +366,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             : builtPages;
           for (const target of orderedTargets) {
             if (target) {
-              await runBackgroundOcr(target.id, target.processedDataUrl);
+              await runBackgroundOcr(target.id, target.processedDataUrl, target.rawDataUrl);
             }
           }
         })();
@@ -385,7 +405,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           quad: initialQuad,
           look: initialLook,
           rotation: 0,
-          maxEdge: 2100,
+          maxEdge: 2300,
         });
 
         await decodeAndPreloadImage(rendered.dataUrl);
@@ -396,7 +416,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           rawDataUrl: sourceUrl,
           processedDataUrl: rendered.dataUrl,
           ocrBlocks: [],
-          ocrSource: 'ai',
+          ocrSource: undefined,
           quad: initialQuad,
           look: initialLook,
           hd: true,
@@ -405,8 +425,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           height: rendered.height,
         };
 
-        // Start layout OCR right away in parallel while animation finishes
-        void runBackgroundOcr(pageId, rendered.dataUrl);
+        // Start layout OCR right away in parallel while animation finishes (with raw-image fallback)
+        void runBackgroundOcr(pageId, rendered.dataUrl, sourceUrl);
 
         pendingPageReadyRef.current = newPage;
         if (revealAnimDoneRef.current) {
@@ -484,7 +504,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         setStage(pagesCountRef.current > 0 ? 'review' : 'capture');
       }
     },
-    [runAutoPipeline, runFastBatchPipeline]
+    [appendMode, runAutoPipeline, runFastBatchPipeline]
   );
 
   // Auto-process initialImportFiles if user clicked "Importer" from the Home screen
@@ -762,9 +782,34 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         quad: nextQuad,
         look: nextLook,
         rotation: nextRot,
-        maxEdge: 2100,
+        maxEdge: 2300,
       });
       await decodeAndPreloadImage(rendered.dataUrl);
+      const geometryChanged = patch.rotation !== undefined || patch.quad !== undefined;
+      let preservedTranslatedUrl = activePage.translatedDataUrl;
+      let preservedTranslatedBlocks = activePage.translatedBlocks;
+      if (
+        !geometryChanged &&
+        activePage.translatedBlocks?.length &&
+        activePage.ocrBlocks?.length
+      ) {
+        try {
+          const rerenderedTrans = await renderTranslatedPageImage({
+            baseDataUrl: rendered.dataUrl,
+            originalBlocks: activePage.ocrBlocks,
+            translatedBlocks: activePage.translatedBlocks,
+          });
+          await decodeAndPreloadImage(rerenderedTrans.dataUrl);
+          preservedTranslatedUrl = rerenderedTrans.dataUrl;
+          preservedTranslatedBlocks = rerenderedTrans.translatedBlocks;
+        } catch {
+          preservedTranslatedUrl = undefined;
+          preservedTranslatedBlocks = undefined;
+        }
+      } else if (geometryChanged) {
+        preservedTranslatedUrl = undefined;
+        preservedTranslatedBlocks = undefined;
+      }
       setPages((prev) =>
         prev.map((p, i) =>
           i === activeIdx
@@ -777,16 +822,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 processedDataUrl: rendered.dataUrl,
                 width: rendered.width,
                 height: rendered.height,
-                translatedDataUrl: undefined,
-                translatedBlocks: undefined,
+                translatedDataUrl: preservedTranslatedUrl,
+                translatedBlocks: preservedTranslatedBlocks,
                 // Invalidate OCR geometry if crop or rotation changed
-                ...(patch.rotation !== undefined || patch.quad !== undefined ? { ocrBlocks: [] } : {}),
+                ...(geometryChanged
+                  ? { ocrBlocks: [], ocrSource: undefined }
+                  : {}),
               }
             : p
         )
       );
       if (patch.rotation !== undefined || patch.quad !== undefined) {
-        void runBackgroundOcr(activePage.id, rendered.dataUrl);
+        void runBackgroundOcr(activePage.id, rendered.dataUrl, activePage.rawDataUrl);
       }
     } finally {
       setReprocessing(false);
@@ -1283,8 +1330,52 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                           className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-[#10B981]/95 px-3.5 py-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white shadow-lg whitespace-nowrap"
                         >
                           <Check className="w-3 h-3" />
-                          <span>Texte prêt</span>
+                          <span>
+                            {activePage.ocrBlocks.length > 0
+                              ? `Texte prêt (${activePage.ocrBlocks.length})`
+                              : 'Texte prêt'}
+                          </span>
                         </motion.div>
+                      )}
+                      {ocrStatus === 'empty' && activePage && (
+                        <motion.button
+                          type="button"
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.28, delay: 0.08 }}
+                          onClick={() =>
+                            void runBackgroundOcr(
+                              activePage.id,
+                              activePage.processedDataUrl,
+                              activePage.rawDataUrl
+                            )
+                          }
+                          title="Aucun texte détecté — toucher pour relancer l’analyse"
+                          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-[#B45309]/95 hover:bg-[#92400E] px-3.5 py-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white shadow-lg whitespace-nowrap cursor-pointer"
+                        >
+                          <RotateCw className="w-3 h-3" />
+                          <span>Aucun texte · Réessayer</span>
+                        </motion.button>
+                      )}
+                      {ocrStatus === 'error' && activePage && (
+                        <motion.button
+                          type="button"
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.28, delay: 0.08 }}
+                          onClick={() =>
+                            void runBackgroundOcr(
+                              activePage.id,
+                              activePage.processedDataUrl,
+                              activePage.rawDataUrl
+                            )
+                          }
+                          title={ocrErrorMsg || 'Réessayer la détection du texte'}
+                          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-[#B91C1C]/95 hover:bg-[#991B1B] px-3.5 py-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white shadow-lg whitespace-nowrap cursor-pointer"
+                        >
+                          <RotateCw className="w-3 h-3" />
+                          <span>Texte non lu · Réessayer</span>
+                        </motion.button>
                       )}
                     </motion.div>
                   </AnimatePresence>

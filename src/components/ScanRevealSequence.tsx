@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Check, Crop, Maximize2, Paintbrush, ScanText, Sparkles, Wand2 } from 'lucide-react';
+import { AlertCircle, Check, Crop, Maximize2, Paintbrush, ScanText, Sparkles, Wand2 } from 'lucide-react';
 import type { OcrBlock, Quad } from '../types';
 import { decodeAndPreloadImage } from '../utils/imageProcessor';
 import { GeminiSparkle } from './BrandIcons';
@@ -9,7 +9,7 @@ interface ScanRevealSequenceProps {
   rawPreviewUrl: string;
   processedPreviewUrl: string | null;
   quad: Quad;
-  ocrStatus?: 'idle' | 'running' | 'done';
+  ocrStatus?: 'idle' | 'running' | 'done' | 'empty' | 'error';
   ocrBlocks?: OcrBlock[];
   onAnimationComplete: () => void;
 }
@@ -135,7 +135,7 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
   const completedRef = useRef(false);
 
   const visibleBlocks = useMemo(
-    () => ocrBlocks.filter((b) => Array.isArray(b.box) && b.box.length === 4).slice(0, 34),
+    () => ocrBlocks.filter((b) => Array.isArray(b.box) && b.box.length === 4).slice(0, 120),
     [ocrBlocks]
   );
 
@@ -310,7 +310,7 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
         const t = window.setTimeout(() => setBeat(9), 1350);
         return () => window.clearTimeout(t);
       }
-      if (ocrStatus === 'idle') {
+      if (ocrStatus === 'idle' || ocrStatus === 'empty' || ocrStatus === 'error') {
         const t = window.setTimeout(() => setBeat(9), 1150);
         return () => window.clearTimeout(t);
       }
@@ -389,8 +389,10 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
         className="pointer-events-none absolute w-[440px] h-[560px] rounded-full blur-[92px]"
         style={{
           background:
-            beat === 8 && ocrStatus === 'done'
+            beat === 8 && ocrStatus === 'done' && !ocrWaitTimedOut
               ? 'radial-gradient(circle, rgba(16,185,129,0.44) 0%, rgba(66,133,244,0.22) 45%, transparent 72%)'
+              : beat === 8 && (ocrStatus === 'empty' || ocrStatus === 'error')
+              ? 'radial-gradient(circle, rgba(245,158,11,0.28) 0%, rgba(113,113,122,0.18) 48%, transparent 74%)'
               : 'radial-gradient(circle, rgba(66,133,244,0.36) 0%, rgba(155,114,203,0.34) 38%, rgba(217,65,38,0.22) 66%, transparent 78%)',
         }}
       />
@@ -465,8 +467,10 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
                   className="absolute -inset-2 rounded-[27px] blur-xl opacity-75"
                   style={{
                     background:
-                      beat === 8 && ocrStatus === 'done'
+                      beat === 8 && ocrStatus === 'done' && !ocrWaitTimedOut
                         ? 'linear-gradient(135deg, rgba(16,185,129,0.75), rgba(66,133,244,0.55), rgba(52,211,153,0.65))'
+                        : beat === 8 && (ocrStatus === 'empty' || ocrStatus === 'error')
+                        ? 'linear-gradient(135deg, rgba(245,158,11,0.62), rgba(148,163,184,0.45), rgba(217,119,6,0.55))'
                         : 'linear-gradient(135deg, rgba(66,133,244,0.82), rgba(155,114,203,0.78), rgba(217,65,38,0.68))',
                   }}
                 />
@@ -477,9 +481,36 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
                 >
                   <defs>
                     <linearGradient id="neon-border-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                      <stop offset="0%" stopColor={beat === 8 && ocrStatus === 'done' ? '#10B981' : '#4285F4'} />
-                      <stop offset="48%" stopColor={beat === 8 && ocrStatus === 'done' ? '#FFFFFF' : '#9B72CB'} />
-                      <stop offset="100%" stopColor={beat === 8 && ocrStatus === 'done' ? '#34D399' : '#D94126'} />
+                      <stop
+                        offset="0%"
+                        stopColor={
+                          beat === 8 && ocrStatus === 'done' && !ocrWaitTimedOut
+                            ? '#10B981'
+                            : beat === 8 && (ocrStatus === 'empty' || ocrStatus === 'error')
+                            ? '#F59E0B'
+                            : '#4285F4'
+                        }
+                      />
+                      <stop
+                        offset="48%"
+                        stopColor={
+                          beat === 8 && ocrStatus === 'done' && !ocrWaitTimedOut
+                            ? '#FFFFFF'
+                            : beat === 8 && (ocrStatus === 'empty' || ocrStatus === 'error')
+                            ? '#FDE68A'
+                            : '#9B72CB'
+                        }
+                      />
+                      <stop
+                        offset="100%"
+                        stopColor={
+                          beat === 8 && ocrStatus === 'done' && !ocrWaitTimedOut
+                            ? '#34D399'
+                            : beat === 8 && (ocrStatus === 'empty' || ocrStatus === 'error')
+                            ? '#D97706'
+                            : '#D94126'
+                        }
+                      />
                     </linearGradient>
                   </defs>
                   <motion.rect
@@ -823,28 +854,38 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
                   transition={{ duration: 0.35 }}
                   className="pointer-events-none absolute inset-0 z-40 overflow-hidden"
                 >
-                  {/* Sweeping multi-spectrum optical reading ribbon */}
-                  <motion.div
-                    aria-hidden="true"
-                    initial={{ top: '-12%' }}
-                    animate={{ top: '108%' }}
-                    transition={{
-                      duration: ocrStatus === 'done' ? 1.15 : 1.9,
-                      repeat: ocrStatus === 'running' ? Infinity : 0,
-                      repeatType: 'reverse',
-                      ease: [0.45, 0, 0.55, 1],
-                    }}
-                    className="absolute inset-x-0 h-[18%]"
-                    style={{
-                      background:
-                        'linear-gradient(180deg, transparent 0%, rgba(217,65,38,0.12) 38%, rgba(16,185,129,0.22) 52%, rgba(56,189,248,0.12) 70%, transparent 100%)',
-                    }}
-                  >
-                    <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-[2px] gemini-beam opacity-95" />
-                  </motion.div>
+                  {/* Optical reading ribbon ONLY while actively running or when real text was confirmed */}
+                  {(ocrStatus === 'running' || (ocrStatus === 'done' && visibleBlocks.length > 0 && !ocrWaitTimedOut)) && (
+                    <motion.div
+                      aria-hidden="true"
+                      initial={{ top: '-12%' }}
+                      animate={{ top: '108%' }}
+                      transition={{
+                        duration: ocrStatus === 'done' ? 1.15 : 1.9,
+                        repeat: ocrStatus === 'running' ? Infinity : 0,
+                        repeatType: 'reverse',
+                        ease: [0.45, 0, 0.55, 1],
+                      }}
+                      className="absolute inset-x-0 h-[18%]"
+                      style={{
+                        background:
+                          ocrStatus === 'done'
+                            ? 'linear-gradient(180deg, transparent 0%, rgba(16,185,129,0.12) 38%, rgba(16,185,129,0.24) 52%, rgba(56,189,248,0.12) 70%, transparent 100%)'
+                            : 'linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.10) 40%, rgba(148,163,184,0.18) 52%, rgba(56,189,248,0.10) 68%, transparent 100%)',
+                      }}
+                    >
+                      <div
+                        className={`absolute inset-x-0 top-1/2 -translate-y-1/2 h-[2px] opacity-90 ${
+                          ocrStatus === 'done'
+                            ? 'gemini-beam'
+                            : 'bg-gradient-to-r from-transparent via-sky-300/80 to-transparent'
+                        }`}
+                      />
+                    </motion.div>
+                  )}
 
-                  {/* Real detected OCR line highlights lock cleanly word-by-word (or clean skeleton guide lines while pending) */}
-                  {visibleBlocks.length > 0 && !ocrWaitTimedOut
+                  {/* Real detected OCR line highlights lock cleanly when OCR succeeded; neutral shimmer only while actively running */}
+                  {ocrStatus === 'done' && visibleBlocks.length > 0 && !ocrWaitTimedOut
                     ? visibleBlocks.map((b, idx) => {
                         const [ymin, xmin, ymax, xmax] = b.box;
                         return (
@@ -871,7 +912,8 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
                           />
                         );
                       })
-                    : OCR_SKELETON_LINES.map((line, idx) => (
+                    : ocrStatus === 'running' && !ocrWaitTimedOut
+                    ? OCR_SKELETON_LINES.map((line, idx) => (
                         <motion.div
                           key={`sk-${idx}`}
                           style={{
@@ -881,33 +923,38 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
                             height: `${line.h}%`,
                           }}
                           initial={{ opacity: 0, scaleX: 0 }}
-                          animate={{ opacity: [0.15, 0.55, 0.15], scaleX: [0.6, 1, 0.85] }}
+                          animate={{ opacity: [0.1, 0.34, 0.1], scaleX: [0.68, 1, 0.88] }}
                           transition={{
-                            duration: 1.45,
-                            delay: idx * 0.09,
+                            duration: 1.5,
+                            delay: idx * 0.08,
                             repeat: Infinity,
                             ease: 'easeInOut',
                           }}
-                          className="absolute origin-left rounded-[3px] bg-gradient-to-r from-[#D94126]/28 via-[#10B981]/24 to-[#38BDF8]/22"
+                          className="absolute origin-left rounded-[3px] bg-gradient-to-r from-sky-400/20 via-slate-200/25 to-sky-400/15"
+                        />
+                      ))
+                    : null}
+
+                  {/* Left-margin optical index ticks ONLY when actively reading or real blocks were found */}
+                  {(ocrStatus === 'running' || (ocrStatus === 'done' && visibleBlocks.length > 0)) && !ocrWaitTimedOut && (
+                    <div className="absolute left-2 inset-y-6 flex flex-col justify-between opacity-55">
+                      {Array.from({ length: 12 }).map((_, i) => (
+                        <motion.span
+                          key={i}
+                          initial={{ scaleX: 0.4, opacity: 0.3 }}
+                          animate={{ scaleX: [0.4, 1, 0.4], opacity: [0.3, 0.95, 0.3] }}
+                          transition={{
+                            duration: 1.1,
+                            delay: i * 0.08,
+                            repeat: ocrStatus === 'running' ? Infinity : 0,
+                          }}
+                          className={`block w-1.5 h-[1.5px] rounded-full ${
+                            ocrStatus === 'done' ? 'bg-[#10B981]' : 'bg-sky-300/80'
+                          }`}
                         />
                       ))}
-
-                  {/* Subtle left-margin optical reading index ticks */}
-                  <div className="absolute left-2 inset-y-6 flex flex-col justify-between opacity-55">
-                    {Array.from({ length: 12 }).map((_, i) => (
-                      <motion.span
-                        key={i}
-                        initial={{ scaleX: 0.4, opacity: 0.3 }}
-                        animate={{ scaleX: [0.4, 1, 0.4], opacity: [0.3, 0.95, 0.3] }}
-                        transition={{
-                          duration: 1.1,
-                          delay: i * 0.08,
-                          repeat: ocrStatus === 'running' ? Infinity : 0,
-                        }}
-                        className="block w-1.5 h-[1.5px] rounded-full bg-[#10B981]"
-                      />
-                    ))}
-                  </div>
+                    </div>
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>
@@ -926,15 +973,17 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
       >
         <AnimatePresence mode="wait">
           <motion.div
-            key={isWaitingForRender ? 'wait-render' : beat}
+            key={isWaitingForRender ? 'wait-render' : beat === 8 ? `8-${ocrStatus}-${ocrWaitTimedOut}` : beat}
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -6 }}
             transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
             className="inline-flex items-center gap-2 text-xs font-medium text-white/92 tracking-tight"
           >
-            {beat === 8 && ocrStatus === 'done' ? (
+            {beat === 8 && ocrStatus === 'done' && !ocrWaitTimedOut ? (
               <Check className="w-3.5 h-3.5 text-[#10B981]" />
+            ) : beat === 8 && (ocrStatus === 'empty' || ocrStatus === 'error') ? (
+              <AlertCircle className="w-3.5 h-3.5 text-[#FBBF24]" />
             ) : beat === 1 || beat === 5 ? (
               <GeminiSparkle id="reveal-pill-sp" className="w-3.5 h-3.5 animate-sparkle-breathe" />
             ) : (
@@ -943,8 +992,18 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
             <span>
               {isWaitingForRender
                 ? 'Finalisation du rendu…'
-                : beat === 8 && ocrStatus === 'done'
-                ? 'Texte détecté'
+                : beat === 8 && ocrStatus === 'done' && !ocrWaitTimedOut
+                ? visibleBlocks.length > 0
+                  ? `Texte détecté (${visibleBlocks.length} zones)`
+                  : 'Texte extrait'
+                : beat === 8 && ocrStatus === 'empty'
+                ? 'Aucun texte détecté'
+                : beat === 8 && ocrStatus === 'error'
+                ? 'Texte non lu — réessayable'
+                : beat === 8 && ocrWaitTimedOut
+                ? 'Analyse toujours en cours…'
+                : beat === 8 && ocrStatus === 'running'
+                ? 'Lecture du texte…'
                 : activeMeta.label}
             </span>
           </motion.div>

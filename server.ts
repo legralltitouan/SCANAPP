@@ -8,6 +8,21 @@ import { createServer as createViteServer } from 'vite';
 import { cosineSimilarity, normalizeCategoryTag, stripBoldMarkers } from './src/utils/scannerMath.js';
 import { buildGmailDraftOpenUrl, buildRawMimeEmail } from './src/utils/gmailMime.js';
 import { filterValidGeminiModels, normalizeModelId, pickBestAvailableModel, scoreGeminiModel } from './src/utils/aiSettings.js';
+import {
+  buildModelCascadeCandidates,
+  classifyGeminiError,
+  extractJsonObject,
+  formatCascadeExhaustedMessage,
+  getSafeThinkingLevel,
+  ModelCooldownTracker,
+  type AiTaskKind,
+  type GeminiErrorKind,
+} from './src/utils/aiCascade.js';
+import {
+  assessOcrCoverage,
+  pickRicherOcrResult,
+  sanitizeOcrBlocks,
+} from './src/utils/ocrCoverage.js';
 import { FOLIOSCAN_DRIVE_FOLDER_NAME, FOLIOSCAN_SYNC_FILENAME } from './src/utils/driveSync.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,6 +37,43 @@ const ai = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
+const serverCooldowns = new ModelCooldownTracker();
+const liveModelsCache = new Map<string, { models: string[]; fetchedAt: number }>();
+const LIVE_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function serverScopeKey(userKey: string): string {
+  return userKey ? `user:${userKey.slice(-10)}` : 'server';
+}
+
+function getCachedLiveModels(scope: string): string[] {
+  const entry = liveModelsCache.get(scope);
+  if (!entry) return [];
+  if (Date.now() - entry.fetchedAt > LIVE_MODELS_CACHE_TTL_MS) {
+    liveModelsCache.delete(scope);
+    return [];
+  }
+  return entry.models;
+}
+
+class CascadeExhaustedError extends Error {
+  readonly kind: GeminiErrorKind;
+  readonly status: number;
+  readonly hasPersonalKey: boolean;
+  constructor(kind: GeminiErrorKind, message: string, hasPersonalKey: boolean) {
+    super(message);
+    this.kind = kind;
+    this.hasPersonalKey = hasPersonalKey;
+    this.status =
+      kind === 'quota'
+        ? 429
+        : kind === 'auth'
+          ? 400
+          : kind === 'overload' || kind === 'timeout'
+            ? 503
+            : 500;
+  }
+}
+
 function getUserGeminiKey(req: Request): string {
   const raw = req.headers['x-user-gemini-key'];
   return typeof raw === 'string' && raw.trim().length > 10 ? raw.trim() : '';
@@ -30,12 +82,19 @@ function getUserGeminiKey(req: Request): string {
 function getAiClientAndModel(
   req: Request,
   defaultModel: string
-): { client: GoogleGenAI; model: string; hasKey: boolean } {
+): {
+  client: GoogleGenAI;
+  model: string;
+  mode: 'auto' | 'manual';
+  hasKey: boolean;
+  hasPersonalKey: boolean;
+  scope: string;
+} {
   const userKey = getUserGeminiKey(req);
   const rawModel = req.headers['x-user-gemini-model'];
   const requestedModel = typeof rawModel === 'string' ? normalizeModelId(rawModel) : '';
-  const model =
-    requestedModel && scoreGeminiModel(requestedModel) >= 0 ? requestedModel : defaultModel;
+  const isManual = Boolean(requestedModel && scoreGeminiModel(requestedModel) >= 0);
+  const model = isManual ? requestedModel : defaultModel;
   const effectiveKey = userKey || apiKey;
   const client = userKey
     ? new GoogleGenAI({
@@ -43,52 +102,121 @@ function getAiClientAndModel(
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       })
     : ai;
-  return { client, model, hasKey: Boolean(effectiveKey) };
+  return {
+    client,
+    model,
+    mode: isManual ? 'manual' : 'auto',
+    hasKey: Boolean(effectiveKey),
+    hasPersonalKey: Boolean(userKey),
+    scope: serverScopeKey(userKey),
+  };
 }
 
-const SERVER_CASCADE_FALLBACK_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-3.5-flash-lite',
-  'gemini-flash-latest',
-];
+function withSafeThinkingConfig(
+  baseConfig: Record<string, unknown> | undefined,
+  modelId: string,
+  desired?: 'minimal' | 'low' | 'medium' | 'high'
+): Record<string, unknown> | undefined {
+  const safeLevel = getSafeThinkingLevel(modelId, desired);
+  const next: Record<string, unknown> = { ...(baseConfig ?? {}) };
+  if (safeLevel) {
+    next.thinking_level = safeLevel;
+  } else {
+    delete next.thinking_level;
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
 
-async function callAiInteractionWithFallback<T = any>(
-  client: GoogleGenAI,
-  primaryModel: string,
-  createParams: any,
-  timeoutMs = 45000
-): Promise<T> {
-  const modelsToTry = [
+async function callAiInteractionWithFallback<T = any>(options: {
+  client: GoogleGenAI;
+  scope: string;
+  task: AiTaskKind;
+  primaryModel: string;
+  mode: 'auto' | 'manual';
+  hasPersonalKey: boolean;
+  createParams: Record<string, any>;
+  desiredThinking?: 'minimal' | 'low' | 'medium' | 'high';
+  requireJson?: boolean;
+  timeoutMs?: number;
+}): Promise<{ interaction: T; model: string; parsedJson?: Record<string, any> }> {
+  const {
+    client,
+    scope,
+    task,
     primaryModel,
-    ...SERVER_CASCADE_FALLBACK_MODELS.filter((m) => m !== primaryModel),
-  ];
-  let lastErr: unknown;
-  for (const m of modelsToTry) {
+    mode,
+    hasPersonalKey,
+    createParams,
+    desiredThinking,
+    requireJson = false,
+    timeoutMs = 45_000,
+  } = options;
+
+  const candidates = buildModelCascadeCandidates({
+    task,
+    preferredModel: mode === 'manual' ? primaryModel : undefined,
+    mode,
+    liveModels: getCachedLiveModels(scope),
+    cooldownMap: serverCooldowns.getActiveCooldowns(scope),
+  });
+
+  let lastKind: GeminiErrorKind = 'other';
+  let lastMessage = 'Erreur IA temporaire.';
+
+  for (const m of candidates) {
     try {
-      return (await withTimeout(
-        client.interactions.create({
-          ...createParams,
-          model: m,
-        }),
+      const generationConfig = withSafeThinkingConfig(
+        createParams.generation_config as Record<string, unknown> | undefined,
+        m,
+        desiredThinking
+      );
+      const payload: Record<string, any> = {
+        ...createParams,
+        model: m,
+      };
+      if (generationConfig) {
+        payload.generation_config = generationConfig;
+      } else {
+        delete payload.generation_config;
+      }
+
+      const interaction = (await withTimeout(
+        client.interactions.create(payload as any),
         timeoutMs
-      )) as T;
+      )) as unknown as T & { output_text?: string };
+
+      if (requireJson) {
+        const jsonText = extractJsonObject(interaction.output_text || '');
+        const parsedJson = JSON.parse(jsonText) as Record<string, any>;
+        serverCooldowns.clear(scope, m);
+        return { interaction, model: m, parsedJson };
+      }
+
+      serverCooldowns.clear(scope, m);
+      return { interaction, model: m };
     } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const lower = msg.toLowerCase();
-      if (
-        lower.includes('not found') ||
-        lower.includes('not supported') ||
-        lower.includes('404') ||
-        lower.includes('unsupported')
-      ) {
+      const classified = classifyGeminiError(err);
+      lastKind = classified.kind;
+      lastMessage = classified.message;
+      if (classified.cooldownMs > 0) {
+        serverCooldowns.markCooldown(scope, m, classified.cooldownMs);
+      }
+      if (classified.retryable) {
         continue;
       }
-      throw err;
+      throw new CascadeExhaustedError(
+        lastKind,
+        formatCascadeExhaustedMessage(lastKind, lastMessage, hasPersonalKey),
+        hasPersonalKey
+      );
     }
   }
-  throw lastErr;
+
+  throw new CascadeExhaustedError(
+    lastKind,
+    formatCascadeExhaustedMessage(lastKind, lastMessage, hasPersonalKey),
+    hasPersonalKey
+  );
 }
 
 
@@ -128,10 +256,6 @@ const ALLOWED_DOC_MIMES = new Set([
 ]);
 
 function formatGeminiError(err: unknown, hasKey = Boolean(process.env.GEMINI_API_KEY)): { status: number; message: string; code: string } {
-  const raw = err instanceof Error ? err.message : String(err);
-  const statusMatch = raw.match(/\b(400|401|403|404|429|500|503)\b/);
-  const status = statusMatch ? Number(statusMatch[1]) : 500;
-
   if (!hasKey) {
     return {
       status: 503,
@@ -139,27 +263,44 @@ function formatGeminiError(err: unknown, hasKey = Boolean(process.env.GEMINI_API
       message: 'Clé API non configurée. Ajoutez votre clé Gemini dans votre profil.',
     };
   }
-  if (raw.includes('API_KEY_INVALID') || status === 401) {
+  if (err instanceof CascadeExhaustedError) {
+    const code =
+      err.kind === 'quota'
+        ? 'RESOURCE_EXHAUSTED'
+        : err.kind === 'auth'
+          ? 'API_KEY_INVALID'
+          : err.kind === 'overload'
+            ? 'MODEL_OVERLOADED'
+            : err.kind === 'timeout'
+              ? 'TIMEOUT'
+              : 'UPSTREAM_ERROR';
+    return { status: err.status, code, message: err.message };
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  const classified = classifyGeminiError(err);
+  if (classified.kind === 'auth') {
     return {
       status: 400,
       code: 'API_KEY_INVALID',
       message: 'Clé API invalide. Vérifiez vos réglages.',
     };
   }
-  if (status === 403 || raw.includes('PERMISSION_DENIED')) {
-    return {
-      status: 403,
-      code: 'PERMISSION_DENIED',
-      message: 'Accès refusé par le service d’analyse.',
-    };
-  }
-  if (status === 429 || raw.includes('RESOURCE_EXHAUSTED')) {
+  if (classified.kind === 'quota') {
     return {
       status: 429,
       code: 'RESOURCE_EXHAUSTED',
-      message: 'Limite temporaire atteinte. Réessayez dans quelques secondes.',
+      message: 'Quota temporairement atteint sur les modèles Gemini disponibles. Réessayez dans une minute.',
     };
   }
+  if (classified.kind === 'overload' || classified.kind === 'timeout') {
+    return {
+      status: 503,
+      code: classified.kind === 'timeout' ? 'TIMEOUT' : 'MODEL_OVERLOADED',
+      message: 'Les modèles IA sont momentanément surchargés. Réessayez dans quelques instants.',
+    };
+  }
+  const statusMatch = raw.match(/\b(400|401|403|404|429|500|503)\b/);
+  const status = statusMatch ? Number(statusMatch[1]) : 500;
   return {
     status: status >= 400 && status < 600 ? status : 500,
     code: 'UPSTREAM_ERROR',
@@ -255,6 +396,12 @@ async function startServer() {
       }
 
       const models = filterValidGeminiModels(data.models || []);
+      if (models.length > 0) {
+        liveModelsCache.set(serverScopeKey(userKey), {
+          models: models.map((m) => m.id),
+          fetchedAt: Date.now(),
+        });
+      }
       const bestModel = pickBestAvailableModel(models);
       res.json({ models, bestModel, source });
     } catch (err) {
@@ -267,13 +414,14 @@ async function startServer() {
     }
   });
 
-  // 1. Layout-aware OCR + metadata extraction on rectified flatbed scan
+  // 1. Layout-aware OCR + metadata extraction on rectified flatbed scan (with coverage self-check & recovery pass)
   app.post('/api/ai/ocr-layout', async (req: Request, res: Response) => {
     const {
       imageBase64,
       mimeType = 'image/jpeg',
       existingCategories = [],
       galleryContext = [],
+      focusRegionOnly = false,
     } = req.body ?? {};
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       res.status(400).json({ error: 'Image manquante pour l’OCR.' });
@@ -281,12 +429,12 @@ async function startServer() {
     }
     const allowedImageMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
     const safeMime = allowedImageMimes.has(mimeType) ? mimeType : 'image/jpeg';
-    const knownTags = Array.isArray(existingCategories)
+    const knownTags = !focusRegionOnly && Array.isArray(existingCategories)
       ? existingCategories
           .filter((c): c is string => typeof c === 'string' && c.trim().length > 0 && c !== 'Tous' && c !== 'Autre')
           .slice(0, 25)
       : [];
-    const peerOthers = Array.isArray(galleryContext)
+    const peerOthers = !focusRegionOnly && Array.isArray(galleryContext)
       ? galleryContext
           .filter(
             (d: { id?: unknown; title?: unknown; category?: unknown; summary?: unknown }) =>
@@ -299,156 +447,190 @@ async function startServer() {
             summary: String(d.summary || '').slice(0, 120),
           }))
       : [];
-    const categoryHint = [
-      knownTags.length > 0
-        ? `Catégories déjà existantes dans la galerie : ${knownTags.join(', ')}. Si ce document appartient clairement à l'une d'elles, réutilise EXACTEMENT son nom.`
-        : `Aucune catégorie créée pour l'instant.`,
-      peerOthers.length > 0
-        ? `Documents non classés ("Autre") actuellement dans la galerie : ${JSON.stringify(peerOthers)}. Si ce nouveau document forme un groupe cohérent (même domaine/type) avec un ou plusieurs de ces documents "Autre", invente un tag français court (1 à 2 mots, au pluriel si naturel) adapté à ce groupe, mets ce tag dans "category" ET liste leurs "id" dans "promotedDocIds".`
-        : `S'il n'y a aucun autre document similaire dans la galerie pour le moment, n'invente PAS de catégorie isolée : réponds exactement "Autre".`,
-      `Sinon, réponds exactement "Autre".`,
-    ].join(' ');
-    const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
+    const categoryHint = focusRegionOnly
+      ? `Réponds exactement "Autre".`
+      : [
+          knownTags.length > 0
+            ? `Catégories déjà existantes dans la galerie : ${knownTags.join(', ')}. Si ce document appartient clairement à l'une d'elles, réutilise EXACTEMENT son nom.`
+            : `Aucune catégorie créée pour l'instant.`,
+          peerOthers.length > 0
+            ? `Documents non classés ("Autre") actuellement dans la galerie : ${JSON.stringify(peerOthers)}. Si ce nouveau document forme un groupe cohérent (même domaine/type) avec un ou plusieurs de ces documents "Autre", invente un tag français court (1 à 2 mots, au pluriel si naturel) adapté à ce groupe, mets ce tag dans "category" ET liste leurs "id" dans "promotedDocIds".`
+            : `S'il n'y a aucun autre document similaire dans la galerie pour le moment, n'invente PAS de catégorie isolée : réponds exactement "Autre".`,
+          `Sinon, réponds exactement "Autre".`,
+        ].join(' ');
+    const { client: activeAi, model, mode, hasKey, hasPersonalKey, scope } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
+
+    const ocrSchema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        category: { type: 'string' },
+        promotedDocIds: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        language: { type: 'string' },
+        summary: { type: 'string' },
+        ocrText: { type: 'string' },
+        blocks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              text: { type: 'string' },
+              box: {
+                type: 'array',
+                items: { type: 'number' },
+              },
+              bold: { type: 'boolean' },
+              italic: { type: 'boolean' },
+              underline: { type: 'boolean' },
+              fontStyle: {
+                type: 'string',
+                enum: ['sans', 'serif', 'mono'],
+              },
+              weight: {
+                type: 'string',
+                enum: ['normal', 'medium', 'semibold', 'bold'],
+              },
+              align: {
+                type: 'string',
+                enum: ['left', 'center', 'right'],
+              },
+              angleDeg: { type: 'number' },
+            },
+            required: ['text', 'box'],
+          },
+        },
+        keyFields: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string' },
+              value: { type: 'string' },
+            },
+            required: ['label', 'value'],
+          },
+        },
+        actionItems: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+      },
+      required: ['title', 'category', 'language', 'summary', 'ocrText', 'blocks', 'keyFields', 'actionItems', 'tags'],
+    };
+
+    const buildOcrCreateParams = (recoveryHint?: string) => ({
+      system_instruction:
+        'Tu es un moteur OCR géométrique et typographique EXHAUSTIF haute précision. RÈGLE ABSOLUE : ne saute AUCUNE ligne de texte visible, même petite, inclinée, pâle, en bas de page, dans une marge, un en-tête, un badge, un tampon, un logo, un tableau ou partiellement masquée (lis tout ce qui est visible sans inventer). Chaque ligne visuelle visible doit avoir son propre bloc dans "blocks" ET apparaître dans "ocrText" (correspondance 1 pour 1). Les coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 doivent épouser AU PIXEL PRÈS la hauteur et la largeur exactes des lettres imprimées. Si certains mots d’une ligne sont en gras, entoure UNIQUEMENT ces mots avec **...** dans text. N’invente jamais de mot absent de l’image.',
+      input: [
+        {
+          type: 'image',
+          mime_type: safeMime,
+          data: imageBase64,
+        },
+        {
+          type: 'text',
+          text: [
+            focusRegionOnly
+              ? 'Cette image est un zoom sur une zone précise d’un document. Extrais ABSOLUMENT TOUTES les lignes lisibles présentes dans cette zone (y compris les petits textes, signatures légendées, badges, pieds de page et lignes partielles) avec leurs boîtes [ymin,xmin,ymax,xmax] précises sur 0..1000.'
+              : 'Analyse intégralement ce document scanné du haut jusqu’en bas et de gauche à droite sans oublier aucune ligne.',
+            recoveryHint || '',
+            `Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper, ou []), language (ex: Français, Anglais), summary (résumé clair en 2 phrases max), ocrText (TOUT le texte visible ligne par ligne, dans l’ordre de lecture), blocks (liste EXHAUSTIVE ordonnée de CHAQUE ligne lisible visible — même nombre de lignes que ocrText ! — avec text fidèle dans la langue d’origine — mots partiellement en gras entourés de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux majuscules/jambages et au premier/dernier caractère entre 0 et 1000, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+        },
+      ],
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: ocrSchema,
+      },
+      store: false,
+    });
+
+    const parseOcrPayload = (parsed: Record<string, any>) => {
+      const blocks = sanitizeOcrBlocks(Array.isArray(parsed.blocks) ? parsed.blocks : []);
+      const extractedText = stripBoldMarkers(
+        typeof parsed.ocrText === 'string' && parsed.ocrText.trim()
+          ? parsed.ocrText
+          : blocks.map((b) => b.text).join('\n')
+      );
+      return {
+        parsed,
+        blocks,
+        ocrText: extractedText,
+      };
+    };
 
     try {
-      const interaction = await callAiInteractionWithFallback<any>(
-        activeAi,
-        model,
-        {
-          generation_config: { thinking_level: 'low' },
-          system_instruction:
-            'Tu es un moteur OCR géométrique et typographique haute précision. Extrais chaque ligne de texte visible avec des coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 qui épousent AU PIXEL PRÈS la hauteur et la largeur exactes des lettres imprimées (aucune marge vide autour), sa typographie fidèle (sans/serif/mono, graisse, italique, souligné), son inclinaison exacte, ainsi que les métadonnées documentaires en français. Si une ligne contient certains mots en gras mélangés à des mots normaux, entoure UNIQUEMENT ces mots en gras avec **...** dans text.',
-          input: [
-            {
-              type: 'image',
-              mime_type: safeMime,
-              data: imageBase64,
-            },
-            {
-              type: 'text',
-              text: `Analyse ce document scanné avec une grande précision de lecture. Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper avec celui-ci dans cette nouvelle catégorie, ou []), language (ex: Français, Anglais), summary (résumé clair en 2 phrases max), ocrText (tout le texte fidèle ligne par ligne), blocks (liste ordonnée de chaque ligne lisible avec text fidèle dans la langue d’origine — si seuls certains mots de la ligne sont visuellement en gras, entoure ces mots de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux majuscules/jambages et au premier/dernier caractère SANS marge blanche ni chevauchement entre 0 et 1000, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
-            },
-          ],
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                title: { type: 'string' },
-                category: { type: 'string' },
-                promotedDocIds: {
-                  type: 'array',
-                  items: { type: 'string' },
-                },
-                language: { type: 'string' },
-                summary: { type: 'string' },
-                ocrText: { type: 'string' },
-                blocks: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      text: { type: 'string' },
-                      box: {
-                        type: 'array',
-                        items: { type: 'number' },
-                      },
-                      bold: { type: 'boolean' },
-                      italic: { type: 'boolean' },
-                      underline: { type: 'boolean' },
-                      fontStyle: {
-                        type: 'string',
-                        enum: ['sans', 'serif', 'mono'],
-                      },
-                      weight: {
-                        type: 'string',
-                        enum: ['normal', 'medium', 'semibold', 'bold'],
-                      },
-                      align: {
-                        type: 'string',
-                        enum: ['left', 'center', 'right'],
-                      },
-                      angleDeg: { type: 'number' },
-                    },
-                    required: ['text', 'box'],
-                  },
-                },
-                keyFields: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      label: { type: 'string' },
-                      value: { type: 'string' },
-                    },
-                    required: ['label', 'value'],
-                  },
-                },
-                actionItems: {
-                  type: 'array',
-                  items: { type: 'string' },
-                },
-                tags: {
-                  type: 'array',
-                  items: { type: 'string' },
-                },
-              },
-              required: ['title', 'category', 'language', 'summary', 'ocrText', 'blocks', 'keyFields', 'actionItems', 'tags'],
-            },
-          },
-          store: false,
-        },
-        55_000
-      );
+      const firstCall = await callAiInteractionWithFallback<any>({
+        client: activeAi,
+        scope,
+        task: 'ocr',
+        primaryModel: model,
+        mode,
+        hasPersonalKey,
+        desiredThinking: 'low',
+        requireJson: true,
+        timeoutMs: 32_000,
+        createParams: buildOcrCreateParams(),
+      });
 
-      const rawJson = interaction.output_text?.trim() || '{}';
-      const parsed = JSON.parse(rawJson);
-      const rawBlocks = Array.isArray(parsed.blocks) ? parsed.blocks : [];
-      const blocks = rawBlocks
-        .map((b: {
-          text?: unknown;
-          box?: unknown;
-          bold?: unknown;
-          italic?: unknown;
-          underline?: unknown;
-          fontStyle?: unknown;
-          weight?: unknown;
-          align?: unknown;
-          angleDeg?: unknown;
-        }) => {
-          const box = normalizeBox(b.box);
-          const rawText = typeof b.text === 'string' ? b.text.trim() : '';
-          const cleanText = stripBoldMarkers(rawText);
-          if (!box || !cleanText) return null;
-          const align = b.align === 'center' || b.align === 'right' ? b.align : 'left';
-          const fontStyle = b.fontStyle === 'serif' || b.fontStyle === 'mono' ? b.fontStyle : 'sans';
-          const weight =
-            b.weight === 'bold' || b.weight === 'semibold' || b.weight === 'medium'
-              ? b.weight
-              : b.bold
-              ? 'bold'
-              : 'normal';
-          const angleRaw = Number(b.angleDeg);
-          const angleDeg =
-            Number.isFinite(angleRaw) && Math.abs(angleRaw) >= 1.2
-              ? Math.max(-45, Math.min(45, Math.round(angleRaw * 10) / 10))
-              : 0;
-          return {
-            text: cleanText,
-            ...(rawText !== cleanText ? { formattedText: rawText } : {}),
-            box,
-            bold: Boolean(b.bold || weight === 'bold'),
-            italic: Boolean(b.italic),
-            underline: Boolean(b.underline),
-            fontStyle,
-            weight,
-            align,
-            angleDeg,
-          };
-        })
-        .filter(Boolean);
+      let usedModel = firstCall.model;
+      let best = parseOcrPayload(firstCall.parsedJson ?? {});
+      const firstCoverage = assessOcrCoverage(best.blocks, best.ocrText);
 
+      // Automatic second-pass recovery when blocks clearly missed lines from ocrText (e.g. partial lite-model JSON)
+      if (!focusRegionOnly && firstCoverage.shouldRetryStronger && mode === 'auto') {
+        const allCandidates = buildModelCascadeCandidates({
+          task: 'ocr',
+          mode: 'auto',
+          liveModels: getCachedLiveModels(scope),
+          cooldownMap: serverCooldowns.getActiveCooldowns(scope),
+        });
+        const altModel = allCandidates.find((m) => m !== firstCall.model) || firstCall.model;
+        if (altModel) {
+          try {
+            const recoveryHint =
+              firstCoverage.reason === 'missing_blocks'
+                ? `ATTENTION : une passe précédente a extrait ${firstCoverage.ocrWordCount} mots dans ocrText mais 0 bloc localisé. Tu DOIS remplir le tableau "blocks" avec CHAQUE ligne et ses coordonnées [ymin,xmin,ymax,xmax] précises.`
+                : firstCoverage.reason === 'empty'
+                ? `ATTENTION : vérifie très attentivement l’image (texte pâle, petit, incliné, manuscrit, tableau ou en bord de page) et extrais toute ligne réellement lisible.`
+                : `ATTENTION : une passe précédente n’a localisé que ${firstCoverage.blockCount} blocs (${Math.round(firstCoverage.coverageRatio * 100)}% du texte). Parcours chaque paragraphe, marge, tableau, badge et pied de page du haut jusqu’en bas pour ne manquer AUCUNE ligne.`;
+            const retryCall = await callAiInteractionWithFallback<any>({
+              client: activeAi,
+              scope,
+              task: 'ocr',
+              primaryModel: altModel,
+              mode: 'manual',
+              hasPersonalKey,
+              desiredThinking: 'low',
+              requireJson: true,
+              timeoutMs: 32_000,
+              createParams: buildOcrCreateParams(recoveryHint),
+            });
+            const second = parseOcrPayload(retryCall.parsedJson ?? {});
+            const merged = pickRicherOcrResult(best, second);
+            if (merged !== best) {
+              best = merged;
+              usedModel = retryCall.model;
+            }
+          } catch {
+            // Keep first pass result if recovery pass fails
+          }
+        }
+      }
+
+      const parsed = best.parsed ?? {};
+      const blocks = best.blocks;
+      const extractedText = best.ocrText;
       const cleanCategory = normalizeCategoryTag(parsed.category);
       const validPeerIds = new Set(peerOthers.map((p: { id: string }) => p.id));
       const promotedDocIds = Array.isArray(parsed.promotedDocIds)
@@ -462,15 +644,13 @@ async function startServer() {
           promotedDocIds,
           language: typeof parsed.language === 'string' ? parsed.language : 'Français',
           summary: typeof parsed.summary === 'string' ? parsed.summary : '',
-          ocrText: stripBoldMarkers(
-            typeof parsed.ocrText === 'string' ? parsed.ocrText : blocks.map((b: { text: string }) => b.text).join('\n')
-          ),
+          ocrText: extractedText,
           blocks,
           keyFields: Array.isArray(parsed.keyFields) ? parsed.keyFields.slice(0, 6) : [],
           actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems.slice(0, 5) : [],
           tags: Array.isArray(parsed.tags) ? parsed.tags.slice(0, 5) : [],
         },
-        model,
+        model: usedModel,
       });
     } catch (err) {
       const formatted = formatGeminiError(err, hasKey);
@@ -537,13 +717,19 @@ async function startServer() {
         }
       );
 
-    const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
+    const { client: activeAi, model, mode, hasKey, hasPersonalKey, scope } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
     try {
-      const interaction = await callAiInteractionWithFallback<any>(
-        activeAi,
-        model,
-        {
-          generation_config: { thinking_level: 'minimal' },
+      const { model: usedModel, parsedJson } = await callAiInteractionWithFallback<any>({
+        client: activeAi,
+        scope,
+        task: 'translate',
+        primaryModel: model,
+        mode,
+        hasPersonalKey,
+        desiredThinking: 'minimal',
+        requireJson: true,
+        timeoutMs: 40_000,
+        createParams: {
           system_instruction: `Tu es un traducteur éditorial de précision. Traduis chaque élément vers "${String(targetLanguage).slice(0, 40)}" en gardant une longueur compacte qui tient visuellement à la place du texte d’origine. Conserve exactement les nombres, devises, dates, noms propres et sigles. IMPORTANT POUR LE GRAS : si un élément contient des mots entourés de **...** dans son texte source, entoure EXACTEMENT les mots ou expressions correspondants en gras dans la traduction avec **...** (ex: "**Date :** 14 Oct" -> "**Date:** Oct 14", "Check **only** one box" -> "Cochez **une seule** case"). Si le champ bold est false et qu'aucun ** n'apparaît mais qu'un libellé court avant ':' ou mot mis en valeur est clairement en gras, tu peux préserver ce style avec **...** sinon n'ajoute pas d'astérisques superflus. Retourne exactement le même nombre d’éléments dans le même ordre.`,
           input: JSON.stringify(
             safeBlocks.map((b) => ({
@@ -575,10 +761,9 @@ async function startServer() {
           },
           store: false,
         },
-        45_000
-      );
+      });
 
-      const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+      const parsed = parsedJson ?? {};
       const items = Array.isArray(parsed.items) ? parsed.items : [];
       const translatedByIndex = new Map<number, string>();
       for (const item of items) {
@@ -608,7 +793,7 @@ async function startServer() {
         translatedBlocks,
         translatedText: translatedBlocks.map((b) => b.text).join('\n'),
         targetLanguage,
-        model,
+        model: usedModel,
       });
     } catch (err) {
       const formatted = formatGeminiError(err, hasKey);
@@ -661,12 +846,18 @@ async function startServer() {
         : `S'il est seul de son type, réponds exactement "Autre" sans créer de catégorie isolée.`,
     ].join(' ');
 
-    const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-helium');
+    const { client: activeAi, model, mode, hasKey, hasPersonalKey, scope } = getAiClientAndModel(req, 'gemini-helium');
     try {
-      const interaction = await callAiInteractionWithFallback<any>(
-        activeAi,
-        model,
-        {
+      const { model: usedModel, parsedJson } = await callAiInteractionWithFallback<any>({
+        client: activeAi,
+        scope,
+        task: 'analysis',
+        primaryModel: model,
+        mode,
+        hasPersonalKey,
+        requireJson: true,
+        timeoutMs: 45_000,
+        createParams: {
           system_instruction:
             'Tu es un analyste documentaire rigoureux. Extrais les informations clés en français sans inventer de données.',
           input: [
@@ -719,10 +910,10 @@ async function startServer() {
           },
         },
         store: false,
+        },
       });
 
-      const rawJson = interaction.output_text?.trim() || '{}';
-      const parsed = JSON.parse(rawJson);
+      const parsed = parsedJson ?? {};
       const validPeerIds = new Set(peerOthers.map((p: { id: string }) => p.id));
       const promotedDocIds = Array.isArray(parsed.promotedDocIds)
         ? parsed.promotedDocIds.filter((id: unknown): id is string => typeof id === 'string' && validPeerIds.has(id))
@@ -733,7 +924,7 @@ async function startServer() {
           category: normalizeCategoryTag(parsed.category),
           promotedDocIds,
         },
-        model,
+        model: usedModel,
       });
     } catch (err) {
       const formatted = formatGeminiError(err, hasKey);
@@ -774,13 +965,19 @@ async function startServer() {
       return;
     }
 
-    const { client: activeAi, model } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
+    const { client: activeAi, model, mode, hasPersonalKey, scope } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
     try {
-      const interaction = await callAiInteractionWithFallback<any>(
-        activeAi,
-        model,
-        {
-          generation_config: { thinking_level: 'low' },
+      const { parsedJson } = await callAiInteractionWithFallback<any>({
+        client: activeAi,
+        scope,
+        task: 'recluster',
+        primaryModel: model,
+        mode,
+        hasPersonalKey,
+        desiredThinking: 'low',
+        requireJson: true,
+        timeoutMs: 22_000,
+        createParams: {
           system_instruction:
             'Tu organises dynamiquement une bibliothèque de documents. Tu ne crées une nouvelle catégorie (tag français court de 1 à 2 mots) QUE lorsqu’au moins 2 documents partagent clairement le même thème/type, ou tu classes un document isolé dans une catégorie déjà existante si elle correspond vraiment. Un document vraiment unique reste dans "Autre" (ne pas le retourner).',
           input: JSON.stringify({
@@ -813,10 +1010,9 @@ async function startServer() {
           },
           store: false,
         },
-        20_000
-      );
+      });
 
-      const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+      const parsed = parsedJson ?? {};
       const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
       const validIds = new Set(others.map((o: { id: string }) => o.id));
       const existingSet = new Set(existingTags);
@@ -1389,42 +1585,65 @@ async function startServer() {
       }
 
       let stream: any;
-      const chatModelsToTry = [
-        model,
-        ...SERVER_CASCADE_FALLBACK_MODELS.filter((m) => m !== model),
-      ];
-      let lastChatErr: unknown;
+      let usedModel = model;
+      const chatScope = serverScopeKey(getUserGeminiKey(req));
+      const chatHasPersonalKey = Boolean(getUserGeminiKey(req));
+      const chatRawModel = req.headers['x-user-gemini-model'];
+      const chatRequestedModel = typeof chatRawModel === 'string' ? normalizeModelId(chatRawModel) : '';
+      const chatMode: 'auto' | 'manual' =
+        chatRequestedModel && scoreGeminiModel(chatRequestedModel) >= 0 ? 'manual' : 'auto';
+      const chatModelsToTry = buildModelCascadeCandidates({
+        task: 'chat',
+        preferredModel: chatMode === 'manual' ? chatRequestedModel : undefined,
+        mode: chatMode,
+        liveModels: getCachedLiveModels(chatScope),
+        cooldownMap: serverCooldowns.getActiveCooldowns(chatScope),
+      });
+      let lastChatKind: GeminiErrorKind = 'other';
+      let lastChatMsg = 'Erreur IA temporaire.';
       for (const m of chatModelsToTry) {
         try {
+          const genConfig = withSafeThinkingConfig(undefined, m, 'minimal');
           stream = await withTimeout(
             activeAi.interactions.create({
               model: m,
               system_instruction: sys.join(''),
               input: promptInput,
               tools: CHAT_ACTION_TOOLS,
-              generation_config: { thinking_level: 'minimal' },
+              ...(genConfig ? { generation_config: genConfig } : {}),
               stream: true,
               store: false,
-            }),
+            } as any),
             22_000,
             'Connexion au modèle trop longue'
           );
+          usedModel = m;
+          serverCooldowns.clear(chatScope, m);
           break;
         } catch (err) {
-          lastChatErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (
-            msg.includes('not found') ||
-            msg.includes('404') ||
-            msg.includes('unsupported') ||
-            msg.includes('NOT_FOUND')
-          ) {
+          const classified = classifyGeminiError(err);
+          lastChatKind = classified.kind;
+          lastChatMsg = classified.message;
+          if (classified.cooldownMs > 0) {
+            serverCooldowns.markCooldown(chatScope, m, classified.cooldownMs);
+          }
+          if (classified.retryable) {
             continue;
           }
-          throw err;
+          throw new CascadeExhaustedError(
+            lastChatKind,
+            formatCascadeExhaustedMessage(lastChatKind, lastChatMsg, chatHasPersonalKey),
+            chatHasPersonalKey
+          );
         }
       }
-      if (!stream) throw lastChatErr;
+      if (!stream) {
+        throw new CascadeExhaustedError(
+          lastChatKind,
+          formatCascadeExhaustedMessage(lastChatKind, lastChatMsg, chatHasPersonalKey),
+          chatHasPersonalKey
+        );
+      }
 
       let emittedChars = 0;
       const detectedCalls: Array<{ id?: string; name: string; arguments: Record<string, unknown> }> = [];
@@ -1581,9 +1800,10 @@ async function startServer() {
             name: call.name,
             result: JSON.stringify({ status: 'dispatched', action: call.name, args: call.arguments }),
           }));
+          const followUpGenConfig = withSafeThinkingConfig(undefined, usedModel, 'minimal');
           const followUp = await withTimeout(
             activeAi.interactions.create({
-              model,
+              model: usedModel,
               system_instruction:
                 'Confirme en 1 à 2 phrases naturelles et concises en français les actions que tu viens de déclencher sur le document.',
               input: [
@@ -1593,10 +1813,10 @@ async function startServer() {
                 ...(resultSteps as []),
               ],
               tools: CHAT_ACTION_TOOLS,
-              generation_config: { thinking_level: 'minimal' },
+              ...(followUpGenConfig ? { generation_config: followUpGenConfig } : {}),
               stream: false,
               store: false,
-            }),
+            } as any),
             10_000,
             'Confirmation trop longue'
           );
@@ -1632,7 +1852,7 @@ async function startServer() {
             error: 'Aucune réponse reçue pour cette question. Réessayez.',
           });
         } else {
-          sendEvent({ type: 'done', model, actionCount: detectedCalls.length });
+          sendEvent({ type: 'done', model: usedModel, actionCount: detectedCalls.length });
         }
         res.end();
       }

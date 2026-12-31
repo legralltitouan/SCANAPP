@@ -549,7 +549,26 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
                     }`}
                   >
                     {m.error ? (
-                      <p>{m.error}</p>
+                      <div className="space-y-1.5">
+                        <p>{m.error}</p>
+                        {!chatLoading && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const idx = chatMessages.findIndex((msg) => msg.id === m.id);
+                              for (let i = idx - 1; i >= 0; i--) {
+                                if (chatMessages[i]?.role === 'user' && chatMessages[i].content.trim()) {
+                                  sendQuestion(chatMessages[i].content);
+                                  break;
+                                }
+                              }
+                            }}
+                            className="text-xs font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                          >
+                            Réessayer
+                          </button>
+                        )}
+                      </div>
                     ) : m.streaming && !m.content && !m.actions?.length ? (
                       <span className="inline-flex items-center gap-2 text-xs text-[#78716C] dark:text-[#A1A1AA]">
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94126]" />
@@ -604,13 +623,27 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
                             <div
                               key={act.id}
                               className={`flex items-center justify-between gap-2.5 rounded-xl px-3 py-2 border text-xs ${
-                                isUndone
+                                act.status === 'error'
+                                  ? 'bg-[#FEF2F2] dark:bg-[#2B1718] border-[#FECACA] dark:border-[#5C2020] text-[#991B1B] dark:text-[#FCA5A5]'
+                                  : act.status === 'warning'
+                                  ? 'bg-[#FFFBEB] dark:bg-[#2A2112] border-[#FDE68A] dark:border-[#5C4418] text-[#92400E] dark:text-[#FCD34D]'
+                                  : isUndone
                                   ? 'bg-white/60 dark:bg-[#1A1A20] border-[#E5E2DB] dark:border-[#2F2F38] text-[#78716C] line-through'
                                   : 'bg-white dark:bg-[#19191E] border-[#10B981]/35 text-[#141413] dark:text-[#F5F4F0]'
                               }`}
                             >
                               <div className="flex items-center gap-2 min-w-0">
-                                <ActionIcon className="w-3.5 h-3.5 shrink-0 text-[#10B981]" />
+                                <ActionIcon
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    act.status === 'error'
+                                      ? 'text-[#DC2626]'
+                                      : act.status === 'warning'
+                                      ? 'text-[#D97706]'
+                                      : isUndone
+                                      ? 'text-[#78716C]'
+                                      : 'text-[#10B981]'
+                                  }`}
+                                />
                                 <div className="min-w-0">
                                   <p className="font-semibold truncate">{act.label}</p>
                                   {act.detail && (

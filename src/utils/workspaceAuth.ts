@@ -38,11 +38,11 @@ export function serializeSessionTokenRecord(
   return JSON.stringify(record);
 }
 
-export function parseValidSessionTokenRecord(
+export function parseValidSessionTokenRecordWithExpiry(
   raw: string | null,
   expectedUid: string,
   now = Date.now()
-): string | null {
+): { accessToken: string; expiresAt: number } | null {
   if (!raw || !expectedUid) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<CachedSessionTokenRecord>;
@@ -56,26 +56,38 @@ export function parseValidSessionTokenRecord(
     if (parsed.uid !== expectedUid.trim()) return null;
     if (!parsed.accessToken.trim()) return null;
     if (parsed.expiresAt <= now) return null;
-    return parsed.accessToken;
+    return { accessToken: parsed.accessToken, expiresAt: parsed.expiresAt };
   } catch {
     return null;
   }
 }
 
+export function parseValidSessionTokenRecord(
+  raw: string | null,
+  expectedUid: string,
+  now = Date.now()
+): string | null {
+  return parseValidSessionTokenRecordWithExpiry(raw, expectedUid, now)?.accessToken ?? null;
+}
+
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 
-function buildGoogleWorkspaceProvider(loginHint?: string | null): GoogleAuthProvider {
+function buildGoogleWorkspaceProvider(
+  loginHint?: string | null,
+  forceConsent = false
+): GoogleAuthProvider {
   const p = new GoogleAuthProvider();
   for (const scope of WORKSPACE_SCOPES) {
     p.addScope(scope);
   }
   const cleanHint = typeof loginHint === 'string' ? loginHint.trim() : '';
   if (cleanHint) {
-    p.setCustomParameters({
-      login_hint: cleanHint,
-      prompt: 'consent',
-    });
+    p.setCustomParameters(
+      forceConsent
+        ? { login_hint: cleanHint, prompt: 'consent' }
+        : { login_hint: cleanHint }
+    );
   } else {
     p.setCustomParameters({ prompt: 'select_account' });
   }
@@ -92,15 +104,20 @@ function writeSessionToken(uid: string, accessToken: string): void {
   cachedAccessToken = accessToken;
   cachedTokenUid = uid;
   cachedTokenExpiresAt = now + WORKSPACE_TOKEN_TTL_MS;
+  const serialized = serializeSessionTokenRecord(uid, accessToken, now, WORKSPACE_TOKEN_TTL_MS);
   try {
     if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(
-        WORKSPACE_SESSION_TOKEN_KEY,
-        serializeSessionTokenRecord(uid, accessToken, now, WORKSPACE_TOKEN_TTL_MS)
-      );
+      sessionStorage.setItem(WORKSPACE_SESSION_TOKEN_KEY, serialized);
     }
   } catch {
     // Ignore restricted sessionStorage contexts
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(WORKSPACE_SESSION_TOKEN_KEY, serialized);
+    }
+  } catch {
+    // Ignore restricted localStorage contexts
   }
 }
 
@@ -113,22 +130,34 @@ function readValidTokenForUid(uid: string): string | null {
   ) {
     return cachedAccessToken;
   }
+  const stores: Storage[] = [];
   try {
-    if (typeof sessionStorage !== 'undefined') {
-      const restored = parseValidSessionTokenRecord(
-        sessionStorage.getItem(WORKSPACE_SESSION_TOKEN_KEY),
+    if (typeof sessionStorage !== 'undefined') stores.push(sessionStorage);
+  } catch {
+    // Ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') stores.push(localStorage);
+  } catch {
+    // Ignore
+  }
+  for (const store of stores) {
+    try {
+      const restored = parseValidSessionTokenRecordWithExpiry(
+        store.getItem(WORKSPACE_SESSION_TOKEN_KEY),
         uid,
         now
       );
       if (restored) {
-        cachedAccessToken = restored;
+        cachedAccessToken = restored.accessToken;
         cachedTokenUid = uid;
-        cachedTokenExpiresAt = now + WORKSPACE_TOKEN_TTL_MS;
-        return restored;
+        // Keep the real expiration timestamp instead of extending TTL on every reload
+        cachedTokenExpiresAt = restored.expiresAt;
+        return restored.accessToken;
       }
+    } catch {
+      // Ignore storage read errors
     }
-  } catch {
-    // Ignore sessionStorage errors
   }
   return null;
 }
@@ -183,6 +212,13 @@ export function clearCachedWorkspaceToken(): void {
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(WORKSPACE_SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(WORKSPACE_SESSION_TOKEN_KEY);
     }
   } catch {
     // Ignore

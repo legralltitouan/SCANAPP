@@ -9,7 +9,7 @@ import {
   type ExportImageFormat,
 } from './fileFormats';
 import {
-  applyEdgeAwareTextCrispen,
+  applyVectorCrispScanFilter,
   applyHomography,
   buildCenterRotationInverseHomography,
   clamp,
@@ -30,6 +30,7 @@ import {
   sanitizeFilename,
   type InlineTextRun,
 } from './scannerMath';
+import { findUncoveredInkBands, type UncoveredInkReport } from './ocrCoverage';
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -212,7 +213,7 @@ export async function renderPerspectiveScan(options: {
   rotation?: number;
   maxEdge?: number;
 }): Promise<{ dataUrl: string; width: number; height: number; byteSize: number }> {
-  const { sourceUrl, quad, look = 'auto', rotation = 0, maxEdge = 2100 } = options;
+  const { sourceUrl, quad, look = 'auto', rotation = 0, maxEdge = 2300 } = options;
   const isHd = maxEdge >= 1650;
 
   const img = await loadImage(sourceUrl);
@@ -630,10 +631,10 @@ export async function renderPerspectiveScan(options: {
 
       let er: number, eg: number, eb: number;
       if (isBw) {
-        const tRaw = (luma - 122) / 84;
+        const tRaw = (luma - 124) / (216 - 124);
         const t = tRaw < 0 ? 0 : tRaw > 1 ? 1 : tRaw;
         const smooth = t * t * (3 - 2 * t);
-        const out = Math.round(smooth > 0.68 ? 255 : smooth * 224);
+        const out = Math.round(10 + smooth * 245);
         er = out;
         eg = out;
         eb = out;
@@ -643,15 +644,15 @@ export async function renderPerspectiveScan(options: {
         const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
 
         let whiteSnap = 0;
-        if (sat < 0.16 && luma > 196) {
-          const wRaw = (luma - 196) / 30;
+        if (sat < 0.16 && luma > 214) {
+          const wRaw = (luma - 214) / 12;
           whiteSnap = wRaw > 1 ? 1 : wRaw;
-        } else if (luma > 224) {
-          const wRaw = (luma - 224) / 28;
+        } else if (luma > 230) {
+          const wRaw = (luma - 230) / 20;
           whiteSnap = wRaw > 1 ? 1 : wRaw;
         }
 
-        const inkDeepen = luma < 180 ? 0.66 + (luma / 180) * 0.34 : 1;
+        const inkDeepen = luma < 214 ? 0.62 + (luma / 214) * 0.38 : 1;
         const satBoost = luma < 216 ? 1.14 : 0.65;
 
         const dr = ((nr - luma) * satBoost + luma) * inkDeepen;
@@ -705,8 +706,11 @@ export async function renderPerspectiveScan(options: {
     }
   }
 
-  // Pass 3: edge-aware text crispening (zero background noise, crisp thin letterforms)
-  applyEdgeAwareTextCrispen(dstData, dw, dh, isHd ? (look === 'bw' ? 0.65 : 0.78) : 0.28);
+  // Pass 3: dual-scale near-vector scan sharpening (crisp text, logos, tables, signatures + bw despeckle)
+  applyVectorCrispScanFilter(dstData, dw, dh, {
+    mode: isBw ? 'bw' : 'auto',
+    strength: isHd ? (isBw ? 0.94 : 0.88) : 0.42,
+  });
 
   // Pass 4: exact lossless 90/180/270° orthogonal pixel rotation (no resampling blur)
   const normRot = ((rotation % 360) + 360) % 360;
@@ -886,12 +890,12 @@ function fillFeatheredRect(
     ctx.closePath();
   };
 
-  ctx.fillStyle = `rgba(${r},${g},${b},0.65)`;
-  traceRoundRect(x - 2, y - 2, w + 4, h + 4, radius + 1.5);
+  ctx.fillStyle = `rgba(${r},${g},${b},0.85)`;
+  traceRoundRect(x - 2.5, y - 2.5, w + 5, h + 5, radius + 1.5);
   ctx.fill();
 
   ctx.fillStyle = `rgb(${r},${g},${b})`;
-  traceRoundRect(x, y, w, h, radius);
+  traceRoundRect(x - 1, y - 1, w + 2, h + 2, radius);
   ctx.fill();
   ctx.restore();
 }
@@ -945,8 +949,8 @@ function expandEraseBoundsToInk(
 
   const boxH = Math.max(8, y1 - y0);
   const boxW = Math.max(12, x1 - x0);
-  const maxGrowY = Math.min(Math.round(boxH * 0.42), 20);
-  const maxGrowX = Math.min(Math.round(boxW * 0.12), 46);
+  const maxGrowY = Math.min(Math.round(boxH * 0.58), 28);
+  const maxGrowX = Math.min(Math.round(boxW * 0.16), 56);
 
   let ey0 = Math.max(0, Math.floor(y0));
   let ey1 = Math.min(h - 1, Math.ceil(y1));
@@ -1158,9 +1162,9 @@ export async function renderTranslatedPageImage(options: {
       bw,
       bh,
       angleRad,
-      bgR: colors.bgLuma > 224 ? 255 : colors.bgR,
-      bgG: colors.bgLuma > 224 ? 255 : colors.bgG,
-      bgB: colors.bgLuma > 224 ? 255 : colors.bgB,
+      bgR: colors.bgLuma > 218 ? 255 : colors.bgR,
+      bgG: colors.bgLuma > 218 ? 255 : colors.bgG,
+      bgB: colors.bgLuma > 218 ? 255 : colors.bgB,
       bgLuma: colors.bgLuma,
       fg: trans.textColor || colors.fg,
       block: trans,
@@ -1516,7 +1520,8 @@ export async function renderTranslatedPageImage(options: {
  */
 export async function toJpegDataUrl(
   src: string,
-  maxEdge = 1400
+  maxEdge = 1400,
+  quality = 0.92
 ): Promise<{ dataUrl: string; base64: string; width: number; height: number }> {
   const img = await loadImage(src);
   const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight));
@@ -1528,9 +1533,67 @@ export async function toJpegDataUrl(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas indisponible');
   ctx.drawImage(img, 0, 0, width, height);
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
   const base64 = dataUrl.split(',')[1] || '';
   return { dataUrl, base64, width, height };
+}
+
+/**
+ * Downsample an image quickly and check for substantial horizontal text-ink bands
+ * that were completely missed by the OCR bounding boxes.
+ */
+export async function analyzeUncoveredInkBandsFromImage(
+  src: string,
+  blocks: readonly OcrBlock[]
+): Promise<UncoveredInkReport> {
+  const img = await loadImage(src);
+  const maxDim = 480;
+  const scale = Math.min(1, maxDim / Math.max(1, Math.max(img.naturalWidth, img.naturalHeight)));
+  const width = Math.max(40, Math.round(img.naturalWidth * scale));
+  const height = Math.max(40, Math.round(img.naturalHeight * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { uncoveredRatio: 0, bands: [] };
+  ctx.drawImage(img, 0, 0, width, height);
+  const pixels = ctx.getImageData(0, 0, width, height).data;
+  return findUncoveredInkBands(pixels, width, height, blocks);
+}
+
+/**
+ * Crop a normalized 0..1000 region [ymin, xmin, ymax, xmax] from an image and encode
+ * as a crisp JPEG (upscaled gently when small) for targeted recovery OCR.
+ */
+export async function cropRegionToJpegDataUrl(
+  src: string,
+  cropBox: [number, number, number, number],
+  maxEdge = 1600
+): Promise<{ dataUrl: string; base64: string; width: number; height: number }> {
+  const img = await loadImage(src);
+  const iw = img.naturalWidth || 900;
+  const ih = img.naturalHeight || 1200;
+  const sx = Math.max(0, Math.floor((cropBox[1] / 1000) * iw));
+  const sy = Math.max(0, Math.floor((cropBox[0] / 1000) * ih));
+  const sw = Math.max(16, Math.min(iw - sx, Math.ceil(((cropBox[3] - cropBox[1]) / 1000) * iw)));
+  const sh = Math.max(16, Math.min(ih - sy, Math.ceil(((cropBox[2] - cropBox[0]) / 1000) * ih)));
+
+  const longest = Math.max(sw, sh);
+  const targetScale = longest < 900 ? Math.min(2, 1100 / longest) : Math.min(1, maxEdge / longest);
+  const dw = Math.max(16, Math.round(sw * targetScale));
+  const dh = Math.max(16, Math.round(sh * targetScale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = dw;
+  canvas.height = dh;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas indisponible');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, dw, dh);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+  const base64 = dataUrl.split(',')[1] || '';
+  return { dataUrl, base64, width: dw, height: dh };
 }
 
 /**

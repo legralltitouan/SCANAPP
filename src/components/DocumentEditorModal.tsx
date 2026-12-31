@@ -49,9 +49,11 @@ import {
   generateDocumentPdf,
   getSupportedExportFormats,
   renderPerspectiveScan,
+  renderTranslatedPageImage,
   toJpegDataUrl,
   triggerBlobDownload,
 } from '../utils/imageProcessor';
+import { runRobustPageOcr } from '../utils/robustOcr';
 import { postAiJson } from '../utils/aiClient';
 import type { ExportImageFormat } from '../utils/fileFormats';
 import {
@@ -86,7 +88,7 @@ import { buildQualityContext, buildRichGalleryContext } from '../utils/galleryCh
 import { type GalleryDocSummary, useDocumentTasks } from '../context/DocumentTasksContext';
 import { ChatCameraRetakeCard, type RetakeReplacementPayload } from './ChatCameraRetakeCard';
 import { ConfirmDialog } from './ConfirmDialog';
-import { AuthDiagnosticCard, GoogleSignInButton } from './WorkspaceGate';
+import { AuthDiagnosticCard } from './WorkspaceGate';
 import { ExportDocIcon, GmailIcon, GeminiSparkle, GoogleDriveIcon } from './BrandIcons';
 import { DriveFolderPicker } from './DriveFolderPicker';
 import { LanguageFlag } from './LanguageFlag';
@@ -95,8 +97,39 @@ import { ScannerView, type AppendPagesOcrMeta } from './ScannerView';
 import { TranslationRevealOverlay } from './TranslationRevealOverlay';
 import { ZoomablePageStage } from './ZoomablePageStage';
 import { createGmailDraftWithAttachment, uploadFileToDrive } from '../utils/workspaceClient';
+import { buildGmailMobileAppUrl, detectMobilePlatform } from '../utils/gmailMime';
 
 type DrawerTab = 'none' | 'retouch' | 'translate' | 'insights' | 'export';
+
+async function copyTextSafely(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to textarea execCommand fallback for mobile / restricted contexts
+  }
+  try {
+    if (typeof document === 'undefined') return false;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 const LOOK_OPTIONS: Array<{ id: ScanLook; label: string }> = [
   { id: 'auto', label: 'Original' },
@@ -146,7 +179,7 @@ interface DocumentEditorModalProps {
   isSigningIn: boolean;
   authError?: string | null;
   authIsDomainError?: boolean;
-  onSignIn: () => void;
+  onSignIn: () => Promise<string | null> | void;
   onUnauthorized: () => void;
   onToast: (message: string, tone?: 'ok' | 'error') => void;
 }
@@ -233,6 +266,23 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   const [driveSavedLink, setDriveSavedLink] = useState<{ url: string; folder: string } | null>(null);
   const [confirmAction, setConfirmAction] = useState<null | { kind: 'delete' }>(null);
   const [addingPageScanner, setAddingPageScanner] = useState(false);
+  const [ocrRetrying, setOcrRetrying] = useState(false);
+  const [ocrRetryError, setOcrRetryError] = useState<string | null>(null);
+
+  const mobilePlatform = React.useMemo(() => detectMobilePlatform(), []);
+  const isMobileDevice = mobilePlatform !== 'desktop';
+  const canNativeSharePdf = React.useMemo(() => {
+    if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') return false;
+    if (typeof navigator.canShare !== 'function') return isMobileDevice;
+    try {
+      const probe = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], 'probe.pdf', {
+        type: 'application/pdf',
+      });
+      return navigator.canShare({ files: [probe] });
+    } catch {
+      return isMobileDevice;
+    }
+  }, [isMobileDevice]);
 
   const activePage = doc.pages[pageIdx] ?? null;
   const transState = getTranslationState(doc.id, activePage?.id);
@@ -264,15 +314,26 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
 
   useEffect(() => {
     setTitle(doc.title);
+  }, [doc.title]);
+
+  useEffect(() => {
     setGmailDraftUrl(null);
     setDriveSavedLink(null);
     setShowDrivePicker(false);
-  }, [doc.id, doc.title]);
+    setOcrRetryError(null);
+    setOcrRetrying(false);
+  }, [doc.id]);
 
   useEffect(() => {
     setShowTranslated(Boolean(activePage?.translatedDataUrl));
     setAdjustingEdges(false);
   }, [pageIdx, doc.id]);
+
+  // Clear previously generated draft/drive links when switching Original <-> Translated so users never open a stale language draft
+  useEffect(() => {
+    setGmailDraftUrl(null);
+    setDriveSavedLink(null);
+  }, [isShowingTranslated]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -348,13 +409,44 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
         quad: nextQuad,
         look: nextLook,
         rotation: nextRot,
-        maxEdge: 2100,
+        maxEdge: 2300,
       });
 
       // Pre-decode so Original <-> N&B swaps cleanly with zero white flash
       await decodeAndPreloadImage(rendered.dataUrl);
 
       const geometryChanged = patch.rotation !== undefined || patch.quad !== undefined;
+
+      // Preserve existing translation when only paper look changed (Original <-> N&B)
+      let preservedTranslatedUrl = currentPage.translatedDataUrl;
+      let preservedTranslatedBlocks = currentPage.translatedBlocks;
+      let preservedTranslatedLang = currentPage.translatedLang;
+      if (
+        !geometryChanged &&
+        currentPage.translatedBlocks?.length &&
+        currentPage.ocrBlocks?.length &&
+        currentPage.translatedLang
+      ) {
+        try {
+          const rerenderedTrans = await renderTranslatedPageImage({
+            baseDataUrl: rendered.dataUrl,
+            originalBlocks: currentPage.ocrBlocks,
+            translatedBlocks: currentPage.translatedBlocks,
+          });
+          await decodeAndPreloadImage(rerenderedTrans.dataUrl);
+          preservedTranslatedUrl = rerenderedTrans.dataUrl;
+          preservedTranslatedBlocks = rerenderedTrans.translatedBlocks;
+        } catch {
+          preservedTranslatedUrl = undefined;
+          preservedTranslatedBlocks = undefined;
+          preservedTranslatedLang = undefined;
+        }
+      } else if (geometryChanged) {
+        preservedTranslatedUrl = undefined;
+        preservedTranslatedBlocks = undefined;
+        preservedTranslatedLang = undefined;
+      }
+
       const updatedPages = currentDoc.pages.map((p, i) =>
         i === currentIdx
           ? {
@@ -366,9 +458,9 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               processedDataUrl: rendered.dataUrl,
               width: rendered.width,
               height: rendered.height,
-              translatedDataUrl: undefined,
-              translatedBlocks: undefined,
-              translatedLang: undefined,
+              translatedDataUrl: preservedTranslatedUrl,
+              translatedBlocks: preservedTranslatedBlocks,
+              translatedLang: preservedTranslatedLang,
               ...(geometryChanged ? { ocrBlocks: [], ocrSource: undefined } : {}),
             }
           : p
@@ -385,7 +477,9 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       };
       docRef.current = updatedDoc;
       onUpdate(updatedDoc);
-      setShowTranslated(false);
+      if (geometryChanged || !preservedTranslatedUrl) {
+        setShowTranslated(false);
+      }
 
       // Refresh OCR layout in background when crop or rotation changes
       if (geometryChanged && typeof navigator !== 'undefined' && navigator.onLine) {
@@ -393,31 +487,27 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
         const targetPageId = currentPage.id;
         void (async () => {
           try {
-            const { base64 } = await toJpegDataUrl(rendered.dataUrl, 1800);
-            const ocrRes = await postAiJson<{
-              result?: { blocks?: OcrBlock[]; ocrText?: string };
-            }>('ocr-layout', {
-              imageBase64: base64,
-              mimeType: 'image/jpeg',
+            const ocrRes = await runRobustPageOcr({
+              imageUrl: rendered.dataUrl,
+              rawFallbackUrl: currentPage.rawDataUrl,
               existingCategories,
               galleryContext,
             });
-            const blocks = Array.isArray(ocrRes.result?.blocks) ? ocrRes.result.blocks : [];
-            if (blocks.length === 0) return;
+            if (!ocrRes.hasExtractedText) return;
             onPatchDocument(targetDocId, (prev) => ({
               ...prev,
               pages: prev.pages.map((p) =>
                 p.id === targetPageId
-                  ? { ...p, ocrBlocks: blocks, ocrSource: 'ai' as const }
+                  ? { ...p, ocrBlocks: ocrRes.blocks, ocrSource: 'ai' as const }
                   : p
               ),
               ocrText:
-                ocrRes.result?.ocrText && prev.pages.length === 1
-                  ? ocrRes.result.ocrText
+                ocrRes.ocrText && (prev.pages.length === 1 || !prev.ocrText.trim())
+                  ? ocrRes.ocrText
                   : prev.ocrText,
             }));
           } catch {
-            // Silent fallback when offline or API unavailable
+            setOcrRetryError('Impossible de relire le texte automatiquement. Touchez « Lire le texte » pour réessayer.');
           }
         })();
       }
@@ -562,18 +652,88 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     [onToast, onUpdate]
   );
 
+  const handleRunPageOcr = async () => {
+    const currentDoc = docRef.current;
+    const currentPage = currentDoc.pages[pageIdxRef.current];
+    if (!currentPage || ocrRetrying) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const msg = 'Connexion internet requise pour analyser le texte.';
+      setOcrRetryError(msg);
+      onToast(msg, 'error');
+      return;
+    }
+    setOcrRetrying(true);
+    setOcrRetryError(null);
+    try {
+      const primaryUrl = currentPage.processedDataUrl || currentPage.rawDataUrl;
+      const robust = await runRobustPageOcr({
+        imageUrl: primaryUrl,
+        rawFallbackUrl: currentPage.rawDataUrl,
+        existingCategories,
+        galleryContext,
+      });
+      const r = robust.result ?? {};
+      const blocks = robust.blocks;
+      const extractedText = robust.ocrText;
+
+      if (!robust.result && !robust.hasExtractedText) {
+        throw new Error('Réponse OCR vide.');
+      }
+      if (!robust.hasExtractedText) {
+        const emptyMsg = 'Aucun texte lisible détecté sur cette image.';
+        setOcrRetryError(emptyMsg);
+        onToast(emptyMsg, 'error');
+        return;
+      }
+      const detectedCat = normalizeCategoryTag(r.category);
+      if (Array.isArray(r.promotedDocIds) && r.promotedDocIds.length > 0 && detectedCat !== 'Autre') {
+        onPromotedDocs?.(detectedCat, r.promotedDocIds);
+      }
+      onPatchDocument(currentDoc.id, (prev) => ({
+        ...prev,
+        title:
+          (prev.title.startsWith('Scan du ') || prev.sourceType === 'upload') && r.title
+            ? String(r.title)
+            : prev.title,
+        category:
+          prev.category === 'Autre' || prev.category === 'Documents' ? detectedCat : prev.category,
+        language: r.language || prev.language,
+        summary: prev.summary || r.summary || '',
+        ocrText:
+          prev.pages.length === 1 || !prev.ocrText.trim()
+            ? extractedText
+            : [prev.ocrText, extractedText].filter(Boolean).join('\n\n'),
+        keyFields: prev.keyFields.length ? prev.keyFields : r.keyFields || [],
+        actionItems: prev.actionItems.length ? prev.actionItems : r.actionItems || [],
+        tags: prev.tags.length ? prev.tags : r.tags || [],
+        pages: prev.pages.map((p) =>
+          p.id === currentPage.id ? { ...p, ocrBlocks: blocks, ocrSource: 'ai' as const } : p
+        ),
+        updatedAt: new Date().toISOString(),
+      }));
+      clearTranslationError(currentDoc.id, currentPage.id);
+      onToast('Texte détecté et prêt à être copié ou traduit.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Analyse du texte impossible.';
+      setOcrRetryError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setOcrRetrying(false);
+    }
+  };
+
   const handleCopyText = async () => {
     const text = activeDisplayText || '';
     if (!text.trim()) {
       onToast('Aucun texte détecté sur cette page.', 'error');
       return;
     }
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextSafely(text);
+    if (ok) {
       setCopied(true);
       onToast(isShowingTranslated ? 'Texte traduit copié.' : 'Texte copié.');
       setTimeout(() => setCopied(false), 1800);
-    } catch {
+    } else {
       onToast('Impossible de copier automatiquement.', 'error');
     }
   };
@@ -829,8 +989,8 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
             status: 'warning',
           };
         }
-        try {
-          await navigator.clipboard.writeText(text);
+        const ok = await copyTextSafely(text);
+        if (ok) {
           setCopied(true);
           window.setTimeout(() => setCopied(false), 1800);
           onToast('Texte copié dans le presse-papiers.');
@@ -841,15 +1001,14 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
             detail: `${text.length} caractères`,
             status: 'done',
           };
-        } catch {
-          return {
-            id: makeActionId(),
-            name,
-            label: 'Copie automatique bloquée',
-            detail: 'Utilisez le bouton « Copier le texte ».',
-            status: 'warning',
-          };
         }
+        return {
+          id: makeActionId(),
+          name,
+          label: 'Copie automatique bloquée',
+          detail: 'Utilisez le bouton « Copier le texte ».',
+          status: 'warning',
+        };
       }
 
       case 'toggle_translation_view': {
@@ -1241,9 +1400,39 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               quad: pg.quad,
               look: targetLook,
               rotation: targetRot,
-              maxEdge: 2100,
+              maxEdge: 2300,
             });
             await decodeAndPreloadImage(rendered.dataUrl);
+
+            let preservedTranslatedUrl = pg.translatedDataUrl;
+            let preservedTranslatedBlocks = pg.translatedBlocks;
+            let preservedTranslatedLang = pg.translatedLang;
+            if (
+              rotDelta === 0 &&
+              pg.translatedBlocks?.length &&
+              pg.ocrBlocks?.length &&
+              pg.translatedLang
+            ) {
+              try {
+                const rerenderedTrans = await renderTranslatedPageImage({
+                  baseDataUrl: rendered.dataUrl,
+                  originalBlocks: pg.ocrBlocks,
+                  translatedBlocks: pg.translatedBlocks,
+                });
+                await decodeAndPreloadImage(rerenderedTrans.dataUrl);
+                preservedTranslatedUrl = rerenderedTrans.dataUrl;
+                preservedTranslatedBlocks = rerenderedTrans.translatedBlocks;
+              } catch {
+                preservedTranslatedUrl = undefined;
+                preservedTranslatedBlocks = undefined;
+                preservedTranslatedLang = undefined;
+              }
+            } else if (rotDelta !== 0) {
+              preservedTranslatedUrl = undefined;
+              preservedTranslatedBlocks = undefined;
+              preservedTranslatedLang = undefined;
+            }
+
             nextPages[idx] = {
               ...pg,
               look: targetLook,
@@ -1251,9 +1440,9 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               processedDataUrl: rendered.dataUrl,
               width: rendered.width,
               height: rendered.height,
-              translatedDataUrl: undefined,
-              translatedBlocks: undefined,
-              translatedLang: undefined,
+              translatedDataUrl: preservedTranslatedUrl,
+              translatedBlocks: preservedTranslatedBlocks,
+              translatedLang: preservedTranslatedLang,
               ...(rotDelta !== 0 ? { ocrBlocks: [], ocrSource: undefined } : {}),
             };
           }
@@ -1266,7 +1455,9 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
             ),
             updatedAt: new Date().toISOString(),
           });
-          setShowTranslated(false);
+          if (rotDelta !== 0) {
+            setShowTranslated(false);
+          }
           onToast(
             applyAll
               ? 'Retouche appliquée à toutes les pages.'
@@ -1664,8 +1855,8 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
           lines.push('', '## Texte complet', activeDisplayText.trim());
         }
         const brief = lines.join('\n');
-        try {
-          await navigator.clipboard.writeText(brief);
+        const ok = await copyTextSafely(brief);
+        if (ok) {
           onToast('Fiche structurée copiée.');
           return {
             id: makeActionId(),
@@ -1674,9 +1865,8 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
             detail: `${cur.keyFields.length} champs · ${cur.actionItems.length} tâches`,
             status: 'done',
           };
-        } catch {
-          return { id: makeActionId(), name, label: 'Copie bloquée par le navigateur', status: 'warning' };
         }
+        return { id: makeActionId(), name, label: 'Copie bloquée par le navigateur', status: 'warning' };
       }
 
       default:
@@ -1836,16 +2026,63 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     }
   };
 
-  const handleSaveToDriveFolder = async (folderId: string | null, folderName: string) => {
-    if (!accessToken) {
-      onToast('Connectez-vous à Google pour continuer.', 'error');
+  // Single-step auth helper: reuses active token or seamlessly reconnects and immediately continues
+  const ensureGoogleToken = async (): Promise<string | null> => {
+    if (accessTokenRef.current) return accessTokenRef.current;
+    const result = await onSignIn();
+    const freshToken = typeof result === 'string' && result.trim() ? result : accessTokenRef.current;
+    if (freshToken) {
+      accessTokenRef.current = freshToken;
+      return freshToken;
+    }
+    return null;
+  };
+
+  const handleOpenDrivePickerClick = async () => {
+    if (showDrivePicker) {
+      setShowDrivePicker(false);
       return;
     }
+    const token = await ensureGoogleToken();
+    if (!token) return;
+    setShowDrivePicker(true);
+  };
+
+  const handleSharePdfNative = async () => {
+    setExporting('share-pdf');
+    try {
+      const currentDoc = docRef.current;
+      const pdf = await generateDocumentPdf(currentDoc, showTranslatedRef.current, 1650);
+      const safeName = pdf.filename || `${currentDoc.title || 'document'}.pdf`;
+      const pdfFile = new File([pdf.blob], safeName, { type: 'application/pdf' });
+      const bodyText = `${currentDoc.summary ? `${currentDoc.summary}\n\n` : ''}Document scanné « ${currentDoc.title} ».`;
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        await navigator.share({
+          files: [pdfFile],
+          title: currentDoc.title || 'Document FolioScan',
+          text: bodyText,
+        });
+        onToast('PDF prêt à partager dans votre application mail.');
+      } else {
+        triggerBlobDownload(pdf.blob, safeName);
+        onToast(`PDF téléchargé (${safeName}).`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      onToast(err instanceof Error ? err.message : 'Partage PDF impossible.', 'error');
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const handleSaveToDriveFolder = async (folderId: string | null, folderName: string) => {
+    const token = await ensureGoogleToken();
+    if (!token) return;
     setExporting('drive');
     try {
       const { base64, filename } = await generateDocumentPdf(doc, isShowingTranslated);
       const res = await uploadFileToDrive({
-        accessToken,
+        accessToken: token,
         filename,
         mimeType: 'application/pdf',
         base64,
@@ -1853,7 +2090,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       });
       if (res.status === 401) {
         onUnauthorized();
-        onToast('Session Google expirée. Reconnectez-vous.', 'error');
+        onToast('Session Google expirée. Touchez de nouveau pour continuer.', 'error');
         return;
       }
       if (res.error || !res.data) {
@@ -1876,17 +2113,14 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     }
   };
 
-  // Direct 1-click Gmail draft creation & immediate launch (no intermediate form!)
+  // Direct 1-click Gmail draft creation & native launch (app scheme on mobile, compose tab on desktop)
   const handleOpenInGmailDirect = async (overrides?: {
     to?: string;
     subject?: string;
     body?: string;
   }): Promise<boolean> => {
-    const token = accessTokenRef.current;
-    if (!token) {
-      onToast('Connectez-vous à Google pour continuer.', 'error');
-      return false;
-    }
+    const token = await ensureGoogleToken();
+    if (!token) return false;
     const currentDoc = docRef.current;
     setShowDrivePicker(false);
     setExporting('gmail-draft');
@@ -1913,22 +2147,36 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       });
       if (res.status === 401) {
         onUnauthorized();
-        onToast('Session Google expirée. Reconnectez-vous.', 'error');
+        onToast('Session Google expirée. Touchez de nouveau pour continuer.', 'error');
         return false;
       }
       if (res.error) throw new Error(res.error);
       const composeId = res.messageId || '';
-      const draftUrl =
+      const webDraftUrl =
         typeof res.openUrl === 'string' && res.openUrl.startsWith('https://mail.google.com/')
           ? res.openUrl
           : composeId
           ? `https://mail.google.com/mail/u/0/#inbox?compose=${encodeURIComponent(composeId)}`
           : 'https://mail.google.com/mail/u/0/#drafts';
-      setGmailDraftUrl(draftUrl);
 
-      // Launch Gmail directly on the created draft via safe anchor click (no window.open restrictions)
+      if (isMobileDevice) {
+        const nativeUrl = buildGmailMobileAppUrl(mobilePlatform, webDraftUrl);
+        setGmailDraftUrl(nativeUrl);
+        // Trigger native Gmail app via same-window navigation so mobile never opens an in-app web inbox
+        try {
+          window.location.href = nativeUrl;
+        } catch {
+          // User can still tap the confirmation button below
+        }
+        onToast('Brouillon PDF créé dans Gmail → Brouillons.');
+        return true;
+      }
+
+      setGmailDraftUrl(webDraftUrl);
+
+      // Launch desktop Gmail directly on the created draft via safe anchor click
       const link = document.createElement('a');
-      link.href = draftUrl;
+      link.href = webDraftUrl;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
       document.body.appendChild(link);
@@ -2348,6 +2596,39 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               </AnimatePresence>
             </ZoomablePageStage>
 
+            {/* Honest compact action strip when current page has no detected text */}
+            {activePage &&
+              !translating &&
+              !adjustingEdges &&
+              !isShowingTranslated &&
+              activeBlocks.length === 0 &&
+              !activeDisplayText.trim() && (
+                <div
+                  data-testid="empty-ocr-strip"
+                  className="shrink-0 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-white/90 dark:bg-[#1D1D22]/90 border border-[#E5E2DB] dark:border-[#2C2C32] shadow-sm text-[11px]"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                  <span className="text-[#57534E] dark:text-[#D4D4D8]">
+                    Aucun texte détecté sur cette page
+                  </span>
+                  <button
+                    type="button"
+                    disabled={ocrRetrying}
+                    onClick={() => void handleRunPageOcr()}
+                    className="font-semibold text-[#D94126] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {ocrRetrying ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Lecture…</span>
+                      </>
+                    ) : (
+                      <span>Lire le texte</span>
+                    )}
+                  </button>
+                </div>
+              )}
+
             {/* Tactile multi-page strip for tap switching, long-press drag reorder, and drag-to-trash */}
             {doc.pages.length > 1 && (
               <div className="shrink-0 w-full flex justify-center">
@@ -2538,10 +2819,46 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                           )}
                         </div>
 
+                        {(!activePage?.ocrBlocks || activePage.ocrBlocks.length === 0) && !translateError && (
+                          <div className="text-xs text-[#92400E] dark:text-[#FCD34D] bg-[#FFFBEB] dark:bg-[#2A2010] border border-[#FDE68A]/80 dark:border-[#5C4418] rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3">
+                            <span className="min-w-0 leading-snug">
+                              Aucun texte détecté sur cette page pour le moment.
+                            </span>
+                            <button
+                              type="button"
+                              disabled={ocrRetrying || !activePage}
+                              onClick={() => void handleRunPageOcr()}
+                              className="inline-flex items-center gap-1 font-semibold text-[#D94126] hover:underline shrink-0 cursor-pointer disabled:opacity-50"
+                            >
+                              {ocrRetrying ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RotateCw className="w-3 h-3" />
+                              )}
+                              <span>{ocrRetrying ? 'Lecture…' : 'Lire le texte'}</span>
+                            </button>
+                          </div>
+                        )}
+
                         {translateError && (
-                          <p className="text-xs text-[#B91C1C] bg-[#FEF2F2] dark:bg-[#2B1718] rounded-xl px-3.5 py-2.5">
-                            {translateError}
-                          </p>
+                          <div className="text-xs text-[#B91C1C] bg-[#FEF2F2] dark:bg-[#2B1718] rounded-xl px-3.5 py-2.5 space-y-2">
+                            <p>{translateError}</p>
+                            {(!activePage?.ocrBlocks || activePage.ocrBlocks.length === 0) && (
+                              <button
+                                type="button"
+                                disabled={ocrRetrying}
+                                onClick={() => void handleRunPageOcr()}
+                                className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer disabled:opacity-50"
+                              >
+                                {ocrRetrying ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RotateCw className="w-3 h-3" />
+                                )}
+                                <span>{ocrRetrying ? 'Analyse en cours…' : 'Réanalyser le texte (OCR)'}</span>
+                              </button>
+                            )}
+                          </div>
                         )}
 
                         <form
@@ -2698,7 +3015,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                               <GeminiSparkle id="summary-card-sp" className="w-3.5 h-3.5 shrink-0" solid />
                               <span className="gemini-text-gradient">Résumé</span>
                             </span>
-                            {activeDisplayText?.trim() && (
+                            {activeDisplayText?.trim() ? (
                               <button
                                 type="button"
                                 onClick={handleCopyText}
@@ -2717,10 +3034,33 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                                   </>
                                 )}
                               </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={ocrRetrying || !activePage}
+                                onClick={() => void handleRunPageOcr()}
+                                data-testid="retry-ocr-button"
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#D94126] hover:opacity-80 transition cursor-pointer disabled:opacity-50"
+                              >
+                                {ocrRetrying ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RotateCw className="w-3 h-3" />
+                                )}
+                                <span>{ocrRetrying ? 'Lecture…' : 'Lire le texte'}</span>
+                              </button>
                             )}
                           </div>
+                          {ocrRetryError && !activeDisplayText?.trim() && (
+                            <p className="text-[11px] text-[#B91C1C] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2B1718] rounded-xl px-3 py-2">
+                              {ocrRetryError}
+                            </p>
+                          )}
                           <p className="text-sm leading-relaxed text-[#141413] dark:text-[#F5F4F0]">
-                            {doc.summary || 'Aucun résumé disponible pour ce document.'}
+                            {doc.summary ||
+                              (!activeDisplayText?.trim()
+                                ? 'Aucun texte lisible n’a encore été extrait. Touchez « Lire le texte » pour relancer la détection.'
+                                : 'Aucun résumé disponible pour ce document.')}
                           </p>
                           {doc.keyFields.length > 0 && (
                             <div className="grid grid-cols-2 gap-2 pt-0.5">
@@ -3018,167 +3358,256 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                     </div>
                   )}
 
-                  {/* EXPORT OPTIONS */}
+                  {/* EXPORT OPTIONS — clear hierarchy, zero duplicate rival buttons */}
                   {drawer === 'export' && (
-                    <div className="space-y-3">
-                      <motion.button
-                        type="button"
-                        whileTap={{ scale: 0.985 }}
-                        disabled={Boolean(exporting)}
-                        onClick={() => handleExportPdf()}
-                        className="group relative w-full overflow-hidden rounded-2xl p-[1.5px] bg-gradient-to-r from-[#D94126] via-[#F59E0B] to-[#9B72CB] shadow-[0_12px_28px_rgba(217,65,38,0.2)] hover:shadow-[0_16px_34px_rgba(217,65,38,0.28)] transition-shadow cursor-pointer disabled:opacity-55"
-                      >
-                        <span className="relative flex items-center justify-between gap-3 rounded-[14.5px] bg-[#141413] dark:bg-[#F5F4F0] px-4 py-3.5 text-white dark:text-[#141413]">
-                          <span className="flex items-center gap-3.5 min-w-0">
-                            <span className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#D94126] to-[#F59E0B] text-white flex items-center justify-center shrink-0 shadow-md">
-                              <FileText className="w-5 h-5" />
-                            </span>
-                            <span className="text-left min-w-0">
-                              <span className="block text-sm font-semibold truncate">
-                                Exporter en PDF HD
+                    <div className="space-y-5">
+                      {/* Section 1: Local file export */}
+                      <div className="space-y-3">
+                        <motion.button
+                          type="button"
+                          whileTap={{ scale: 0.985 }}
+                          disabled={Boolean(exporting)}
+                          onClick={() => handleExportPdf()}
+                          data-testid="export-pdf-button"
+                          className="group relative w-full overflow-hidden rounded-2xl p-[1.5px] bg-gradient-to-r from-[#D94126] via-[#F59E0B] to-[#9B72CB] shadow-[0_12px_28px_rgba(217,65,38,0.18)] hover:shadow-[0_16px_34px_rgba(217,65,38,0.26)] transition-shadow cursor-pointer disabled:opacity-55"
+                        >
+                          <span className="relative flex items-center justify-between gap-3 rounded-[14.5px] bg-[#141413] dark:bg-[#F5F4F0] px-4 py-3.5 text-white dark:text-[#141413]">
+                            <span className="flex items-center gap-3.5 min-w-0">
+                              <span className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#D94126] to-[#F59E0B] text-white flex items-center justify-center shrink-0 shadow-md">
+                                <FileText className="w-5 h-5" />
                               </span>
-                              <span className="block text-[11px] opacity-75 truncate">
-                                {isShowingTranslated ? 'Version traduite' : 'Version originale'} · texte sélectionnable
+                              <span className="text-left min-w-0">
+                                <span className="block text-sm font-semibold truncate">
+                                  Télécharger en PDF
+                                </span>
+                                <span className="block text-[11px] opacity-75 truncate">
+                                  {isShowingTranslated ? 'Traduite' : 'Originale'} ·{' '}
+                                  {activeDisplayText?.trim()
+                                    ? 'texte sélectionnable'
+                                    : 'image HD, sans texte'}
+                                </span>
                               </span>
                             </span>
-                          </span>
-                          <span className="w-9 h-9 rounded-full bg-white/14 dark:bg-black/10 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
-                            {exporting === 'pdf' ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <Download className="w-4 h-4" />
-                            )}
-                          </span>
-                        </span>
-                      </motion.button>
-
-                      <div className="rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] p-3.5 space-y-2.5">
-                        <div className="flex items-center gap-2.5">
-                          <Share2 className="w-4 h-4 text-[#57534E] dark:text-[#A1A1AA]" />
-                          <div>
-                            <p className="text-sm font-medium text-[#141413] dark:text-[#F5F4F0]">
-                              Exporter en image
-                            </p>
-                            <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA]">
-                              Choisissez le format (enregistrer ou partager)
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          {supportedImageFormats.map((fmt) => (
-                            <button
-                              key={fmt.id}
-                              type="button"
-                              disabled={Boolean(exporting) || !activeImageUrl}
-                              onClick={() => handleExportGallery(fmt.id)}
-                              className="flex-1 h-10 rounded-xl border border-[#E5E2DB] dark:border-[#2C2C32] text-xs font-semibold text-[#141413] dark:text-[#F5F4F0] hover:border-[#D94126] hover:text-[#D94126] hover:bg-[#FDF1EE] dark:hover:bg-[#2A1916] transition cursor-pointer disabled:opacity-45 flex items-center justify-center gap-1.5"
-                            >
-                              {exporting === `img-${fmt.id}` ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span className="w-9 h-9 rounded-full bg-white/14 dark:bg-black/10 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                              {exporting === 'pdf' ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
                               ) : (
-                                fmt.label
+                                <Download className="w-4 h-4" />
                               )}
-                            </button>
-                          ))}
+                            </span>
+                          </span>
+                        </motion.button>
+
+                        <div className="flex items-center justify-between gap-3 pt-1">
+                          <span className="text-xs font-medium text-[#57534E] dark:text-[#A1A1AA] shrink-0">
+                            Image seule
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {supportedImageFormats.map((fmt) => (
+                              <button
+                                key={fmt.id}
+                                type="button"
+                                disabled={Boolean(exporting) || !activeImageUrl}
+                                onClick={() => handleExportGallery(fmt.id)}
+                                className="h-9 px-3 rounded-xl border border-[#E5E2DB] dark:border-[#2C2C32] text-xs font-semibold text-[#141413] dark:text-[#F5F4F0] hover:border-[#D94126] hover:text-[#D94126] hover:bg-[#FDF1EE] dark:hover:bg-[#2A1916] transition cursor-pointer disabled:opacity-45 flex items-center justify-center min-w-[54px]"
+                              >
+                                {exporting === `img-${fmt.id}` ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  fmt.label
+                                )}
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       </div>
 
-                      <div className="pt-2 border-t border-[#E5E2DB] dark:border-[#2C2C32] space-y-2.5">
-                        {!user || !accessToken ? (
-                          <div className="flex flex-col items-center gap-3 py-2 text-center">
-                            <p className="text-xs text-[#78716C] dark:text-[#A1A1AA]">
-                              {user
-                                ? `Compte connecté (${user.email}) — réautorisez l’accès Drive / Gmail en 1 clic.`
-                                : 'Connectez votre compte Google pour choisir un dossier Drive ou ouvrir un brouillon Gmail.'}
-                            </p>
-                            {authError && (
-                              <AuthDiagnosticCard error={authError} isDomainError={authIsDomainError} />
-                            )}
-                            <GoogleSignInButton
-                              onClick={onSignIn}
-                              loading={isSigningIn}
-                              label={user ? 'Réautoriser Drive & Gmail' : 'Sign in with Google'}
-                            />
-                          </div>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              disabled={Boolean(exporting)}
-                              onClick={() => setShowDrivePicker((v) => !v)}
-                              className={`w-full h-12 px-4 rounded-2xl border flex items-center justify-between transition cursor-pointer ${
-                                showDrivePicker
-                                  ? 'border-[#D94126] bg-[#FDF1EE]/60 dark:bg-[#2A1916]/60'
-                                  : 'border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126]'
-                              }`}
-                            >
-                              <span className="flex items-center gap-3 text-sm font-medium text-[#141413] dark:text-[#F5F4F0]">
-                                <GoogleDriveIcon className="w-5 h-5 shrink-0" />
-                                Enregistrer dans Google Drive
+                      {/* Section 2: Send & save to cloud — single clear slot per destination */}
+                      <div className="pt-4 border-t border-[#E5E2DB] dark:border-[#2C2C32] space-y-2.5">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-[#78716C] dark:text-[#A1A1AA] px-0.5">
+                          Envoyer &amp; sauvegarder
+                        </p>
+
+                        {authError && (
+                          <AuthDiagnosticCard error={authError} isDomainError={authIsDomainError} />
+                        )}
+
+                        {/* Mobile-only 1-tap OS share sheet with real PDF attached (no Google login needed) */}
+                        {isMobileDevice && canNativeSharePdf && (
+                          <button
+                            type="button"
+                            disabled={Boolean(exporting)}
+                            onClick={() => void handleSharePdfNative()}
+                            data-testid="share-pdf-native-button"
+                            className="w-full min-h-[54px] px-4 py-2.5 rounded-2xl border border-[#D94126]/35 bg-[#FDF1EE]/75 dark:bg-[#2A1916]/65 hover:border-[#D94126] flex items-center justify-between gap-3 transition cursor-pointer disabled:opacity-55"
+                          >
+                            <span className="flex items-center gap-3 min-w-0 text-left">
+                              <span className="w-9 h-9 rounded-xl bg-[#D94126]/12 text-[#D94126] flex items-center justify-center shrink-0">
+                                <Share2 className="w-4 h-4" />
                               </span>
-                              {exporting === 'drive' && <Loader2 className="w-4 h-4 animate-spin" />}
-                            </button>
-
-                            {showDrivePicker && (
-                              <div className="rounded-2xl bg-[#F5F4F0]/80 dark:bg-[#232329] p-3 border border-[#E5E2DB] dark:border-[#2C2C32]">
-                                <DriveFolderPicker
-                                  accessToken={accessToken}
-                                  onUnauthorized={onUnauthorized}
-                                  onCancel={() => setShowDrivePicker(false)}
-                                  onConfirmSave={handleSaveToDriveFolder}
-                                  saving={exporting === 'drive'}
-                                />
-                              </div>
-                            )}
-
-                            {driveSavedLink && !showDrivePicker && (
-                              <a
-                                href={driveSavedLink.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="w-full h-10 px-3.5 rounded-xl bg-[#EEF6FF] dark:bg-[#1A2636] text-[#1A73E8] dark:text-[#8AB4F8] text-xs font-semibold flex items-center justify-between"
-                              >
-                                <span className="truncate">
-                                  Enregistré dans « {driveSavedLink.folder} »
+                              <span className="min-w-0">
+                                <span className="block text-sm font-semibold text-[#141413] dark:text-[#F5F4F0] truncate">
+                                  Partager le PDF
                                 </span>
-                                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                              </a>
-                            )}
-
-                            <button
-                              type="button"
-                              disabled={Boolean(exporting)}
-                              onClick={() => handleOpenInGmailDirect()}
-                              className="w-full h-12 px-4 rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126] flex items-center justify-between transition cursor-pointer disabled:opacity-55"
-                            >
-                              <span className="flex items-center gap-3 text-sm font-medium text-[#141413] dark:text-[#F5F4F0]">
-                                <GmailIcon className="w-5 h-5 shrink-0" />
-                                Ouvrir dans Gmail (PDF joint)
+                                <span className="block text-[11px] text-[#78716C] dark:text-[#A1A1AA] truncate">
+                                  Gmail, Mail, WhatsApp… (PDF joint)
+                                </span>
                               </span>
-                              {exporting === 'gmail-draft' ? (
-                                <Loader2 className="w-4 h-4 animate-spin text-[#D94126]" />
-                              ) : (
-                                <ExternalLink className="w-4 h-4 text-[#78716C]" />
-                              )}
-                            </button>
+                            </span>
+                            {exporting === 'share-pdf' ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-[#D94126] shrink-0" />
+                            ) : (
+                              <ExternalLink className="w-4 h-4 text-[#D94126] shrink-0" />
+                            )}
+                          </button>
+                        )}
 
-                            {gmailDraftUrl && (
-                              <a
-                                href={gmailDraftUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="w-full px-3.5 py-2.5 rounded-xl bg-[#FDF1EE] dark:bg-[#2A1916] border border-[#D94126]/20 text-[#D94126] dark:text-[#FF8A65] text-xs font-semibold flex items-center justify-between gap-2"
-                              >
+                        {/* Single Gmail slot: replaces itself cleanly after draft creation instead of stacking a duplicate button */}
+                        {gmailDraftUrl ? (
+                          <div className="flex items-center gap-2">
+                            <a
+                              href={gmailDraftUrl}
+                              target={isMobileDevice ? undefined : '_blank'}
+                              rel={isMobileDevice ? undefined : 'noopener noreferrer'}
+                              data-testid="open-gmail-draft-link"
+                              className="flex-1 min-h-[54px] px-4 py-2.5 rounded-2xl bg-[#FDF1EE] dark:bg-[#2A1916] border border-[#D94126]/30 hover:border-[#D94126] text-[#B9321A] dark:text-[#FF8A65] flex items-center justify-between gap-3 transition"
+                            >
+                              <span className="flex items-center gap-3 min-w-0 text-left">
+                                <GmailIcon className="w-5 h-5 shrink-0" />
                                 <span className="min-w-0">
-                                  <span className="block truncate">Ouvrir le brouillon Gmail</span>
-                                  <span className="block text-[10px] font-normal opacity-80 truncate">
-                                    Objet et PDF joint déjà prêts dans votre compte
+                                  <span className="block text-sm font-semibold truncate">
+                                    {isMobileDevice
+                                      ? 'Ouvrir l’app Gmail (Brouillons)'
+                                      : 'Ouvrir le brouillon Gmail'}
+                                  </span>
+                                  <span className="block text-[11px] opacity-80 truncate">
+                                    PDF et objet prêts dans votre compte
                                   </span>
                                 </span>
-                                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                              </a>
+                              </span>
+                              <ExternalLink className="w-4 h-4 shrink-0" />
+                            </a>
+                            <button
+                              type="button"
+                              disabled={Boolean(exporting) || isSigningIn}
+                              onClick={() => void handleOpenInGmailDirect()}
+                              aria-label="Recréer le brouillon Gmail"
+                              title="Recréer le brouillon"
+                              className="min-h-[54px] w-[48px] rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126] text-[#78716C] hover:text-[#D94126] flex items-center justify-center shrink-0 transition cursor-pointer disabled:opacity-50"
+                            >
+                              {exporting === 'gmail-draft' ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <RotateCw className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={Boolean(exporting) || isSigningIn}
+                            onClick={() => void handleOpenInGmailDirect()}
+                            data-testid="export-gmail-button"
+                            className="w-full min-h-[54px] px-4 py-2.5 rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126] flex items-center justify-between gap-3 transition cursor-pointer disabled:opacity-55"
+                          >
+                            <span className="flex items-center gap-3 min-w-0 text-left">
+                              <GmailIcon className="w-5 h-5 shrink-0" />
+                              <span className="min-w-0">
+                                <span className="block text-sm font-medium text-[#141413] dark:text-[#F5F4F0] truncate">
+                                  {isMobileDevice
+                                    ? 'Créer un brouillon Gmail'
+                                    : 'Ouvrir dans Gmail'}
+                                </span>
+                                <span className="block text-[11px] text-[#78716C] dark:text-[#A1A1AA] truncate">
+                                  {isMobileDevice
+                                    ? 'Enregistre le PDF joint dans Brouillons'
+                                    : 'Crée un brouillon avec le PDF joint'}
+                                </span>
+                              </span>
+                            </span>
+                            {exporting === 'gmail-draft' || isSigningIn ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-[#D94126] shrink-0" />
+                            ) : (
+                              <ExternalLink className="w-4 h-4 text-[#78716C] shrink-0" />
                             )}
-                          </>
+                          </button>
+                        )}
+
+                        {/* Single Google Drive slot: switches cleanly to confirmation link after upload */}
+                        {driveSavedLink && !showDrivePicker ? (
+                          <div className="flex items-center gap-2">
+                            <a
+                              href={driveSavedLink.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-testid="open-drive-saved-link"
+                              className="flex-1 min-h-[54px] px-4 py-2.5 rounded-2xl bg-[#EEF6FF] dark:bg-[#1A2636] border border-[#1A73E8]/25 hover:border-[#1A73E8] text-[#1A73E8] dark:text-[#8AB4F8] flex items-center justify-between gap-3 transition"
+                            >
+                              <span className="flex items-center gap-3 min-w-0 text-left">
+                                <GoogleDriveIcon className="w-5 h-5 shrink-0" />
+                                <span className="min-w-0">
+                                  <span className="block text-sm font-semibold truncate">
+                                    Ouvrir dans Google Drive
+                                  </span>
+                                  <span className="block text-[11px] opacity-80 truncate">
+                                    Enregistré dans « {driveSavedLink.folder} »
+                                  </span>
+                                </span>
+                              </span>
+                              <ExternalLink className="w-4 h-4 shrink-0" />
+                            </a>
+                            <button
+                              type="button"
+                              disabled={Boolean(exporting) || isSigningIn}
+                              onClick={() => void handleOpenDrivePickerClick()}
+                              aria-label="Enregistrer dans un autre dossier Drive"
+                              title="Enregistrer dans un autre dossier"
+                              className="min-h-[54px] w-[48px] rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#1A73E8] text-[#78716C] hover:text-[#1A73E8] flex items-center justify-center shrink-0 transition cursor-pointer disabled:opacity-50"
+                            >
+                              <FolderUp className="w-4 h-4" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={Boolean(exporting) || isSigningIn}
+                            onClick={() => void handleOpenDrivePickerClick()}
+                            data-testid="export-drive-button"
+                            className={`w-full min-h-[54px] px-4 py-2.5 rounded-2xl border flex items-center justify-between gap-3 transition cursor-pointer disabled:opacity-55 ${
+                              showDrivePicker
+                                ? 'border-[#1A73E8] bg-[#EEF6FF]/60 dark:bg-[#1A2636]/55'
+                                : 'border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#1A73E8]/60'
+                            }`}
+                          >
+                            <span className="flex items-center gap-3 min-w-0 text-left">
+                              <GoogleDriveIcon className="w-5 h-5 shrink-0" />
+                              <span className="min-w-0">
+                                <span className="block text-sm font-medium text-[#141413] dark:text-[#F5F4F0] truncate">
+                                  Enregistrer dans Google Drive
+                                </span>
+                                <span className="block text-[11px] text-[#78716C] dark:text-[#A1A1AA] truncate">
+                                  Choisir le dossier de destination
+                                </span>
+                              </span>
+                            </span>
+                            {exporting === 'drive' || isSigningIn ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-[#1A73E8] shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-[#78716C] shrink-0" />
+                            )}
+                          </button>
+                        )}
+
+                        {showDrivePicker && accessToken && (
+                          <div className="rounded-2xl bg-[#F5F4F0]/80 dark:bg-[#232329] p-3 border border-[#E5E2DB] dark:border-[#2C2C32]">
+                            <DriveFolderPicker
+                              accessToken={accessToken}
+                              onUnauthorized={onUnauthorized}
+                              onCancel={() => setShowDrivePicker(false)}
+                              onConfirmSave={handleSaveToDriveFolder}
+                              saving={exporting === 'drive'}
+                            />
+                          </div>
                         )}
                       </div>
                     </div>

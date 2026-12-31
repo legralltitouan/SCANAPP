@@ -333,6 +333,159 @@ export function applyEdgeAwareTextCrispen(
 }
 
 /**
+ * Dual-scale near-vector scan sharpener tuned for photographed text, logos, tables & signatures:
+ * - Combines fine (3x3) + medium (5x5) edge-aware deblur to tighten 2-4px smartphone optical defocus.
+ * - Gently steepens real stroke edges (high local contrast) without stair-stepping or ringing halos.
+ * - Leaves flat pure-white paper completely untouched (#FFFFFF) and smooth colored fills intact.
+ * - In 'bw' mode, also cleans isolated 1px dark sensor specks surrounded by pure white paper.
+ */
+export function applyVectorCrispScanFilter(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: { mode?: ScanLook; strength?: number } = {}
+): void {
+  const mode = options.mode ?? 'auto';
+  const strength = options.strength ?? (mode === 'bw' ? 0.92 : 0.86);
+  if (width < 6 || height < 6 || strength <= 0) return;
+
+  const isBw = mode === 'bw';
+  const rowStride = width * 4;
+  const src = new Uint8ClampedArray(data);
+
+  // Precompute a fast luminance buffer for contrast/halo gating & medium 5x5 blur
+  const total = width * height;
+  const luma = new Float32Array(total);
+  for (let p = 0; p < total; p++) {
+    const i = p * 4;
+    luma[p] = 0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2];
+  }
+
+  // Separable 5-tap blur on luminance (radius 2px, weights [1, 4, 6, 4, 1] / 16) for defocus halo estimation
+  const tmpBlur = new Float32Array(total);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const xm2 = x >= 2 ? x - 2 : 0;
+      const xm1 = x >= 1 ? x - 1 : 0;
+      const xp1 = x + 1 < width ? x + 1 : width - 1;
+      const xp2 = x + 2 < width ? x + 2 : width - 1;
+      tmpBlur[row + x] =
+        (luma[row + xm2] + luma[row + xm1] * 4 + luma[row + x] * 6 + luma[row + xp1] * 4 + luma[row + xp2]) * 0.0625;
+    }
+  }
+  const medBlur = new Float32Array(total);
+  for (let y = 0; y < height; y++) {
+    const ym2 = (y >= 2 ? y - 2 : 0) * width;
+    const ym1 = (y >= 1 ? y - 1 : 0) * width;
+    const y0 = y * width;
+    const yp1 = (y + 1 < height ? y + 1 : height - 1) * width;
+    const yp2 = (y + 2 < height ? y + 2 : height - 1) * width;
+    for (let x = 0; x < width; x++) {
+      medBlur[y0 + x] =
+        (tmpBlur[ym2 + x] + tmpBlur[ym1 + x] * 4 + tmpBlur[y0 + x] * 6 + tmpBlur[yp1 + x] * 4 + tmpBlur[yp2 + x]) * 0.0625;
+    }
+  }
+
+  for (let y = 1; y < height - 1; y++) {
+    const rowOff = y * rowStride;
+    const rowP = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const p = rowP + x;
+      const i = rowOff + x * 4;
+      const lC = luma[p];
+
+      // Fast skip for pure spotless paper regions
+      const lU = luma[p - width];
+      const lD = luma[p + width];
+      const lL = luma[p - 1];
+      const lR = luma[p + 1];
+      const lUL = luma[p - width - 1];
+      const lUR = luma[p - width + 1];
+      const lDL = luma[p + width - 1];
+      const lDR = luma[p + width + 1];
+
+      const localMin = Math.min(lC, lU, lD, lL, lR, lUL, lUR, lDL, lDR);
+      const localMax = Math.max(lC, lU, lD, lL, lR, lUL, lUR, lDL, lDR);
+      const contrast = localMax - localMin;
+
+      // Protect smooth paper texture and flat uniform colored areas from grain
+      if (contrast < 9 || (lC >= 252 && localMin >= 248)) continue;
+
+      // Dual-scale unsharp residual on luminance (fine 3x3 + medium 5x5)
+      const fineBlur = (lC * 4 + (lU + lD + lL + lR) * 2 + lUL + lUR + lDL + lDR) * 0.0625;
+      const fineDiff = lC - fineBlur;
+      const medDiff = lC - medBlur[p];
+      const dualDiff = fineDiff * 0.62 + medDiff * 0.38;
+
+      if (Math.abs(dualDiff) < 1.5 && contrast < 20) continue;
+
+      // Scale sharpening smoothly with edge strength, stronger on blurred text strokes
+      const edgeGate = clamp((contrast - 8) / 36, 0.25, 1.4);
+      let lDelta = clamp(dualDiff * strength * edgeGate, -62, 62);
+
+      // Gentle near-vector stroke steepening strictly around high-contrast ink/shape edges:
+      // pushes dark edge pixels deeper toward crisp ink core and bright fringe pixels cleaner toward paper.
+      if (contrast >= 22) {
+        const edgeMid = (localMin + localMax) * 0.5;
+        const normPos = (lC - edgeMid) / Math.max(12, contrast * 0.5);
+        const steepAmt = (isBw ? 0.36 : 0.24) * strength * clamp((contrast - 20) / 80, 0.2, 1);
+        lDelta += clamp(normPos * steepAmt * contrast * 0.38, -28, 28);
+      }
+
+      const targetLuma = clamp(lC + lDelta, 0, 255);
+      // Clean faint white-adjacent halo right next to razor-sharp dark ink strokes
+      const snappedLuma =
+        localMin < 150 && targetLuma > 236 && contrast > 55
+          ? 255
+          : localMax > 190 && targetLuma < 24 && contrast > 80
+          ? 8
+          : targetLuma;
+
+      const deltaApplied = snappedLuma - lC;
+      if (isBw) {
+        const v = Math.round(snappedLuma);
+        data[i] = v;
+        data[i + 1] = v;
+        data[i + 2] = v;
+      } else {
+        // Apply luminance-preserving edge shift across RGB so colored stamps, logos & highlights stay vibrant
+        data[i] = Math.round(clamp(src[i] + deltaApplied, 0, 255));
+        data[i + 1] = Math.round(clamp(src[i + 1] + deltaApplied, 0, 255));
+        data[i + 2] = Math.round(clamp(src[i + 2] + deltaApplied, 0, 255));
+      }
+    }
+  }
+
+  // Remove isolated 1px dark sensor specks in B&W scans without touching thin letters or dots on 'i'
+  if (isBw) {
+    const cleanCopy = new Uint8ClampedArray(data);
+    for (let y = 1; y < height - 1; y++) {
+      const rowOff = y * rowStride;
+      for (let x = 1; x < width - 1; x++) {
+        const i = rowOff + x * 4;
+        if (cleanCopy[i] >= 220) continue;
+        // Count how many of the 8 neighbors are dark (< 232)
+        let darkNeighbors = 0;
+        if (cleanCopy[i - rowStride - 4] < 232) darkNeighbors++;
+        if (cleanCopy[i - rowStride] < 232) darkNeighbors++;
+        if (cleanCopy[i - rowStride + 4] < 232) darkNeighbors++;
+        if (cleanCopy[i - 4] < 232) darkNeighbors++;
+        if (cleanCopy[i + 4] < 232) darkNeighbors++;
+        if (cleanCopy[i + rowStride - 4] < 232) darkNeighbors++;
+        if (cleanCopy[i + rowStride] < 232) darkNeighbors++;
+        if (cleanCopy[i + rowStride + 4] < 232) darkNeighbors++;
+        if (darkNeighbors === 0) {
+          data[i] = 255;
+          data[i + 1] = 255;
+          data[i + 2] = 255;
+        }
+      }
+    }
+  }
+}
+
+/**
  * Lossless 90/180/270 degree orthogonal pixel buffer rotation (zero resampling blur).
  */
 export function rotateRgbaOrthogonal(
@@ -421,28 +574,28 @@ export function normalizeFlatbedPixel(
   const luma = 0.299 * nr + 0.587 * ng + 0.114 * nb;
 
   if (look === 'bw') {
-    // Crisp high-contrast monochrome print curve that erases creases completely
-    const t = clamp((luma - 122) / (206 - 122), 0, 1);
+    // Smooth, continuous C1 anti-aliased ramp (zero stair-step cliff!) for crisp vector-like letters & shapes
+    const t = clamp((luma - 124) / (216 - 124), 0, 1);
     const smooth = t * t * (3 - 2 * t);
-    const out = Math.round(smooth > 0.68 ? 255 : smooth * 224);
+    const out = Math.round(10 + smooth * 245);
     return [out, out, out];
   }
 
-  // 'auto' ("Original") look: preserve authentic colors & crisp ink while snapping
-  // low-saturation grey shadows/folds/creases seamlessly to spotless pure white (#FFFFFF).
+  // 'auto' ("Original") look: preserve authentic colors & faint printed lines/pencil while snapping
+  // off-white paper folds & creases seamlessly to spotless pure white (#FFFFFF).
   const maxC = Math.max(nr, ng, nb);
   const minC = Math.min(nr, ng, nb);
   const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
 
   let whiteSnap = 0;
-  if (sat < 0.16 && luma > 196) {
-    // Aggressively bleach low-saturation paper folds & subtle creases to pure white
-    whiteSnap = clamp((luma - 196) / 30, 0, 1);
-  } else if (luma > 224) {
-    whiteSnap = clamp((luma - 224) / 28, 0, 1);
+  if (sat < 0.16 && luma > 214) {
+    // Bleach true off-white paper folds/creases to pure white by luma 226 without erasing faint gray text (180..214)
+    whiteSnap = clamp((luma - 214) / 12, 0, 1);
+  } else if (luma > 230) {
+    whiteSnap = clamp((luma - 230) / 20, 0, 1);
   }
 
-  const inkDeepen = luma < 180 ? 0.66 + (luma / 180) * 0.34 : 1;
+  const inkDeepen = luma < 214 ? 0.62 + (luma / 214) * 0.38 : 1;
   const satBoost = luma < 216 ? 1.14 : 0.65;
 
   const mapCh = (ch: number) => {

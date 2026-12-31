@@ -5,19 +5,24 @@ import {
   pickBestAvailableModel,
   type GeminiModelInfo,
 } from './aiSettings';
+import {
+  buildModelCascadeCandidates,
+  classifyGeminiError,
+  extractJsonObject,
+  formatCascadeExhaustedMessage,
+  ModelCooldownTracker,
+  type AiTaskKind,
+  type GeminiErrorKind,
+} from './aiCascade';
 import { cosineSimilarity, normalizeCategoryTag, stripBoldMarkers } from './scannerMath';
+import { assessOcrCoverage, pickRicherOcrResult, sanitizeOcrBlocks } from './ocrCoverage';
 
 let cachedLiveModels: GeminiModelInfo[] | null = null;
+const clientCooldowns = new ModelCooldownTracker();
 
 function isJsonResponse(res: Response): boolean {
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   return ct.includes('application/json');
-}
-
-function stripJsonCodeFences(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('```')) return trimmed;
-  return trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
 }
 
 function buildAiHeaders(): Record<string, string> {
@@ -28,12 +33,17 @@ function buildAiHeaders(): Record<string, string> {
   if (prefs.apiKey) {
     headers['x-user-gemini-key'] = prefs.apiKey;
   }
+  // Only pin a specific model when the user explicitly chose manual mode.
+  // In auto mode, let the server's task-aware cascade & cooldown tracker choose.
   if (prefs.modelMode === 'manual' && prefs.selectedModel) {
     headers['x-user-gemini-model'] = prefs.selectedModel;
-  } else if (cachedLiveModels && cachedLiveModels.length > 0) {
-    headers['x-user-gemini-model'] = pickBestAvailableModel(cachedLiveModels, '', 'auto');
   }
   return headers;
+}
+
+function clientScopeKey(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  return trimmed.length > 10 ? `user:${trimmed.slice(-10)}` : 'user:default';
 }
 
 export async function fetchAvailableGeminiModels(apiKeyOverride?: string): Promise<{
@@ -137,75 +147,99 @@ async function resolveBrowserDirectModel(): Promise<string> {
   return DEFAULT_AUTO_MODEL;
 }
 
-const CLIENT_CASCADE_FALLBACK_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-3.5-flash-lite',
-  'gemini-flash-latest',
-];
-
 async function callDirectGeminiJson(
   apiKey: string,
   primaryModel: string,
+  task: AiTaskKind,
+  mode: 'auto' | 'manual',
   body: Record<string, unknown>,
   signal?: AbortSignal
-): Promise<Record<string, unknown>> {
-  const modelsToTry = [
-    primaryModel,
-    ...CLIENT_CASCADE_FALLBACK_MODELS.filter((m) => m !== primaryModel),
-  ];
-  let lastErr: Error = new Error('Erreur API Gemini.');
+): Promise<{ parsed: Record<string, unknown>; model: string }> {
+  const scope = clientScopeKey(apiKey);
+  const candidates = buildModelCascadeCandidates({
+    task,
+    preferredModel: mode === 'manual' ? primaryModel : undefined,
+    mode,
+    liveModels: cachedLiveModels?.map((m) => m.id) || [],
+    cooldownMap: clientCooldowns.getActiveCooldowns(scope),
+  });
 
-  for (const m of modelsToTry) {
+  let lastKind: GeminiErrorKind = 'other';
+  let lastMessage = 'Erreur API Gemini.';
+
+  for (const m of candidates) {
+    const attemptController = new AbortController();
+    const timeoutId = window.setTimeout(() => attemptController.abort(), 35_000);
+    const onParentAbort = () => attemptController.abort();
+    if (signal) {
+      if (signal.aborted) {
+        window.clearTimeout(timeoutId);
+        throw signal.reason || new Error('Requête annulée.');
+      }
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          signal,
+          signal: attemptController.signal,
           body: JSON.stringify(body),
         }
       );
       const data = (await res.json().catch(() => ({}))) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string; functionCall?: { name: string; args?: Record<string, unknown> } }> } }>;
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{
+              text?: string;
+              functionCall?: { name: string; args?: Record<string, unknown> };
+            }>;
+          };
+        }>;
         error?: { message?: string; status?: string };
       };
       if (!res.ok) {
         const msg = data.error?.message || `HTTP ${res.status}`;
-        const lower = msg.toLowerCase();
-        if (
-          res.status === 404 ||
-          res.status === 400 ||
-          lower.includes('not found') ||
-          lower.includes('not supported') ||
-          lower.includes('unsupported')
-        ) {
-          lastErr = new Error(msg);
+        const classified = classifyGeminiError(msg, res.status);
+        lastKind = classified.kind;
+        lastMessage = classified.message;
+        if (classified.cooldownMs > 0) {
+          clientCooldowns.markCooldown(scope, m, classified.cooldownMs);
+        }
+        if (classified.retryable) {
           continue;
         }
-        throw new Error(msg);
+        throw new Error(formatCascadeExhaustedMessage(lastKind, lastMessage, true));
       }
       const parts = data.candidates?.[0]?.content?.parts || [];
-      const rawText = stripJsonCodeFences(parts.map((p) => p.text || '').join(''));
-      const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
-      return parsed;
+      const rawText = parts.map((p) => p.text || '').join('');
+      const jsonText = extractJsonObject(rawText);
+      const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      clientCooldowns.clear(scope, m);
+      return { parsed, model: m };
     } catch (err) {
       if (signal?.aborted) throw err;
-      lastErr = err instanceof Error ? err : new Error(String(err));
-      const lower = lastErr.message.toLowerCase();
-      if (
-        lower.includes('not found') ||
-        lower.includes('not supported') ||
-        lower.includes('404') ||
-        lower.includes('unsupported')
-      ) {
+      const classified = classifyGeminiError(err);
+      lastKind = classified.kind;
+      lastMessage = classified.message;
+      if (classified.cooldownMs > 0) {
+        clientCooldowns.markCooldown(scope, m, classified.cooldownMs);
+      }
+      if (classified.retryable) {
         continue;
       }
-      throw err;
+      throw new Error(formatCascadeExhaustedMessage(lastKind, lastMessage, true));
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (signal) {
+        signal.removeEventListener('abort', onParentAbort);
+      }
     }
   }
-  throw lastErr;
+
+  throw new Error(formatCascadeExhaustedMessage(lastKind, lastMessage, true));
 }
 
 async function directFallbackAiPost(
@@ -227,71 +261,102 @@ async function directFallbackAiPost(
       mimeType = 'image/jpeg',
       existingCategories = [],
       galleryContext = [],
+      focusRegionOnly = false,
     } = payload as {
       imageBase64: string;
       mimeType?: string;
       existingCategories?: string[];
       galleryContext?: Array<{ id?: string; title?: string; category?: string; summary?: string }>;
+      focusRegionOnly?: boolean;
     };
-    const knownTags = Array.isArray(existingCategories)
+    const knownTags = !focusRegionOnly && Array.isArray(existingCategories)
       ? existingCategories.filter((c) => typeof c === 'string' && c !== 'Tous' && c !== 'Autre').slice(0, 25)
       : [];
-    const peerOthers = Array.isArray(galleryContext)
+    const peerOthers = !focusRegionOnly && Array.isArray(galleryContext)
       ? galleryContext
           .filter((d) => d && typeof d.id === 'string' && normalizeCategoryTag(d.category) === 'Autre')
           .slice(0, 16)
       : [];
-    const categoryHint =
-      knownTags.length > 0
-        ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise EXACTEMENT son nom si pertinent.`
-        : 'Aucune catégorie créée pour l’instant.';
+    const categoryHint = focusRegionOnly
+      ? 'Réponds exactement "Autre".'
+      : knownTags.length > 0
+      ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise EXACTEMENT son nom si pertinent.`
+      : 'Aucune catégorie créée pour l’instant.';
 
-    const parsed = await callDirectGeminiJson(
-      prefs.apiKey,
-      model,
-      {
-        systemInstruction: {
-          parts: [
-            {
-              text: 'Tu es un moteur OCR géométrique haute précision. Retourne strictement un objet JSON valide.',
-            },
-          ],
-        },
-        contents: [
-          {
-            role: 'user',
+    const runDirectOcr = (recoveryHint?: string) =>
+      callDirectGeminiJson(
+        prefs.apiKey,
+        model,
+        'ocr',
+        prefs.modelMode,
+        {
+          systemInstruction: {
             parts: [
-              { inlineData: { mimeType, data: imageBase64 } },
               {
-                text: `Analyse ce document scanné. Retourne un JSON avec: title (titre concis en français), category (${categoryHint}; sinon "Autre"), promotedDocIds (ids parmi ${JSON.stringify(peerOthers)} à regrouper, sinon []), language, summary (2 phrases max), ocrText, blocks (liste { text, box: [ymin,xmin,ymax,xmax] 0..1000, bold, italic, underline, fontStyle: "sans"|"serif"|"mono", weight, align, angleDeg }), keyFields ([{label,value}]), actionItems ([string]), tags ([string]).`,
+                text: 'Tu es un moteur OCR géométrique EXHAUSTIF haute précision. Ne saute AUCUNE ligne visible (en-têtes, paragraphes, marges, tableaux, badges, tampons, logos avec texte, pieds de page, lignes inclinées ou partielles). Chaque ligne visible doit apparaître à la fois dans "ocrText" et dans "blocks" (correspondance 1 pour 1). Retourne strictement un objet JSON valide.',
               },
             ],
           },
-        ],
-        generationConfig: { responseMimeType: 'application/json' },
-      },
-      signal
-    );
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType, data: imageBase64 } },
+                {
+                  text: [
+                    focusRegionOnly
+                      ? 'Zoom sur une zone précise d’un document : extrais TOUTES les lignes lisibles avec leurs coordonnées [ymin,xmin,ymax,xmax] précises sur 0..1000.'
+                      : 'Analyse intégralement ce document scanné du haut jusqu’en bas sans oublier aucune ligne.',
+                    recoveryHint || '',
+                    `Retourne un JSON avec: title (titre concis en français), category (${categoryHint}; sinon "Autre"), promotedDocIds (ids parmi ${JSON.stringify(peerOthers)} à regrouper, sinon []), language, summary (2 phrases max), ocrText (transcription intégrale fidèle ligne par ligne), blocks (liste EXHAUSTIVE { text, box: [ymin,xmin,ymax,xmax] 0..1000, bold, italic, underline, fontStyle: "sans"|"serif"|"mono", weight, align, angleDeg }), keyFields ([{label,value}]), actionItems ([string]), tags ([string]).`,
+                  ]
+                    .filter(Boolean)
+                    .join('\n\n'),
+                },
+              ],
+            },
+          ],
+          generationConfig: { responseMimeType: 'application/json' },
+        },
+        signal
+      );
 
-    const blocksRaw = Array.isArray(parsed.blocks) ? parsed.blocks : [];
-    const blocks = blocksRaw
-      .map((b: Record<string, unknown>) => {
-        const cleanText = stripBoldMarkers(String(b.text || '').trim());
-        const box = Array.isArray(b.box) && b.box.length === 4 ? b.box.map(Number) : null;
-        if (!cleanText || !box) return null;
-        return {
-          text: cleanText,
-          box,
-          bold: Boolean(b.bold),
-          italic: Boolean(b.italic),
-          underline: Boolean(b.underline),
-          fontStyle: b.fontStyle === 'serif' || b.fontStyle === 'mono' ? b.fontStyle : 'sans',
-          weight: b.bold ? 'bold' : 'normal',
-          align: b.align === 'center' || b.align === 'right' ? b.align : 'left',
-          angleDeg: Number.isFinite(Number(b.angleDeg)) ? Number(b.angleDeg) : 0,
-        };
-      })
-      .filter(Boolean);
+    const parseDirect = (parsed: Record<string, unknown>) => {
+      const blocks = sanitizeOcrBlocks(Array.isArray(parsed.blocks) ? parsed.blocks : []);
+      const parsedOcrText = stripBoldMarkers(String(parsed.ocrText || '').trim());
+      const ocrText =
+        parsedOcrText ||
+        blocks
+          .map((b) => b.text)
+          .filter(Boolean)
+          .join('\n');
+      return { parsed, blocks, ocrText };
+    };
+
+    const first = await runDirectOcr();
+    let usedModel = first.model;
+    let best = parseDirect(first.parsed);
+    const cov = assessOcrCoverage(best.blocks, best.ocrText);
+
+    if (!focusRegionOnly && cov.shouldRetryStronger && prefs.modelMode === 'auto') {
+      try {
+        const retry = await runDirectOcr(
+          cov.reason === 'missing_blocks'
+            ? `ATTENTION : passe précédente sans bloc localisé malgré ${cov.ocrWordCount} mots. Remplis "blocks" pour CHAQUE ligne.`
+            : `ATTENTION : passe précédente incomplète (${cov.blockCount} blocs, ${Math.round(cov.coverageRatio * 100)}% couverts). Extrais 100% des lignes visibles du haut en bas.`
+        );
+        const second = parseDirect(retry.parsed);
+        const merged = pickRicherOcrResult(best, second);
+        if (merged !== best) {
+          best = merged;
+          usedModel = retry.model;
+        }
+      } catch {
+        // Keep first result if recovery fails
+      }
+    }
+
+    const { parsed, blocks, ocrText } = best;
 
     return {
       result: {
@@ -300,13 +365,13 @@ async function directFallbackAiPost(
         promotedDocIds: Array.isArray(parsed.promotedDocIds) ? parsed.promotedDocIds : [],
         language: String(parsed.language || 'Français'),
         summary: String(parsed.summary || ''),
-        ocrText: stripBoldMarkers(String(parsed.ocrText || '')),
+        ocrText,
         blocks,
         keyFields: Array.isArray(parsed.keyFields) ? parsed.keyFields.slice(0, 6) : [],
         actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems.slice(0, 5) : [],
         tags: Array.isArray(parsed.tags) ? parsed.tags.slice(0, 5) : [],
       },
-      model,
+      model: usedModel,
     };
   }
 
@@ -315,9 +380,11 @@ async function directFallbackAiPost(
       blocks: Array<{ text?: string; formattedText?: string; box: number[]; bold?: boolean; italic?: boolean; underline?: boolean; fontStyle?: string; weight?: string; align?: string; angleDeg?: number }>;
       targetLanguage: string;
     };
-    const parsed = await callDirectGeminiJson(
+    const { parsed, model: usedModel } = await callDirectGeminiJson(
       prefs.apiKey,
       model,
+      'translate',
+      prefs.modelMode,
       {
         systemInstruction: {
           parts: [
@@ -366,7 +433,7 @@ async function directFallbackAiPost(
       translatedBlocks,
       translatedText: translatedBlocks.map((b) => b.text).join('\n'),
       targetLanguage,
-      model,
+      model: usedModel,
     };
   }
 
@@ -376,9 +443,11 @@ async function directFallbackAiPost(
       mimeType: string;
       fileName?: string;
     };
-    const parsed = await callDirectGeminiJson(
+    const { parsed, model: usedModel } = await callDirectGeminiJson(
       prefs.apiKey,
       model,
+      'analysis',
+      prefs.modelMode,
       {
         contents: [
           {
@@ -401,7 +470,7 @@ async function directFallbackAiPost(
         category: normalizeCategoryTag(parsed.category),
         promotedDocIds: [],
       },
-      model,
+      model: usedModel,
     };
   }
 
@@ -420,9 +489,11 @@ async function directFallbackAiPost(
       .filter((d) => d && typeof d.id === 'string' && normalizeCategoryTag(d.category) === 'Autre')
       .slice(0, 24);
     if (others.length === 0) return { assignments: [] };
-    const parsed = await callDirectGeminiJson(
+    const { parsed } = await callDirectGeminiJson(
       prefs.apiKey,
       model,
+      'recluster',
+      prefs.modelMode,
       {
         contents: [
           {
@@ -599,20 +670,37 @@ export async function postAiChatStream(
     .filter(Boolean)
     .join('\n');
 
-  const modelsToTry = [
-    model,
-    ...CLIENT_CASCADE_FALLBACK_MODELS.filter((m) => m !== model),
-  ];
-  let lastErrResp: Response | null = null;
+  const scope = clientScopeKey(prefs.apiKey);
+  const candidates = buildModelCascadeCandidates({
+    task: 'chat',
+    preferredModel: prefs.modelMode === 'manual' ? model : undefined,
+    mode: prefs.modelMode,
+    liveModels: cachedLiveModels?.map((m) => m.id) || [],
+    cooldownMap: clientCooldowns.getActiveCooldowns(scope),
+  });
+  let lastKind: GeminiErrorKind = 'other';
+  let lastStatus = 500;
+  let lastMessage = 'Erreur API Gemini.';
 
-  for (const m of modelsToTry) {
+  for (const m of candidates) {
+    const attemptController = new AbortController();
+    const timeoutId = window.setTimeout(() => attemptController.abort(), 35_000);
+    const onParentAbort = () => attemptController.abort();
+    if (signal) {
+      if (signal.aborted) {
+        window.clearTimeout(timeoutId);
+        throw signal.reason || new Error('Requête annulée.');
+      }
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
     try {
       const upstream = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(prefs.apiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          signal,
+          signal: attemptController.signal,
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: systemText }] },
             contents: messages.slice(-12).map((msg) => ({
@@ -627,49 +715,62 @@ export async function postAiChatStream(
         error?: { message?: string };
       };
       if (!upstream.ok) {
-        const errorMsg = data.error?.message || 'Erreur API Gemini.';
-        const lowerErr = errorMsg.toLowerCase();
-        if (
-          upstream.status === 404 ||
-          upstream.status === 400 ||
-          lowerErr.includes('not found') ||
-          lowerErr.includes('not supported') ||
-          lowerErr.includes('unsupported')
-        ) {
-          lastErrResp = new Response(JSON.stringify({ error: errorMsg }), {
-            status: upstream.status,
-            headers: { 'Content-Type': 'application/json' },
-          });
+        const errorMsg = data.error?.message || `HTTP ${upstream.status}`;
+        const classified = classifyGeminiError(errorMsg, upstream.status);
+        lastKind = classified.kind;
+        lastStatus = upstream.status;
+        lastMessage = classified.message;
+        if (classified.cooldownMs > 0) {
+          clientCooldowns.markCooldown(scope, m, classified.cooldownMs);
+        }
+        if (classified.retryable) {
           continue;
         }
-        return new Response(JSON.stringify({ error: errorMsg }), {
-          status: upstream.status,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({
+            error: formatCascadeExhaustedMessage(lastKind, lastMessage, true),
+          }),
+          { status: upstream.status, headers: { 'Content-Type': 'application/json' } }
+        );
       }
       const reply =
         data.candidates?.[0]?.content?.parts
           ?.map((p) => p.text || '')
           .join('')
           .trim() || '';
-      return new Response(JSON.stringify({ reply }), {
+      clientCooldowns.clear(scope, m);
+      return new Response(JSON.stringify({ reply, model: m }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     } catch (err) {
       if (signal?.aborted) throw err;
-      lastErrResp = new Response(
-        JSON.stringify({ error: err instanceof Error ? err.message : 'Erreur API Gemini.' }),
-        { status: 500, headers: { 'Content-Type': 'application/json' } }
-      );
+      const classified = classifyGeminiError(err);
+      lastKind = classified.kind;
+      lastMessage = classified.message;
+      if (classified.cooldownMs > 0) {
+        clientCooldowns.markCooldown(scope, m, classified.cooldownMs);
+      }
+      if (!classified.retryable) {
+        return new Response(
+          JSON.stringify({
+            error: formatCascadeExhaustedMessage(lastKind, lastMessage, true),
+          }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (signal) {
+        signal.removeEventListener('abort', onParentAbort);
+      }
     }
   }
 
-  return (
-    lastErrResp ||
-    new Response(JSON.stringify({ error: 'Tous les modèles Gemini candidats ont échoué.' }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' },
-    })
+  return new Response(
+    JSON.stringify({
+      error: formatCascadeExhaustedMessage(lastKind, lastMessage, true),
+    }),
+    { status: lastKind === 'quota' ? 429 : lastStatus, headers: { 'Content-Type': 'application/json' } }
   );
 }

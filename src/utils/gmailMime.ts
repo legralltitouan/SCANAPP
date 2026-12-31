@@ -127,3 +127,50 @@ export function buildGmailDraftOpenUrl(messageId: string, userEmail?: string): s
   const cleanId = messageId.trim();
   return cleanId ? `${base}#inbox?compose=${encodeURIComponent(cleanId)}` : `${base}#drafts`;
 }
+
+export type MobilePlatform = 'ios' | 'android' | 'desktop';
+
+export function detectMobilePlatform(
+  userAgent?: string,
+  platform?: string,
+  maxTouchPoints?: number
+): MobilePlatform {
+  const ua =
+    typeof userAgent === 'string'
+      ? userAgent
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent || ''
+        : '';
+  const plat =
+    typeof platform === 'string'
+      ? platform
+      : typeof navigator !== 'undefined'
+        ? navigator.platform || ''
+        : '';
+  const touches =
+    typeof maxTouchPoints === 'number'
+      ? maxTouchPoints
+      : typeof navigator !== 'undefined'
+        ? navigator.maxTouchPoints || 0
+        : 0;
+
+  if (/android/i.test(ua)) return 'android';
+  if (/iphone|ipad|ipod/i.test(ua)) return 'ios';
+  // iPadOS 13+ reports MacIntel with touch points
+  if (/mac/i.test(plat) && touches > 1) return 'ios';
+  return 'desktop';
+}
+
+export function buildGmailMobileAppUrl(
+  platform: MobilePlatform,
+  fallbackWebUrl?: string
+): string {
+  if (platform === 'ios') {
+    return 'googlegmail://';
+  }
+  if (platform === 'android') {
+    return 'intent://#Intent;scheme=googlegmail;package=com.google.android.gm;end';
+  }
+  return fallbackWebUrl?.trim() || 'https://mail.google.com/mail/u/0/#drafts';
+}
+

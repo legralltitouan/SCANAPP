@@ -6,6 +6,7 @@ import {
   toJpegDataUrl,
 } from '../utils/imageProcessor';
 import { postAiChatStream, postAiJson } from '../utils/aiClient';
+import { runRobustPageOcr } from '../utils/robustOcr';
 import { normalizeCategoryTag } from '../utils/scannerMath';
 
 export type TranslationPhase = 'idle' | 'ocr' | 'translating' | 'rendering' | 'revealing';
@@ -556,48 +557,46 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
         let baseMetaUpdate: Partial<ScannedDocument> = {};
 
         if (needsOcr) {
-          const { base64 } = await toJpegDataUrl(baseImage, 1800);
+          const robust = await runRobustPageOcr({
+            imageUrl: baseImage,
+            rawFallbackUrl: page.rawDataUrl,
+            existingCategories,
+            galleryContext,
+            signal: controller.signal,
+          });
           if (controller.signal.aborted) return;
-
-          const ocrData = await postAiJson<{
-            result?: {
-              blocks?: OcrBlock[];
-              category?: string;
-              promotedDocIds?: string[];
-              ocrText?: string;
-              summary?: string;
-              language?: string;
-            };
-          }>(
-            'ocr-layout',
-            {
-              imageBase64: base64,
-              mimeType: 'image/jpeg',
-              existingCategories,
-              galleryContext,
-            },
-            controller.signal
-          );
-          if (controller.signal.aborted) return;
-          const ocrResult = ocrData?.result;
-          if (!ocrResult) {
+          const ocrResult = robust.result;
+          if (!ocrResult && !robust.hasExtractedText) {
             throw new Error('Analyse OCR impossible.');
           }
-          sourceBlocks = Array.isArray(ocrResult.blocks) ? ocrResult.blocks : [];
+          sourceBlocks = robust.blocks;
           if (sourceBlocks.length === 0) {
-            throw new Error('Aucun texte détecté à traduire sur cette image.');
+            if (robust.ocrText) {
+              onPatchDocument(doc.id, (prevDoc) => ({
+                ...prevDoc,
+                ocrText: robust.ocrText || prevDoc.ocrText,
+                summary: prevDoc.summary || ocrResult?.summary || '',
+                language: ocrResult?.language || prevDoc.language,
+                updatedAt: new Date().toISOString(),
+              }));
+            }
+            throw new Error(
+              robust.ocrText
+                ? 'Le texte a été extrait mais sa position exacte n’a pas pu être replacée visuellement.'
+                : 'Aucun texte détecté à traduire sur cette image.'
+            );
           }
-          const resolvedCategory = normalizeCategoryTag(ocrResult.category);
-          const promotedIds: string[] = Array.isArray(ocrResult.promotedDocIds)
-            ? ocrResult.promotedDocIds
+          const resolvedCategory = normalizeCategoryTag(ocrResult?.category);
+          const promotedIds: string[] = Array.isArray(ocrResult?.promotedDocIds)
+            ? ocrResult!.promotedDocIds
             : [];
           if (promotedIds.length > 0 && resolvedCategory !== 'Autre') {
             onPromotedDocs?.(resolvedCategory, promotedIds);
           }
           baseMetaUpdate = {
-            ocrText: ocrResult.ocrText || doc.ocrText || '',
-            summary: doc.summary || ocrResult.summary || '',
-            language: ocrResult.language || doc.language,
+            ocrText: robust.ocrText || doc.ocrText || '',
+            summary: doc.summary || ocrResult?.summary || '',
+            language: ocrResult?.language || doc.language,
             ...(doc.category === 'Autre' || doc.category === 'Documents'
               ? { category: resolvedCategory }
               : {}),
