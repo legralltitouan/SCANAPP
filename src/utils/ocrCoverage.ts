@@ -22,6 +22,20 @@ export interface UncoveredInkReport {
   bands: UncoveredInkBand[];
 }
 
+export interface UncoveredInkRegion {
+  box: [number, number, number, number]; // normalized [ymin, xmin, ymax, xmax] 0..1000
+  inkScore: number;
+  areaRatio: number;
+  cellCount: number;
+}
+
+export interface UncoveredInkGridReport {
+  uncoveredRatio: number;
+  totalTextCells: number;
+  uncoveredTextCells: number;
+  regions: UncoveredInkRegion[];
+}
+
 function normalizeWords(input: string): string[] {
   return input
     .toLowerCase()
@@ -259,17 +273,112 @@ function textSimilarity(a: string, b: string): number {
 }
 
 /**
- * Merge two sets of OCR blocks, keeping the richer block on overlapping duplicates
- * and preserving newly discovered missed lines in reading order.
+ * Check if a candidate OCR box merges multiple visually distinct single-line blocks.
+ */
+function findSplitChildrenIndices(
+  parent: OcrBlock,
+  others: readonly OcrBlock[]
+): number[] {
+  const parentH = Math.max(1, parent.box[2] - parent.box[0]);
+  const children: number[] = [];
+  for (let i = 0; i < others.length; i++) {
+    const c = others[i];
+    if (!c?.box || c.box.length !== 4) continue;
+    const ch = Math.max(1, c.box[2] - c.box[0]);
+    if (ch >= parentH * 0.72) continue;
+    const ovMin = boxOverlapMin(parent.box, c.box);
+    if (ovMin >= 0.55) {
+      children.push(i);
+    }
+  }
+  if (children.length < 2) return [];
+  // Ensure at least two children occupy clearly distinct vertical rows (not duplicate overlapping boxes)
+  let distinctRows = 1;
+  const sorted = children
+    .map((idx) => others[idx])
+    .sort((a, b) => (a.box[0] + a.box[2]) / 2 - (b.box[0] + b.box[2]) / 2);
+  let lastCy = (sorted[0].box[0] + sorted[0].box[2]) / 2;
+  for (let k = 1; k < sorted.length; k++) {
+    const cy = (sorted[k].box[0] + sorted[k].box[2]) / 2;
+    const minH = Math.max(8, Math.min(sorted[k - 1].box[2] - sorted[k - 1].box[0], sorted[k].box[2] - sorted[k].box[0]));
+    if (cy - lastCy >= minH * 0.55) {
+      distinctRows++;
+      lastCy = cy;
+    }
+  }
+  return distinctRows >= 2 ? children : [];
+}
+
+/**
+ * Detect whether a set of blocks cleanly splits into two side-by-side columns
+ * (e.g. facing book pages or bilingual split screenshot) so reading order stays
+ * Left column top-to-bottom -> Right column top-to-bottom instead of interleaving.
+ */
+function sortBlocksInReadingOrder(blocks: OcrBlock[]): OcrBlock[] {
+  if (blocks.length < 4) {
+    return blocks.sort((a, b) => {
+      const rowTol = Math.max(10, Math.min(a.box[2] - a.box[0], b.box[2] - b.box[0]) * 0.5);
+      if (Math.abs(a.box[0] - b.box[0]) > rowTol) return a.box[0] - b.box[0];
+      return a.box[1] - b.box[1];
+    });
+  }
+
+  // Test for a clear vertical split around x in [330..620] where very few blocks cross the divider
+  let bestSplit = -1;
+  let bestScore = 0;
+  for (let splitX = 340; splitX <= 620; splitX += 20) {
+    let leftCount = 0;
+    let rightCount = 0;
+    let crossing = 0;
+    for (const b of blocks) {
+      if (b.box[3] <= splitX + 12) leftCount++;
+      else if (b.box[1] >= splitX - 12) rightCount++;
+      else crossing++;
+    }
+    if (leftCount >= 3 && rightCount >= 3 && crossing <= Math.max(1, Math.floor(blocks.length * 0.08))) {
+      const balance = Math.min(leftCount, rightCount);
+      if (balance > bestScore) {
+        bestScore = balance;
+        bestSplit = splitX;
+      }
+    }
+  }
+
+  const cmpRow = (a: OcrBlock, b: OcrBlock) => {
+    const rowTol = Math.max(10, Math.min(a.box[2] - a.box[0], b.box[2] - b.box[0]) * 0.5);
+    if (Math.abs(a.box[0] - b.box[0]) > rowTol) return a.box[0] - b.box[0];
+    return a.box[1] - b.box[1];
+  };
+
+  if (bestSplit > 0) {
+    const left = blocks.filter((b) => (b.box[1] + b.box[3]) / 2 < bestSplit).sort(cmpRow);
+    const right = blocks.filter((b) => (b.box[1] + b.box[3]) / 2 >= bestSplit).sort(cmpRow);
+    return [...left, ...right];
+  }
+  return blocks.sort(cmpRow);
+}
+
+/**
+ * Merge two sets of OCR blocks, keeping the richer block on overlapping duplicates,
+ * preferring split single-line blocks over merged multi-line blobs, and preserving
+ * newly discovered missed lines in column-aware reading order.
  */
 export function mergeAndDedupeOcrBlocks(
   primary: readonly OcrBlock[],
   secondary: readonly OcrBlock[]
 ): OcrBlock[] {
-  const merged: OcrBlock[] = primary.map((b) => ({ ...b, box: [...b.box] as [number, number, number, number] }));
+  let merged: OcrBlock[] = primary.map((b) => ({ ...b, box: [...b.box] as [number, number, number, number] }));
+
+  // First, drop any primary block that clearly merges 2+ distinct secondary single-line blocks
+  if (secondary.length >= 2 && merged.length > 0) {
+    merged = merged.filter((p) => findSplitChildrenIndices(p, secondary).length < 2);
+  }
 
   for (const cand of secondary) {
     if (!cand?.text?.trim() || !Array.isArray(cand.box) || cand.box.length !== 4) continue;
+    // Skip secondary candidate if merged already holds 2+ distinct single-line blocks inside it
+    if (findSplitChildrenIndices(cand, merged).length >= 2) continue;
+
     let dupIdx = -1;
     for (let i = 0; i < merged.length; i++) {
       const existing = merged[i];
@@ -293,23 +402,30 @@ export function mergeAndDedupeOcrBlocks(
     if (dupIdx === -1) {
       merged.push({ ...cand, box: [...cand.box] as [number, number, number, number] });
     } else {
-      // Keep the block with strictly richer text content when replacing a truncated duplicate
+      // Keep the block with strictly richer text content when replacing a truncated duplicate,
+      // and union the box slightly if one pass clipped an edge of the same line.
       const existing = merged[dupIdx];
       const existingLen = normalizeBlockText(existing.text).length;
       const candLen = normalizeBlockText(cand.text).length;
+      const sim = textSimilarity(existing.text, cand.text);
       if (candLen > existingLen + 3) {
-        merged[dupIdx] = { ...cand, box: [...cand.box] as [number, number, number, number] };
+        merged[dupIdx] = {
+          ...cand,
+          box:
+            sim >= 0.55
+              ? [
+                  Math.min(existing.box[0], cand.box[0]),
+                  Math.min(existing.box[1], cand.box[1]),
+                  Math.max(existing.box[2], cand.box[2]),
+                  Math.max(existing.box[3], cand.box[3]),
+                ]
+              : ([...cand.box] as [number, number, number, number]),
+        };
       }
     }
   }
 
-  return merged.sort((a, b) => {
-    const rowTol = Math.max(10, Math.min(a.box[2] - a.box[0], b.box[2] - b.box[0]) * 0.5);
-    if (Math.abs(a.box[0] - b.box[0]) > rowTol) {
-      return a.box[0] - b.box[0];
-    }
-    return a.box[1] - b.box[1];
-  });
+  return sortBlocksInReadingOrder(merged);
 }
 
 /**
@@ -500,5 +616,253 @@ export function findUncoveredInkBands(
   return {
     uncoveredRatio: Math.round((uncoveredTextStrips / totalTextStrips) * 100) / 100,
     bands,
+  };
+}
+
+/**
+ * 2D spatial uncovered-ink grid detector (16×20 cells).
+ * Unlike full-width horizontal strip scanning, this catches:
+ * - Entire dropped columns / facing pages (e.g. Arabic left page + French right page)
+ * - Missing margin notes, stamps, badges, footers
+ * - Faint cursive or pencil handwriting blocks with lower contrast
+ * - Partially read paragraphs on the left or right side of a page
+ */
+export function findUncoveredInkRegions(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  blocks: readonly OcrBlock[]
+): UncoveredInkGridReport {
+  if (width < 60 || height < 60 || rgba.length < width * height * 4) {
+    return { uncoveredRatio: 0, totalTextCells: 0, uncoveredTextCells: 0, regions: [] };
+  }
+
+  const cols = 16;
+  const rows = 20;
+  const cellW = width / cols;
+  const cellH = height / rows;
+
+  // Estimate per-row paper reference (82nd percentile) to stay resilient to shadows/split pages
+  const lumRowRef = new Float32Array(rows);
+  for (let r = 0; r < rows; r++) {
+    const y0 = Math.floor(r * cellH);
+    const y1 = Math.min(height - 1, Math.ceil((r + 1) * cellH));
+    const samples: number[] = [];
+    const sy = Math.max(1, Math.floor((y1 - y0) / 4));
+    const sx = Math.max(1, Math.floor(width / 48));
+    for (let y = y0; y < y1; y += sy) {
+      for (let x = 0; x < width; x += sx) {
+        const i = (y * width + x) * 4;
+        samples.push(0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]);
+      }
+    }
+    samples.sort((a, b) => a - b);
+    lumRowRef[r] = samples[Math.floor(samples.length * 0.82)] ?? 245;
+  }
+
+  const hasInk = new Uint8Array(rows * cols);
+  const cellScore = new Float32Array(rows * cols);
+  const covered = new Uint8Array(rows * cols);
+
+  for (let r = 0; r < rows; r++) {
+    const y0 = Math.floor(r * cellH);
+    const y1 = Math.min(height - 1, Math.ceil((r + 1) * cellH));
+    const ny0 = (r / rows) * 1000;
+    const ny1 = ((r + 1) / rows) * 1000;
+    // Lower delta catches pencil / faint handwriting while staying above white JPEG noise
+    const inkThresh = Math.min(220, Math.max(115, lumRowRef[r] - 32));
+
+    for (let c = 0; c < cols; c++) {
+      const idx = r * cols + c;
+      const nx0 = (c / cols) * 1000;
+      const nx1 = ((c + 1) / cols) * 1000;
+      const cellArea = Math.max(1, (nx1 - nx0) * (ny1 - ny0));
+
+      // Covered only if an OCR box actually overlaps THIS 2D cell
+      for (const b of blocks) {
+        if (!b?.box || b.box.length !== 4) continue;
+        const ovX = Math.min(nx1, b.box[3]) - Math.max(nx0, b.box[1]);
+        const ovY = Math.min(ny1, b.box[2]) - Math.max(ny0, b.box[0]);
+        if (ovX > 0 && ovY > 0 && (ovX * ovY) / cellArea >= 0.16) {
+          covered[idx] = 1;
+          break;
+        }
+      }
+
+      const x0 = Math.floor(c * cellW);
+      const x1 = Math.min(width - 1, Math.ceil((c + 1) * cellW));
+      const stepY = Math.max(1, Math.floor((y1 - y0) / 8));
+      const stepX = Math.max(1, Math.floor((x1 - x0) / 14));
+
+      let dark = 0;
+      let total = 0;
+      let transitions = 0;
+      let rowCount = 0;
+      let activeEdgeRows = 0;
+      let colorVar = 0;
+
+      for (let y = y0; y < y1; y += stepY) {
+        let prevDark = false;
+        let rowTrans = 0;
+        let rowMin = 255;
+        let rowMax = 0;
+        for (let x = x0; x < x1; x += stepX) {
+          const pi = (y * width + x) * 4;
+          const luma = 0.299 * rgba[pi] + 0.587 * rgba[pi + 1] + 0.114 * rgba[pi + 2];
+          if (luma < rowMin) rowMin = luma;
+          if (luma > rowMax) rowMax = luma;
+          const isDark = luma < inkThresh;
+          total++;
+          if (isDark) dark++;
+          if (isDark !== prevDark) {
+            rowTrans++;
+            prevDark = isDark;
+          }
+        }
+        rowCount++;
+        transitions += rowTrans;
+        if (rowTrans >= 2) activeEdgeRows++;
+        colorVar += rowMax - rowMin;
+      }
+
+      const darkRatio = total > 0 ? dark / total : 0;
+      const avgTrans = transitions / Math.max(1, rowCount);
+      const avgContrast = colorVar / Math.max(1, rowCount);
+
+      // Text-like cell: printed OR handwritten strokes (moderate dark ratio, multiple crossings, real contrast)
+      // Excludes pure blank paper (<0.6% dark) and solid black bars/shadows (>62% dark with few edges)
+      if (
+        darkRatio >= 0.006 &&
+        darkRatio <= 0.65 &&
+        activeEdgeRows >= 2 &&
+        avgTrans >= 1.8 &&
+        avgContrast >= 38
+      ) {
+        hasInk[idx] = 1;
+        cellScore[idx] = Math.min(1, avgTrans / 9);
+      }
+    }
+  }
+
+  let totalTextCells = 0;
+  let uncoveredTextCells = 0;
+  for (let i = 0; i < hasInk.length; i++) {
+    if (hasInk[i]) {
+      totalTextCells++;
+      if (!covered[i]) uncoveredTextCells++;
+    }
+  }
+  if (totalTextCells === 0) {
+    return { uncoveredRatio: 0, totalTextCells: 0, uncoveredTextCells: 0, regions: [] };
+  }
+
+  // 8-connected grouping of uncovered text cells with 1-cell bridge tolerance (keeps nearby lines together)
+  const visited = new Uint8Array(rows * cols);
+  const regions: UncoveredInkRegion[] = [];
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const start = r * cols + c;
+      if (!hasInk[start] || covered[start] || visited[start]) continue;
+
+      const queue: Array<[number, number]> = [[r, c]];
+      visited[start] = 1;
+      let minR = r;
+      let maxR = r;
+      let minC = c;
+      let maxC = c;
+      let cellCount = 0;
+      let sumScore = 0;
+
+      while (queue.length > 0) {
+        const [cr, cc] = queue.shift()!;
+        const ci = cr * cols + cc;
+        cellCount++;
+        sumScore += cellScore[ci];
+        if (cr < minR) minR = cr;
+        if (cr > maxR) maxR = cr;
+        if (cc < minC) minC = cc;
+        if (cc > maxC) maxC = cc;
+
+        // Jump up to 2 cells vertically or 2 horizontally if uncovered text sits right next to it
+        for (let dr = -2; dr <= 2; dr++) {
+          for (let dc = -2; dc <= 2; dc++) {
+            if (dr === 0 && dc === 0) continue;
+            const nr = cr + dr;
+            const nc = cc + dc;
+            if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+            const ni = nr * cols + nc;
+            if (hasInk[ni] && !covered[ni] && !visited[ni]) {
+              visited[ni] = 1;
+              queue.push([nr, nc]);
+            }
+          }
+        }
+      }
+
+      // Filter out single stray logo/corner speckles while keeping footer badges (2+ cells)
+      if (cellCount >= 2) {
+        const padY = 42;
+        const padX = 36;
+        const ymin = Math.max(0, Math.round((minR / rows) * 1000 - padY));
+        const xmin = Math.max(0, Math.round((minC / cols) * 1000 - padX));
+        const ymax = Math.min(1000, Math.round(((maxR + 1) / rows) * 1000 + padY));
+        const xmax = Math.min(1000, Math.round(((maxC + 1) / cols) * 1000 + padX));
+        const areaRatio = ((ymax - ymin) * (xmax - xmin)) / 1_000_000;
+        regions.push({
+          box: [ymin, xmin, ymax, xmax],
+          inkScore: Math.round((sumScore / cellCount) * 100) / 100,
+          areaRatio: Math.round(areaRatio * 1000) / 1000,
+          cellCount,
+        });
+      }
+    }
+  }
+
+  // Merge vertically nearby regions that share strong horizontal overlap (e.g. stacked paragraphs
+  // in a dropped column) so one high-context zoomed crop reads the whole column cleanly.
+  const mergedRegions: UncoveredInkRegion[] = [...regions];
+  let didMerge = true;
+  while (didMerge) {
+    didMerge = false;
+    for (let i = 0; i < mergedRegions.length; i++) {
+      for (let j = i + 1; j < mergedRegions.length; j++) {
+        const a = mergedRegions[i];
+        const b = mergedRegions[j];
+        const xOv = Math.min(a.box[3], b.box[3]) - Math.max(a.box[1], b.box[1]);
+        const minW = Math.max(1, Math.min(a.box[3] - a.box[1], b.box[3] - b.box[1]));
+        const yGap = Math.max(a.box[0], b.box[0]) - Math.min(a.box[2], b.box[2]);
+        const horizClose = xOv >= minW * 0.45 && yGap <= 130;
+        const touching = xOv >= -20 && yGap <= 20;
+        if (horizClose || touching) {
+          const box: [number, number, number, number] = [
+            Math.min(a.box[0], b.box[0]),
+            Math.min(a.box[1], b.box[1]),
+            Math.max(a.box[2], b.box[2]),
+            Math.max(a.box[3], b.box[3]),
+          ];
+          const totalCells = a.cellCount + b.cellCount;
+          mergedRegions[i] = {
+            box,
+            cellCount: totalCells,
+            inkScore: Math.round(((a.inkScore * a.cellCount + b.inkScore * b.cellCount) / totalCells) * 100) / 100,
+            areaRatio: Math.round((((box[2] - box[0]) * (box[3] - box[1])) / 1_000_000) * 1000) / 1000,
+          };
+          mergedRegions.splice(j, 1);
+          didMerge = true;
+          break;
+        }
+      }
+      if (didMerge) break;
+    }
+  }
+
+  mergedRegions.sort((a, b) => b.cellCount * b.inkScore - a.cellCount * a.inkScore);
+
+  return {
+    uncoveredRatio: Math.round((uncoveredTextCells / totalTextCells) * 100) / 100,
+    totalTextCells,
+    uncoveredTextCells,
+    regions: mergedRegions,
   };
 }

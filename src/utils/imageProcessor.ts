@@ -30,7 +30,12 @@ import {
   sanitizeFilename,
   type InlineTextRun,
 } from './scannerMath';
-import { findUncoveredInkBands, type UncoveredInkReport } from './ocrCoverage';
+import {
+  findUncoveredInkBands,
+  findUncoveredInkRegions,
+  type UncoveredInkGridReport,
+  type UncoveredInkReport,
+} from './ocrCoverage';
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -917,7 +922,7 @@ function expandEraseBoundsToInk(
   neighborBotLimit: number,
   bgLuma: number
 ): { x0: number; y0: number; x1: number; y1: number } {
-  const inkThresh = Math.max(130, bgLuma - 48);
+  const inkThresh = Math.max(142, bgLuma - 34);
 
   const isInk = (px: number, py: number) => {
     if (px < 0 || px >= w || py < 0 || py >= h) return false;
@@ -949,8 +954,8 @@ function expandEraseBoundsToInk(
 
   const boxH = Math.max(8, y1 - y0);
   const boxW = Math.max(12, x1 - x0);
-  const maxGrowY = Math.min(Math.round(boxH * 0.58), 28);
-  const maxGrowX = Math.min(Math.round(boxW * 0.16), 56);
+  const maxGrowY = Math.min(Math.round(boxH * 0.72), 36);
+  const maxGrowX = Math.min(Math.round(boxW * 0.22), 72);
 
   let ey0 = Math.max(0, Math.floor(y0));
   let ey1 = Math.min(h - 1, Math.ceil(y1));
@@ -963,12 +968,12 @@ function expandEraseBoundsToInk(
   for (let py = ey0 - 1; py >= minY; py--) {
     const ratio = rowInkRatio(py, ex0, ex1);
     if (ratio > 0.6) break; // horizontal divider rule — protect it!
-    if (ratio > 0.01) {
+    if (ratio > 0.008) {
       ey0 = py;
       gap = 0;
     } else {
       gap++;
-      if (gap >= 3) break;
+      if (gap >= 5) break;
     }
   }
 
@@ -977,12 +982,12 @@ function expandEraseBoundsToInk(
   for (let py = ey1 + 1; py <= maxY; py++) {
     const ratio = rowInkRatio(py, ex0, ex1);
     if (ratio > 0.6) break;
-    if (ratio > 0.01) {
+    if (ratio > 0.008) {
       ey1 = py;
       gap = 0;
     } else {
       gap++;
-      if (gap >= 3) break;
+      if (gap >= 5) break;
     }
   }
 
@@ -1562,13 +1567,38 @@ export async function analyzeUncoveredInkBandsFromImage(
 }
 
 /**
+ * Downsample an image quickly and check for uncovered 2D text-ink regions
+ * (dropped columns, missed paragraphs, margin notes, stamps, badges & faint handwriting).
+ */
+export async function analyzeUncoveredInkRegionsFromImage(
+  src: string,
+  blocks: readonly OcrBlock[]
+): Promise<UncoveredInkGridReport> {
+  const img = await loadImage(src);
+  const maxDim = 560;
+  const scale = Math.min(1, maxDim / Math.max(1, Math.max(img.naturalWidth, img.naturalHeight)));
+  const width = Math.max(60, Math.round(img.naturalWidth * scale));
+  const height = Math.max(60, Math.round(img.naturalHeight * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { uncoveredRatio: 0, totalTextCells: 0, uncoveredTextCells: 0, regions: [] };
+  ctx.drawImage(img, 0, 0, width, height);
+  const pixels = ctx.getImageData(0, 0, width, height).data;
+  return findUncoveredInkRegions(pixels, width, height, blocks);
+}
+
+/**
  * Crop a normalized 0..1000 region [ymin, xmin, ymax, xmax] from an image and encode
- * as a crisp JPEG (upscaled gently when small) for targeted recovery OCR.
+ * as a crisp JPEG (upscaled gently when small, optional faint-ink/handwriting contrast boost)
+ * for targeted recovery OCR.
  */
 export async function cropRegionToJpegDataUrl(
   src: string,
   cropBox: [number, number, number, number],
-  maxEdge = 1600
+  maxEdge = 1600,
+  boostContrast = false
 ): Promise<{ dataUrl: string; base64: string; width: number; height: number }> {
   const img = await loadImage(src);
   const iw = img.naturalWidth || 900;
@@ -1579,18 +1609,43 @@ export async function cropRegionToJpegDataUrl(
   const sh = Math.max(16, Math.min(ih - sy, Math.ceil(((cropBox[2] - cropBox[0]) / 1000) * ih)));
 
   const longest = Math.max(sw, sh);
-  const targetScale = longest < 900 ? Math.min(2, 1100 / longest) : Math.min(1, maxEdge / longest);
+  const targetScale = longest < 950 ? Math.min(2.2, 1200 / longest) : Math.min(1, maxEdge / longest);
   const dw = Math.max(16, Math.round(sw * targetScale));
   const dh = Math.max(16, Math.round(sh * targetScale));
 
   const canvas = document.createElement('canvas');
   canvas.width = dw;
   canvas.height = dh;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: boostContrast });
   if (!ctx) throw new Error('Canvas indisponible');
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, dw, dh);
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
+
+  if (boostContrast) {
+    // Gentle percentile contrast stretch so pale cursive pen / pencil handwriting pops cleanly
+    const imgData = ctx.getImageData(0, 0, dw, dh);
+    const d = imgData.data;
+    const sampleStep = Math.max(4, Math.floor(d.length / 4 / 2000) * 4);
+    const lums: number[] = [];
+    for (let i = 0; i < d.length; i += sampleStep) {
+      lums.push(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+    }
+    lums.sort((a, b) => a - b);
+    const low = Math.max(0, Math.min(110, lums[Math.floor(lums.length * 0.03)] ?? 20));
+    const high = Math.max(low + 55, Math.min(255, lums[Math.floor(lums.length * 0.92)] ?? 245));
+    const invSpan = 255 / (high - low);
+    for (let i = 0; i < d.length; i += 4) {
+      for (let c = 0; c < 3; c++) {
+        const v = (d[i + c] - low) * invSpan;
+        // Slight gamma darken on mid-tones (helps thin pen ink without hurting white background)
+        const n = Math.max(0, Math.min(1, v / 255));
+        d[i + c] = Math.round(Math.pow(n, 1.18) * 255);
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
   const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
   const base64 = dataUrl.split(',')[1] || '';
   return { dataUrl, base64, width: dw, height: dh };

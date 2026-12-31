@@ -1,7 +1,7 @@
 import type { ExtractedField, OcrBlock } from '../types';
 import { postAiJson } from './aiClient';
 import {
-  analyzeUncoveredInkBandsFromImage,
+  analyzeUncoveredInkRegionsFromImage,
   cropRegionToJpegDataUrl,
   toJpegDataUrl,
 } from './imageProcessor';
@@ -47,9 +47,13 @@ export async function runRobustPageOcr(options: {
   } = options;
 
   const callOcr = async (url: string, focusRegionOnly = false) => {
-    const { base64 } = await toJpegDataUrl(url, focusRegionOnly ? 1600 : 2200, 0.93);
+    const { base64, width, height } = await toJpegDataUrl(
+      url,
+      focusRegionOnly ? 1600 : 2200,
+      0.93
+    );
     if (signal?.aborted) throw new Error('AbortError');
-    return postAiJson<{ result?: OcrLayoutPayload }>(
+    const data = await postAiJson<{ result?: OcrLayoutPayload }>(
       'ocr-layout',
       {
         imageBase64: base64,
@@ -60,9 +64,10 @@ export async function runRobustPageOcr(options: {
       },
       signal
     );
+    return { data, width, height };
   };
 
-  let data = await callOcr(imageUrl, false);
+  let { data, width: imgW, height: imgH } = await callOcr(imageUrl, false);
   let r = data?.result ?? null;
   let blocks: OcrBlock[] = Array.isArray(r?.blocks) ? r!.blocks : [];
   let ocrText =
@@ -72,6 +77,7 @@ export async function runRobustPageOcr(options: {
   let usedUrl = imageUrl;
 
   // Fallback 1: if normalized scan returned zero text, retry once on the raw unwashed image
+  // (catches faint pencil / blue ink handwriting washed out by aggressive whiteout).
   if (
     blocks.length === 0 &&
     !ocrText &&
@@ -80,41 +86,72 @@ export async function runRobustPageOcr(options: {
     !signal?.aborted
   ) {
     try {
-      const rawData = await callOcr(rawFallbackUrl, false);
-      const rawRes = rawData?.result ?? null;
+      const rawResWrap = await callOcr(rawFallbackUrl, false);
+      const rawRes = rawResWrap.data?.result ?? null;
       const rawBlocks: OcrBlock[] = Array.isArray(rawRes?.blocks) ? rawRes!.blocks : [];
       const rawText =
         typeof rawRes?.ocrText === 'string' && rawRes.ocrText.trim()
           ? rawRes.ocrText.trim()
           : rawBlocks.map((b) => b.text).join('\n').trim();
       if ((rawBlocks.length > 0 || rawText) && rawRes) {
-        data = rawData;
+        data = rawResWrap.data;
         r = rawRes;
         blocks = rawBlocks;
         ocrText = rawText;
         usedUrl = rawFallbackUrl;
+        imgW = rawResWrap.width;
+        imgH = rawResWrap.height;
       }
     } catch {
       // Keep original empty result
     }
   }
 
-  // Fallback 2: detect large un-boxed text-ink bands (e.g. model read only top half or missed footer badge)
-  // and run a zoomed recovery pass on up to the 2 largest missed bands, then merge cleanly.
+  // Fallback 2: 2D spatial uncovered-ink recovery!
+  // Detects ANY missed region in 2D (entire dropped column/facing page, missed paragraphs,
+  // stamps, badges, footers, faint cursive/handwritten blocks), crops with gentle contrast boost,
+  // runs zoomed OCR in parallel, remaps coordinates back to full-page 0..1000, and merges cleanly.
   let recoveredBands = 0;
-  if (blocks.length > 0 && !signal?.aborted) {
+  if (!signal?.aborted) {
     try {
-      const gapReport = await analyzeUncoveredInkBandsFromImage(usedUrl, blocks);
-      const missedBands = gapReport.bands
-        .filter((b) => b.heightRatio >= 0.12 && b.inkRatio >= 0.25)
-        .sort((a, b) => b.heightRatio * b.inkRatio - a.heightRatio * a.inkRatio)
-        .slice(0, 2);
+      const cropTasks: Array<[number, number, number, number]> = [];
+      const gapReport = await analyzeUncoveredInkRegionsFromImage(usedUrl, blocks);
 
-      for (const band of missedBands) {
-        if (signal?.aborted) break;
-        try {
-          const cropped = await cropRegionToJpegDataUrl(usedUrl, band.box, 1600);
-          if (signal?.aborted) break;
+      // Select up to 4 most significant uncovered 2D ink regions
+      const significantRegions = gapReport.regions
+        .filter((reg) => reg.cellCount >= 3 || (reg.cellCount >= 2 && reg.inkScore >= 0.42))
+        .slice(0, 4);
+
+      for (const reg of significantRegions) {
+        cropTasks.push(reg.box);
+      }
+
+      // If this is a wide split / double-page scan and one full side has very few boxes,
+      // ensure that side gets a crisp dedicated zoomed OCR pass!
+      if (cropTasks.length === 0 && imgW > imgH * 1.18) {
+        const leftCount = blocks.filter((b) => (b.box[1] + b.box[3]) / 2 < 500).length;
+        const rightCount = blocks.filter((b) => (b.box[1] + b.box[3]) / 2 >= 500).length;
+        if (leftCount <= 2 && rightCount >= 5) {
+          cropTasks.push([0, 0, 1000, 520]);
+        } else if (rightCount <= 2 && leftCount >= 5) {
+          cropTasks.push([0, 480, 1000, 1000]);
+        }
+      }
+
+      // If Pass 1 returned almost nothing despite visible text ink cells (e.g. messy handwriting
+      // or busy background), run top/bottom zoomed halves with contrast boost!
+      if (
+        blocks.length <= 3 &&
+        gapReport.totalTextCells >= 12 &&
+        cropTasks.length === 0
+      ) {
+        cropTasks.push([0, 0, 540, 1000], [460, 0, 1000, 1000]);
+      }
+
+      if (cropTasks.length > 0 && !signal?.aborted) {
+        const runRegionPatch = async (cropBox: [number, number, number, number]) => {
+          const cropped = await cropRegionToJpegDataUrl(usedUrl, cropBox, 1600, true);
+          if (signal?.aborted) return [];
           const patchData = await postAiJson<{ result?: OcrLayoutPayload }>(
             'ocr-layout',
             {
@@ -129,24 +166,26 @@ export async function runRobustPageOcr(options: {
           const patchBlocksRaw = Array.isArray(patchData?.result?.blocks)
             ? patchData.result!.blocks
             : [];
-          if (patchBlocksRaw.length === 0) continue;
-
-          const remapped: OcrBlock[] = patchBlocksRaw.map((b) => ({
+          return patchBlocksRaw.map((b) => ({
             ...b,
-            box: remapCroppedBoxToFullPage(b.box, band.box),
+            box: remapCroppedBoxToFullPage(b.box, cropBox),
           }));
-          const prevLen = blocks.length;
-          blocks = mergeAndDedupeOcrBlocks(blocks, remapped);
-          if (blocks.length > prevLen) {
-            recoveredBands++;
-          }
-        } catch {
-          // Best-effort band recovery; keep already-extracted blocks
-        }
-      }
+        };
 
-      if (recoveredBands > 0) {
-        ocrText = blocks.map((b) => b.text).join('\n').trim();
+        const settled = await Promise.allSettled(cropTasks.map((box) => runRegionPatch(box)));
+        const prevLen = blocks.length;
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled' && outcome.value.length > 0) {
+            const before = blocks.length;
+            blocks = mergeAndDedupeOcrBlocks(blocks, outcome.value);
+            if (blocks.length > before) {
+              recoveredBands++;
+            }
+          }
+        }
+        if (blocks.length !== prevLen) {
+          ocrText = blocks.map((b) => b.text).join('\n').trim();
+        }
       }
     } catch {
       // Skip gap analysis gracefully if canvas reading fails

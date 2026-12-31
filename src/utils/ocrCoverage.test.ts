@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   assessOcrCoverage,
   findUncoveredInkBands,
+  findUncoveredInkRegions,
   mergeAndDedupeOcrBlocks,
   pickRicherOcrResult,
   remapCroppedBoxToFullPage,
@@ -128,3 +129,69 @@ test('findUncoveredInkBands flags unboxed text-like bottom half while ignoring c
   assert.ok(report.bands[0].box[0] >= 500 && report.bands[0].box[2] > 800);
   assert.ok(report.uncoveredRatio >= 0.35);
 });
+
+test('findUncoveredInkRegions catches entire dropped left column even when right column covers all Y bands', () => {
+  const w = 320;
+  const h = 240;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+
+  const paintColumn = (x0: number, x1: number, y0: number, y1: number) => {
+    for (let y = y0; y < y1; y += 10) {
+      for (let row = 0; row < 4; row++) {
+        const py = y + row;
+        if (py >= h) continue;
+        for (let x = x0; x < x1; x++) {
+          if (((x >> 2) & 1) !== 0) continue;
+          const idx = (py * w + x) * 4;
+          rgba[idx] = 28;
+          rgba[idx + 1] = 28;
+          rgba[idx + 2] = 32;
+        }
+      }
+    }
+  };
+
+  // Left column (Arabic side) AND right column (French side) occupy exact same vertical range!
+  paintColumn(24, 128, 30, 210);
+  paintColumn(176, 296, 30, 210);
+
+  // Simulate lite model dropping the ENTIRE left column while covering the right column
+  const rightOnly: OcrBlock[] = [
+    makeBlock('La confiance dans l information', [100, 540, 890, 940]),
+  ];
+
+  const bandReport = findUncoveredInkBands(rgba, w, h, rightOnly);
+  // Old 1D band detector goes blind here!
+  assert.equal(bandReport.bands.length, 0);
+
+  const gridReport = findUncoveredInkRegions(rgba, w, h, rightOnly);
+  assert.ok(gridReport.regions.length >= 1, 'Expected 2D grid detector to catch dropped left column');
+  const main = gridReport.regions[0];
+  assert.ok(main.box[1] <= 120 && main.box[3] <= 480, `Expected left column bounds, got ${JSON.stringify(main.box)}`);
+  assert.ok(main.box[2] - main.box[0] >= 500, `Expected full column height, got ${JSON.stringify(main.box)}`);
+});
+
+test('mergeAndDedupeOcrBlocks replaces merged multi-line blob with separate single-line blocks and keeps column reading order', () => {
+  const mergedBlob: OcrBlock[] = [
+    makeBlock('Ligne une Ligne deux', [400, 520, 480, 850]),
+  ];
+  const splitLines: OcrBlock[] = [
+    makeBlock('Ligne une', [402, 520, 432, 740]),
+    makeBlock('Ligne deux', [444, 520, 476, 780]),
+    makeBlock('Col gauche 1', [120, 60, 150, 320]),
+    makeBlock('Col gauche 2', [200, 60, 230, 320]),
+    makeBlock('Col gauche 3', [280, 60, 310, 320]),
+    makeBlock('Col droite 1', [120, 520, 150, 850]),
+  ];
+
+  const out = mergeAndDedupeOcrBlocks(mergedBlob, splitLines);
+  assert.equal(out.some((b) => b.text === 'Ligne une Ligne deux'), false);
+  assert.equal(out.some((b) => b.text === 'Ligne une'), true);
+  assert.equal(out.some((b) => b.text === 'Ligne deux'), true);
+  // Column-aware reading order: all 3 left-column lines come BEFORE right-column lines
+  assert.equal(out[0].text, 'Col gauche 1');
+  assert.equal(out[1].text, 'Col gauche 2');
+  assert.equal(out[2].text, 'Col gauche 3');
+  assert.equal(out[3].text, 'Col droite 1');
+});
+

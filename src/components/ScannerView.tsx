@@ -164,6 +164,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const detectCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveMissedFramesRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const nativeCameraInputRef = useRef<HTMLInputElement>(null);
 
@@ -400,6 +401,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setStage('processing');
 
       try {
+        // Yield briefly so the browser paints the entrance animation BEFORE heavy 2300px pixel processing
+        await new Promise<void>((resolve) =>
+          window.requestAnimationFrame(() => window.setTimeout(resolve, 90))
+        );
         const rendered = await renderPerspectiveScan({
           sourceUrl,
           quad: initialQuad,
@@ -672,10 +677,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       ctx.drawImage(video, 0, 0, detectW, detectH);
       const data = ctx.getImageData(0, 0, detectW, detectH).data;
       const result = detectDocumentQuad(data, detectW, detectH);
-      const smoothed =
-        result.confidence >= 0.34
-          ? lerpQuad(liveQuadRef.current, result.quad, 0.3)
-          : lerpQuad(liveQuadRef.current, DEFAULT_QUAD, 0.14);
+      let smoothed = liveQuadRef.current;
+      if (result.confidence >= 0.44) {
+        liveMissedFramesRef.current = 0;
+        smoothed = lerpQuad(liveQuadRef.current, result.quad, 0.34);
+      } else {
+        liveMissedFramesRef.current += 1;
+        // Hold last confident frame briefly to stay rock-steady instead of jumping onto white background
+        if (liveMissedFramesRef.current >= 4) {
+          smoothed = lerpQuad(liveQuadRef.current, DEFAULT_QUAD, 0.16);
+        }
+      }
       liveQuadRef.current = smoothed;
       setLiveQuad(smoothed);
       setConfidence(result.confidence);

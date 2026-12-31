@@ -128,6 +128,7 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
 }) => {
   const [beat, setBeat] = useState<number>(0);
   const [rawAspect, setRawAspect] = useState<number>(3 / 4);
+  const [rawReady, setRawReady] = useState<boolean>(false);
   const [processedAspect, setProcessedAspect] = useState<number>(3 / 4);
   const [processedReady, setProcessedReady] = useState<boolean>(false);
   const [ocrWaitTimedOut, setOcrWaitTimedOut] = useState<boolean>(false);
@@ -198,19 +199,32 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
     }
   };
 
-  // Pre-decode raw photo to lock exact cell grid aspect ratio
+  // Pre-decode raw photo to lock exact aspect ratio AND guarantee Beat 1 paints on frame 1
   useEffect(() => {
     let cancelled = false;
+    setRawReady(false);
+    const safety = window.setTimeout(() => {
+      if (!cancelled) setRawReady(true);
+    }, 450);
     void decodeAndPreloadImage(rawPreviewUrl)
       .then((img) => {
-        if (!cancelled && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        if (cancelled) return;
+        window.clearTimeout(safety);
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           setRawAspect(img.naturalWidth / img.naturalHeight);
           setProcessedAspect(img.naturalWidth / img.naturalHeight);
         }
+        setRawReady(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          window.clearTimeout(safety);
+          setRawReady(true);
+        }
+      });
     return () => {
       cancelled = true;
+      window.clearTimeout(safety);
     };
   }, [rawPreviewUrl]);
 
@@ -237,8 +251,9 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
     };
   }, [processedPreviewUrl]);
 
-  // Beats 0 -> 1 -> 2 -> 3 -> 4 pacing timeline (unhurried, cinematic, silky smooth)
+  // Beats 0 -> 1 -> 2 -> 3 -> 4 pacing timeline — waits until rawReady so user NEVER watches a black screen
   useEffect(() => {
+    if (!rawReady) return;
     completedRef.current = false;
     setBeat(0);
     setMinBeat4Ready(false);
@@ -255,13 +270,13 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
     }
 
     const timers = [
-      window.setTimeout(() => setBeat(1), 540), // Beat 1: cellular mosaic construction
-      window.setTimeout(() => setBeat(2), 2180), // Beat 2: crop rectangle + corner lock
-      window.setTimeout(() => setBeat(3), 3680), // Beat 3: outer background fades away
-      window.setTimeout(() => setMinBeat4Ready(true), 4620), // Gate for Beat 4 straightening
+      window.setTimeout(() => setBeat(1), 110), // Beat 1: cellular reveal starts IMMEDIATELY once decoded
+      window.setTimeout(() => setBeat(2), 1850), // Beat 2: crop rectangle + corner lock
+      window.setTimeout(() => setBeat(3), 3350), // Beat 3: outer background fades away
+      window.setTimeout(() => setMinBeat4Ready(true), 4300), // Gate for Beat 4 straightening
     ];
     return () => timers.forEach((t) => window.clearTimeout(t));
-  }, [rawPreviewUrl]);
+  }, [rawPreviewUrl, rawReady]);
 
   // Beat 3 -> 4: wait until both pacing gate AND pre-decoded straightened HD image are ready
   useEffect(() => {
@@ -365,27 +380,27 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
       className="fixed inset-0 z-50 flex flex-col items-center justify-center px-4 overflow-hidden"
       style={{ perspective: 1500 }}
     >
-      {/* Beat 0 -> 9 Velvet Obsidian Backdrop (fades gently into #0C0C0E editor bg on Beat 9) */}
+      {/* Beat 0 -> 9 Velvet Graphite Backdrop (never pitch-black stall) */}
       <motion.div
         aria-hidden="true"
-        initial={{ opacity: 0 }}
+        initial={{ opacity: 0.9 }}
         animate={{
           opacity: 1,
-          backgroundColor: beat === 9 ? '#0C0C0E' : '#030305',
+          backgroundColor: beat === 9 ? '#0C0C0E' : '#090A0D',
         }}
-        transition={{ duration: beat === 9 ? 0.85 : 0.72, ease: [0.22, 1, 0.36, 1] }}
+        transition={{ duration: beat === 9 ? 0.75 : 0.35, ease: [0.22, 1, 0.36, 1] }}
         className="absolute inset-0"
       />
 
       {/* Subtle ambient Gemini-inspired living glow radiating behind document once neon border ignites (Beats 5-8) */}
       <motion.div
         aria-hidden="true"
-        initial={{ opacity: 0, scale: 0.85 }}
+        initial={{ opacity: 0.16, scale: 0.9 }}
         animate={{
-          opacity: beat >= 5 && beat <= 8 ? 0.9 : beat === 9 ? 0.18 : 0,
+          opacity: beat >= 5 && beat <= 8 ? 0.9 : beat === 9 ? 0.18 : 0.22,
           scale: beat === 8 ? 1.1 : 1,
         }}
-        transition={{ duration: 0.95, ease: [0.22, 1, 0.36, 1] }}
+        transition={{ duration: 0.85, ease: [0.22, 1, 0.36, 1] }}
         className="pointer-events-none absolute w-[440px] h-[560px] rounded-full blur-[92px]"
         style={{
           background:
@@ -397,12 +412,12 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
         }}
       />
 
-      {/* Centered Document Stage — Beat 9 gently zooms right into the exact Review slot */}
+      {/* Centered Document Stage — visible from frame 1, Beat 9 gently zooms right into the exact Review slot */}
       <motion.div
-        initial={{ opacity: 0, scale: 0.94 }}
+        initial={{ opacity: 1, scale: 0.95 }}
         animate={
           beat === 0
-            ? { opacity: 0, scale: 0.94, rotateX: visualTilt.rotX, rotateY: visualTilt.rotY, rotateZ: visualTilt.rotZ }
+            ? { opacity: 1, scale: 0.95, rotateX: visualTilt.rotX, rotateY: visualTilt.rotY, rotateZ: visualTilt.rotZ }
             : beat < 4
             ? {
                 opacity: 1,
@@ -569,11 +584,25 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
               className="absolute inset-0 z-10 pointer-events-none"
               style={{ willChange: 'clip-path, opacity' }}
             >
-              {/* Beat 1: Cellular 8x10 mosaic assembly of raw photo */}
-              {beat >= 1 && beat <= 2 && (
+              {/* Single decoded raw photo painted immediately on frame 1 (zero 80× duplicate base64 decoding!) */}
+              <motion.img
+                src={rawPreviewUrl}
+                alt="Document brut capturé"
+                initial={{ opacity: 1 }}
+                animate={{
+                  opacity: rawReady ? 1 : 0.35,
+                  filter: beat === 2 ? 'brightness(0.86) contrast(1.02)' : 'brightness(0.95) contrast(1.04)',
+                }}
+                transition={{ duration: 0.38, ease: [0.22, 1, 0.36, 1] }}
+                className="absolute inset-0 w-full h-full object-fill select-none bg-[#17191E]"
+                draggable={false}
+              />
+
+              {/* Beat 0..1: Lightweight pure-CSS shutter mosaic wave opening smoothly over the single decoded photo */}
+              {beat <= 1 && (
                 <div
                   aria-hidden="true"
-                  className="absolute inset-0 grid"
+                  className="absolute inset-0 grid pointer-events-none"
                   style={{
                     gridTemplateColumns: `repeat(${COLS}, 1fr)`,
                     gridTemplateRows: `repeat(${ROWS}, 1fr)`,
@@ -582,39 +611,25 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
                   {cells.map((cell) => (
                     <motion.div
                       key={cell.id}
-                      initial={{ opacity: 0, scale: 0.25, borderRadius: '30%' }}
-                      animate={{ opacity: 1, scale: 1.02, borderRadius: '0%' }}
+                      initial={{ opacity: 0.94, scale: 1.02 }}
+                      animate={
+                        beat >= 1
+                          ? { opacity: 0, scale: 0.32 }
+                          : { opacity: 0.92, scale: 1.02 }
+                      }
                       transition={{
-                        duration: 0.48,
-                        delay: cell.delay,
+                        duration: 0.44,
+                        delay: beat >= 1 ? cell.delay : 0,
                         ease: [0.22, 1, 0.36, 1],
                       }}
-                      className="relative w-full h-full overflow-hidden"
+                      className="w-full h-full bg-[#111318]"
                       style={{
-                        backgroundImage: `url("${rawPreviewUrl}")`,
-                        backgroundSize: `${COLS * 100}% ${ROWS * 100}%`,
-                        backgroundPosition: `${cell.bgPosX} ${cell.bgPosY}`,
-                        backgroundRepeat: 'no-repeat',
-                        boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.22)',
+                        boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.12)',
                       }}
                     />
                   ))}
                 </div>
               )}
-
-              {/* Seamless crisp full-res raw photo settles over cells once mosaic finishes */}
-              <motion.img
-                src={rawPreviewUrl}
-                alt="Document brut capturé"
-                initial={{ opacity: 0 }}
-                animate={{
-                  opacity: beat >= 2 ? 1 : 0,
-                  filter: beat === 2 ? 'brightness(0.86) contrast(1.02)' : 'brightness(0.95) contrast(1.04)',
-                }}
-                transition={{ duration: 0.52, ease: [0.22, 1, 0.36, 1] }}
-                className="absolute inset-0 w-full h-full object-fill select-none"
-                draggable={false}
-              />
             </motion.div>
 
             {/* Beat 2 & Beat 3: Crop rectangle overlay glides in & corners lock precisely onto detected quad */}
@@ -962,13 +977,13 @@ export const ScanRevealSequence: React.FC<ScanRevealSequenceProps> = ({
         </div>
       </motion.div>
 
-      {/* Bottom Floating Label & Progress Rail (fades smoothly out on Beat 9 as editor chrome arrives!) */}
+      {/* Bottom Floating Label & Progress Rail (visible immediately, fades smoothly out on Beat 9!) */}
       <motion.div
         animate={{
-          opacity: beat === 0 || beat === 9 ? 0 : 1,
+          opacity: beat === 9 ? 0 : 1,
           y: beat === 9 ? 10 : 0,
         }}
-        transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+        transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
         className="relative z-10 mt-6 w-full max-w-[270px] space-y-2.5 text-center"
       >
         <AnimatePresence mode="wait">

@@ -527,7 +527,7 @@ async function startServer() {
 
     const buildOcrCreateParams = (recoveryHint?: string) => ({
       system_instruction:
-        'Tu es un moteur OCR géométrique et typographique EXHAUSTIF haute précision. RÈGLE ABSOLUE : ne saute AUCUNE ligne de texte visible, même petite, inclinée, pâle, en bas de page, dans une marge, un en-tête, un badge, un tampon, un logo, un tableau ou partiellement masquée (lis tout ce qui est visible sans inventer). Chaque ligne visuelle visible doit avoir son propre bloc dans "blocks" ET apparaître dans "ocrText" (correspondance 1 pour 1). Les coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 doivent épouser AU PIXEL PRÈS la hauteur et la largeur exactes des lettres imprimées. Si certains mots d’une ligne sont en gras, entoure UNIQUEMENT ces mots avec **...** dans text. N’invente jamais de mot absent de l’image.',
+        'Tu es un moteur OCR géométrique, manuscrit et typographique EXHAUSTIF de classe mondiale. RÈGLES ABSOLUES : (1) Ne saute AUCUNE ligne visible — imprimée OU manuscrite (même écriture cursive, rapide, difficile, penchée, pâle, au crayon, annotée en marge, barrée partiellement, en bas de page, dans un en-tête, un badge, un tampon, un logo, un tableau, ou sur une page voisine / deuxième colonne). (2) Pour l’écriture manuscrite difficile, déchiffre chaque mot avec précision en t’appuyant sur la forme des lettres et le contexte de la phrase (sans inventer de lignes absentes). (3) STRICTEMENT 1 ligne visuelle = 1 objet dans "blocks" : ne fusionne JAMAIS deux lignes empilées dans la même boîte ! (4) Chaque ligne présente dans "blocks" doit aussi apparaître dans "ocrText" (correspondance 1 pour 1), dans l’ordre naturel (colonne de gauche de haut en bas, puis colonne de droite de haut en bas si double page). (5) Les coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 doivent épouser AU PIXEL PRÈS les majuscules, accents, jambages et le premier/dernier caractère de chaque ligne. (6) Si certains mots d’une ligne sont en gras, entoure UNIQUEMENT ces mots avec **...** dans text. (7) Ne traduis rien : transcris dans la langue d’origine.',
       input: [
         {
           type: 'image',
@@ -538,15 +538,18 @@ async function startServer() {
           type: 'text',
           text: [
             focusRegionOnly
-              ? 'Cette image est un zoom sur une zone précise d’un document. Extrais ABSOLUMENT TOUTES les lignes lisibles présentes dans cette zone (y compris les petits textes, signatures légendées, badges, pieds de page et lignes partielles) avec leurs boîtes [ymin,xmin,ymax,xmax] précises sur 0..1000.'
-              : 'Analyse intégralement ce document scanné du haut jusqu’en bas et de gauche à droite sans oublier aucune ligne.',
+              ? 'Cette image est un zoom haute netteté sur une zone précise d’un document. Extrais ABSOLUMENT TOUTES les lignes lisibles (imprimées ET manuscrites, même cursives/difficiles, petites, badges, tampons, signatures légendées, pieds de page ou lignes partielles) avec STRICTEMENT 1 boîte [ymin,xmin,ymax,xmax] serrée sur 0..1000 par ligne visuelle.'
+              : 'Analyse intégralement cette image du haut jusqu’en bas ET de gauche à droite (TOUTES les colonnes et pages visibles, texte imprimé ET manuscrit / écriture cursive) sans oublier aucune ligne.',
             recoveryHint || '',
-            `Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper, ou []), language (ex: Français, Anglais), summary (résumé clair en 2 phrases max), ocrText (TOUT le texte visible ligne par ligne, dans l’ordre de lecture), blocks (liste EXHAUSTIVE ordonnée de CHAQUE ligne lisible visible — même nombre de lignes que ocrText ! — avec text fidèle dans la langue d’origine — mots partiellement en gras entourés de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux majuscules/jambages et au premier/dernier caractère entre 0 et 1000, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
+            `Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper, ou []), language (ex: Français, Anglais, Arabe), summary (résumé clair en 2 phrases max), ocrText (TOUT le texte visible ligne par ligne, dans l’ordre de lecture par colonne), blocks (liste EXHAUSTIVE ordonnée avec STRICTEMENT 1 ligne visuelle par entrée — même nombre de lignes que ocrText ! — avec text fidèle dans la langue d’origine — mots partiellement en gras entourés de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux majuscules/jambages et au premier/dernier caractère entre 0 et 1000, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
           ]
             .filter(Boolean)
             .join('\n\n'),
         },
       ],
+      generation_config: {
+        temperature: 0,
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -730,7 +733,7 @@ async function startServer() {
         requireJson: true,
         timeoutMs: 40_000,
         createParams: {
-          system_instruction: `Tu es un traducteur éditorial de précision. Traduis chaque élément vers "${String(targetLanguage).slice(0, 40)}" en gardant une longueur compacte qui tient visuellement à la place du texte d’origine. Conserve exactement les nombres, devises, dates, noms propres et sigles. IMPORTANT POUR LE GRAS : si un élément contient des mots entourés de **...** dans son texte source, entoure EXACTEMENT les mots ou expressions correspondants en gras dans la traduction avec **...** (ex: "**Date :** 14 Oct" -> "**Date:** Oct 14", "Check **only** one box" -> "Cochez **une seule** case"). Si le champ bold est false et qu'aucun ** n'apparaît mais qu'un libellé court avant ':' ou mot mis en valeur est clairement en gras, tu peux préserver ce style avec **...** sinon n'ajoute pas d'astérisques superflus. Retourne exactement le même nombre d’éléments dans le même ordre.`,
+          system_instruction: `Tu es un traducteur éditorial de précision. Traduis chaque élément vers "${String(targetLanguage).slice(0, 40)}" en gardant une longueur compacte qui tient visuellement à la place du texte d’origine. RÈGLE CRITIQUE : traduis STRICTEMENT le texte de l’élément "index" correspondant sans JAMAIS recopier ou mélanger le texte d’un autre index ! Si un élément est déjà dans la langue cible "${String(targetLanguage).slice(0, 40)}", conserve-le proprement tel quel. Conserve exactement les nombres, devises, dates, noms propres et sigles. IMPORTANT POUR LE GRAS : si un élément contient des mots entourés de **...** dans son texte source, entoure EXACTEMENT les mots ou expressions correspondants en gras dans la traduction avec **...**. Retourne exactement le même nombre d’éléments dans le même ordre avec les mêmes valeurs de "index".`,
           input: JSON.stringify(
             safeBlocks.map((b) => ({
               index: b.index,
@@ -738,6 +741,9 @@ async function startServer() {
               ...(b.bold ? { bold: true } : {}),
             }))
           ),
+          generation_config: {
+            temperature: 0.1,
+          },
           response_format: {
             type: 'text',
             mime_type: 'application/json',

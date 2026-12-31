@@ -293,7 +293,7 @@ async function directFallbackAiPost(
           systemInstruction: {
             parts: [
               {
-                text: 'Tu es un moteur OCR géométrique EXHAUSTIF haute précision. Ne saute AUCUNE ligne visible (en-têtes, paragraphes, marges, tableaux, badges, tampons, logos avec texte, pieds de page, lignes inclinées ou partielles). Chaque ligne visible doit apparaître à la fois dans "ocrText" et dans "blocks" (correspondance 1 pour 1). Retourne strictement un objet JSON valide.',
+                text: 'Tu es un moteur OCR géométrique, manuscrit et typographique EXHAUSTIF haute précision. Ne saute AUCUNE ligne visible — imprimée OU manuscrite (même cursive, difficile, penchée, pâle, en marge, en-tête, tableau, badge, tampon, logo avec texte, pied de page ou deuxième colonne). Pour l’écriture manuscrite difficile, déchiffre chaque mot avec précision grâce à la forme des lettres et au contexte sans inventer. STRICTEMENT 1 ligne visuelle = 1 entrée dans "blocks" (ne fusionne jamais deux lignes). Chaque ligne doit apparaître à la fois dans "ocrText" et "blocks" (1 pour 1). Retourne strictement un objet JSON valide.',
               },
             ],
           },
@@ -305,10 +305,10 @@ async function directFallbackAiPost(
                 {
                   text: [
                     focusRegionOnly
-                      ? 'Zoom sur une zone précise d’un document : extrais TOUTES les lignes lisibles avec leurs coordonnées [ymin,xmin,ymax,xmax] précises sur 0..1000.'
-                      : 'Analyse intégralement ce document scanné du haut jusqu’en bas sans oublier aucune ligne.',
+                      ? 'Zoom haute netteté sur une zone précise d’un document : extrais TOUTES les lignes lisibles (imprimées ET manuscrites) avec STRICTEMENT 1 boîte [ymin,xmin,ymax,xmax] serrée sur 0..1000 par ligne visuelle.'
+                      : 'Analyse intégralement ce document du haut jusqu’en bas et toutes colonnes visibles (imprimé ET manuscrit) sans oublier aucune ligne.',
                     recoveryHint || '',
-                    `Retourne un JSON avec: title (titre concis en français), category (${categoryHint}; sinon "Autre"), promotedDocIds (ids parmi ${JSON.stringify(peerOthers)} à regrouper, sinon []), language, summary (2 phrases max), ocrText (transcription intégrale fidèle ligne par ligne), blocks (liste EXHAUSTIVE { text, box: [ymin,xmin,ymax,xmax] 0..1000, bold, italic, underline, fontStyle: "sans"|"serif"|"mono", weight, align, angleDeg }), keyFields ([{label,value}]), actionItems ([string]), tags ([string]).`,
+                    `Retourne un JSON avec: title (titre concis en français), category (${categoryHint}; sinon "Autre"), promotedDocIds (ids parmi ${JSON.stringify(peerOthers)} à regrouper, sinon []), language, summary (2 phrases max), ocrText (transcription intégrale fidèle ligne par ligne), blocks (liste EXHAUSTIVE STRICTEMENT 1 ligne visuelle par entrée { text, box: [ymin,xmin,ymax,xmax] 0..1000, bold, italic, underline, fontStyle: "sans"|"serif"|"mono", weight, align, angleDeg }), keyFields ([{label,value}]), actionItems ([string]), tags ([string]).`,
                   ]
                     .filter(Boolean)
                     .join('\n\n'),
@@ -316,7 +316,7 @@ async function directFallbackAiPost(
               ],
             },
           ],
-          generationConfig: { responseMimeType: 'application/json' },
+          generationConfig: { responseMimeType: 'application/json', temperature: 0 },
         },
         signal
       );
@@ -389,7 +389,7 @@ async function directFallbackAiPost(
         systemInstruction: {
           parts: [
             {
-              text: `Traduis chaque élément vers "${targetLanguage}" en gardant la longueur compacte et les marqueurs **...** sur les mots en gras. Retourne strictement JSON {"items":[{"index":number,"text":string}]}.`,
+              text: `Traduis STRICTEMENT chaque élément vers "${targetLanguage}" en gardant son propre index sans jamais mélanger deux lignes, longueur compacte et marqueurs **...** sur les mots en gras. Si un élément est déjà en "${targetLanguage}", conserve-le tel quel. Retourne strictement JSON {"items":[{"index":number,"text":string}]}.`,
             },
           ],
         },
@@ -409,7 +409,7 @@ async function directFallbackAiPost(
             ],
           },
         ],
-        generationConfig: { responseMimeType: 'application/json' },
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
       },
       signal
     );
