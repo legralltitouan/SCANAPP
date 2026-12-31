@@ -597,6 +597,56 @@ export async function loadDriveSyncState(
   return mergeCloudPayloads(collectedPayloads);
 }
 
+async function createFolioScanFolderDirect(accessToken: string): Promise<string> {
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: FOLIOSCAN_DRIVE_FOLDER_NAME,
+      mimeType: 'application/vnd.google-apps.folder',
+    }),
+  });
+  if (createRes.status === 401) throw new Error('AUTH_EXPIRED');
+  if (!createRes.ok) throw new Error('Impossible de créer le dossier FolioScan sur Drive.');
+  const created = (await createRes.json()) as { id: string };
+  return created.id;
+}
+
+async function uploadSyncFileMultipartDirect(params: {
+  accessToken: string;
+  folderId: string;
+  existingFileId: string | null;
+  jsonStr: string;
+}): Promise<Response> {
+  const { accessToken, folderId, existingFileId, jsonStr } = params;
+  const boundary = `fs_sync_${Date.now().toString(16)}`;
+  const metadata = JSON.stringify(
+    existingFileId
+      ? { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json' }
+      : { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json', parents: [folderId] }
+  );
+  const body =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${jsonStr}\r\n` +
+    `--${boundary}--`;
+
+  const uploadUrl = existingFileId
+    ? `https://www.googleapis.com/upload/drive/v3/files/${existingFileId}?uploadType=multipart`
+    : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
+
+  return fetch(uploadUrl, {
+    method: existingFileId ? 'PATCH' : 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': `multipart/related; boundary=${boundary}`,
+    },
+    body,
+  });
+}
+
 export async function saveDriveSyncState(
   accessToken: string,
   payload: CloudSyncPayload
@@ -624,42 +674,52 @@ export async function saveDriveSyncState(
   }
 
   const folders = await findFolioScanFoldersDirect(accessToken);
-  const folderId = folders[0]?.id ?? (await ensureFolioScanFolderDirect(accessToken));
+  let folderId = folders[0]?.id ?? (await ensureFolioScanFolderDirect(accessToken));
   const existingFileIds = await findSyncFilesInFolderDirect(accessToken, folderId);
   const existingFileId = existingFileIds[0] ?? null;
 
-  const boundary = `fs_sync_${Date.now().toString(16)}`;
-  const metadata = JSON.stringify(
-    existingFileId
-      ? { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json' }
-      : { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json', parents: [folderId] }
-  );
-  const body =
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${jsonStr}\r\n` +
-    `--${boundary}--`;
-
-  const uploadUrl = existingFileId
-    ? `https://www.googleapis.com/upload/drive/v3/files/${existingFileId}?uploadType=multipart`
-    : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
-
-  const up = await fetch(uploadUrl, {
-    method: existingFileId ? 'PATCH' : 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-    },
-    body,
+  let up = await uploadSyncFileMultipartDirect({
+    accessToken,
+    folderId,
+    existingFileId,
+    jsonStr,
   });
   if (up.status === 401) throw new Error('AUTH_EXPIRED');
+
+  // Recover automatically if existing file is read-only / deleted on another origin
+  if (!up.ok && existingFileId && (up.status === 403 || up.status === 404)) {
+    up = await uploadSyncFileMultipartDirect({
+      accessToken,
+      folderId,
+      existingFileId: null,
+      jsonStr,
+    });
+    if (up.status === 401) throw new Error('AUTH_EXPIRED');
+  }
+
+  // Recover if the folder itself isn't writable with drive.file scope
+  if (!up.ok && (up.status === 403 || up.status === 404)) {
+    folderId = await createFolioScanFolderDirect(accessToken);
+    up = await uploadSyncFileMultipartDirect({
+      accessToken,
+      folderId,
+      existingFileId: null,
+      jsonStr,
+    });
+    if (up.status === 401) throw new Error('AUTH_EXPIRED');
+  }
+
   if (!up.ok) throw new Error('Échec de synchronisation vers Google Drive.');
 
   // Clean up duplicate sync files so split mobile/PC folders never leave stale snapshots
   try {
-    const duplicateFileIds: string[] = [...existingFileIds.slice(1)];
-    for (const extraFolder of folders.slice(1)) {
+    const uploadedMeta = (await up.clone().json().catch(() => ({}))) as { id?: string };
+    const writtenFileId = uploadedMeta?.id || existingFileId;
+    const duplicateFileIds: string[] = existingFileIds.filter((id) => id !== writtenFileId);
+    for (const extraFolder of folders) {
+      if (extraFolder.id === folderId) continue;
       const extraSyncIds = await findSyncFilesInFolderDirect(accessToken, extraFolder.id);
-      duplicateFileIds.push(...extraSyncIds);
+      duplicateFileIds.push(...extraSyncIds.filter((id) => id !== writtenFileId));
     }
     for (const dupId of duplicateFileIds) {
       await fetch(`https://www.googleapis.com/drive/v3/files/${dupId}`, {

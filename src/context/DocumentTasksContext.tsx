@@ -42,6 +42,7 @@ interface StartChatParams {
   extraContext?: string;
   galleryContext?: string;
   qualityContext?: string;
+  recentDeletionContext?: string;
   isGalleryMode?: boolean;
   onAction?: (name: string, args: Record<string, unknown>) => Promise<ExecutedChatAction | null>;
 }
@@ -209,6 +210,7 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
     extraContext,
     galleryContext,
     qualityContext,
+    recentDeletionContext,
     isGalleryMode = false,
     onAction,
   }: StartChatParams) => {
@@ -331,6 +333,7 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
           documentContext: isGalleryMode ? '' : context,
           galleryContext: galleryContext || '',
           qualityContext: qualityContext || '',
+          recentDeletionContext: recentDeletionContext || '',
           isGalleryMode,
         },
         controller.signal
@@ -443,12 +446,31 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
           finalizeChat(null);
         }
       } else {
-        const data = await res.json();
+        const data = (await res.json()) as {
+          reply?: string;
+          actions?: Array<{ name?: string; args?: Record<string, unknown> }>;
+        };
+        const executedActions: ExecutedChatAction[] = [];
+        if (Array.isArray(data?.actions) && onAction) {
+          for (const rawAct of data.actions) {
+            if (!rawAct?.name) continue;
+            const resAct = await onAction(
+              rawAct.name,
+              rawAct.args && typeof rawAct.args === 'object' ? rawAct.args : {}
+            ).catch(() => null);
+            if (resAct) executedActions.push(resAct);
+          }
+        }
         const reply = String(data?.reply || '').trim();
-        if (!reply) {
+        if (!reply && executedActions.length === 0) {
           finalizeChat('Aucune réponse reçue. Réessayez.');
         } else {
-          updateAssistant((m) => ({ ...m, content: reply, streaming: false }));
+          updateAssistant((m) => ({
+            ...m,
+            content: reply || 'C’est fait.',
+            actions: executedActions.length > 0 ? [...(m.actions ?? []), ...executedActions] : m.actions,
+            streaming: false,
+          }));
           finalizeChat(null);
         }
       }

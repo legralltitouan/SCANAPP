@@ -31,6 +31,10 @@ import {
   mergeCloudPayloads,
   type CloudSyncPayload,
 } from './src/utils/driveSync.js';
+import {
+  buildAssistantSystemPrompt,
+  CHAT_ACTION_TOOLS,
+} from './src/utils/chatTools.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1074,460 +1078,14 @@ async function startServer() {
     }
   });
 
-  // 4. Streaming inline contextual Q&A + real function-calling actions for the active document
-  const CHAT_ACTION_TOOLS = [
-    {
-      type: 'function' as const,
-      name: 'translate_document',
-      description: 'Traduit visuellement la page active du document directement sur l’image dans la langue demandée.',
-      parameters: {
-        type: 'object',
-        properties: {
-          language: {
-            type: 'string',
-            enum: ['Anglais', 'Français', 'Espagnol', 'Allemand', 'Italien', 'Portugais', 'Arabe', 'Japonais'],
-            description: 'Langue cible de la traduction.',
-          },
-        },
-        required: ['language'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'rename_document',
-      description: 'Renomme immédiatement le titre du document actif.',
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', description: 'Nouveau titre clair et concis en français.' },
-        },
-        required: ['title'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'change_category',
-      description: 'Change la catégorie du document actif (ex: Factures, Santé, Formulaires, Contrats, Reçus, Courriers, Identité, Notes, Autre).',
-      parameters: {
-        type: 'object',
-        properties: {
-          category: { type: 'string', description: 'Tag catégorie court en français.' },
-        },
-        required: ['category'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'apply_filter',
-      description: 'Change le rendu papier du scan (Original couleur propre ou Noir & Blanc haute netteté).',
-      parameters: {
-        type: 'object',
-        properties: {
-          look: { type: 'string', enum: ['auto', 'bw'], description: '"auto" pour Original couleur propre, "bw" pour Noir & Blanc.' },
-        },
-        required: ['look'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'rotate_page',
-      description: 'Fait pivoter la page active de 90, 180 ou -90 degrés.',
-      parameters: {
-        type: 'object',
-        properties: {
-          degrees: { type: 'number', enum: [90, 180, -90], description: 'Angle de rotation horaire en degrés.' },
-        },
-        required: ['degrees'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'export_pdf',
-      description: 'Télécharge immédiatement un PDF HD avec texte sélectionnable.',
-      parameters: {
-        type: 'object',
-        properties: {
-          useTranslated: { type: 'boolean', description: 'True pour exporter la version traduite si disponible.' },
-        },
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'export_image',
-      description: 'Télécharge ou partage la page active en image JPG, PNG ou WebP.',
-      parameters: {
-        type: 'object',
-        properties: {
-          format: { type: 'string', enum: ['jpg', 'png', 'webp'], description: 'Format image souhaité.' },
-        },
-        required: ['format'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'copy_text',
-      description: 'Copie le texte détecté (ou traduit) du document dans le presse-papiers.',
-      parameters: {
-        type: 'object',
-        properties: {
-          scope: { type: 'string', enum: ['current', 'original', 'translated'], description: 'Version du texte à copier.' },
-        },
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'toggle_translation_view',
-      description: 'Bascule l’affichage entre l’image originale et la version traduite.',
-      parameters: {
-        type: 'object',
-        properties: {
-          mode: { type: 'string', enum: ['original', 'translated'] },
-        },
-        required: ['mode'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'save_to_drive',
-      description: 'Enregistre le PDF du document sur Google Drive (ouvre le sélecteur ou sauvegarde si connecté).',
-      parameters: {
-        type: 'object',
-        properties: {
-          openFolderPicker: { type: 'boolean', description: 'True pour laisser l’utilisateur choisir le dossier Drive.' },
-        },
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'open_gmail_draft',
-      description: 'Crée un brouillon Gmail avec le PDF du document joint et ouvre Gmail directement.',
-      parameters: {
-        type: 'object',
-        properties: {
-          to: { type: 'string', description: 'Adresse email destinataire optionnelle.' },
-          subject: { type: 'string', description: 'Objet optionnel de l’email.' },
-          body: { type: 'string', description: 'Corps optionnel du message en français.' },
-        },
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'update_summary',
-      description: 'Met à jour le résumé enregistré du document actif.',
-      parameters: {
-        type: 'object',
-        properties: {
-          summary: { type: 'string', description: 'Nouveau résumé clair en français.' },
-        },
-        required: ['summary'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'add_tag',
-      description: 'Ajoute un mot-clé (tag) au document actif.',
-      parameters: {
-        type: 'object',
-        properties: {
-          tag: { type: 'string', description: 'Mot-clé court.' },
-        },
-        required: ['tag'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'add_action_item',
-      description: 'Ajoute une tâche à faire sur le document actif.',
-      parameters: {
-        type: 'object',
-        properties: {
-          item: { type: 'string', description: 'Action concrète à effectuer.' },
-        },
-        required: ['item'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'complete_action_item',
-      description: 'Supprime / marque comme terminée une tâche à faire par son index (0-based).',
-      parameters: {
-        type: 'object',
-        properties: {
-          index: { type: 'number', description: 'Index de la tâche dans la liste actionItems.' },
-        },
-        required: ['index'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'switch_panel',
-      description: 'Ouvre ou ferme un panneau d’outils dans l’éditeur (retouch, translate, insights, export, none).',
-      parameters: {
-        type: 'object',
-        properties: {
-          panel: { type: 'string', enum: ['retouch', 'translate', 'insights', 'export', 'none'] },
-        },
-        required: ['panel'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'reorder_pages',
-      description:
-        'Réorganise les pages du document actif (par un ordre 1-based explicite, un déplacement moveFrom->moveTo, ou une inversion).',
-      parameters: {
-        type: 'object',
-        properties: {
-          order: {
-            type: 'array',
-            items: { type: 'number' },
-            description: 'Nouvel ordre complet des numéros de page (1-based, ex: [2, 1, 3]).',
-          },
-          moveFrom: { type: 'number', description: 'Numéro de page source (1-based).' },
-          moveTo: { type: 'number', description: 'Position cible souhaitée (1-based).' },
-          reverse: { type: 'boolean', description: 'True pour inverser l’ordre de toutes les pages.' },
-        },
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'delete_pages',
-      description: 'Supprime une ou plusieurs pages précises du document actif selon leurs numéros (1-based).',
-      parameters: {
-        type: 'object',
-        properties: {
-          pageNumbers: {
-            type: 'array',
-            items: { type: 'number' },
-            description: 'Liste des numéros de pages à supprimer (1-based).',
-          },
-        },
-        required: ['pageNumbers'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'delete_document',
-      description:
-        'Supprime le document actif ou un ou plusieurs documents précis de la galerie (avec possibilité de restauration pendant 1 minute).',
-      parameters: {
-        type: 'object',
-        properties: {
-          docId: { type: 'string', description: 'ID exact du document à supprimer (omise = document actif).' },
-          docIds: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Liste d’IDs exacts pour supprimer plusieurs documents en une seule action.',
-          },
-        },
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'go_to_page',
-      description: 'Affiche directement une page précise (1-based) dans l’aperçu du document.',
-      parameters: {
-        type: 'object',
-        properties: {
-          pageNumber: { type: 'number', description: 'Numéro de page à afficher (1-based).' },
-        },
-        required: ['pageNumber'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'retouch_page',
-      description: 'Applique un filtre (auto ou bw) et/ou une rotation sur une page précise (1-based) ou sur toutes les pages.',
-      parameters: {
-        type: 'object',
-        properties: {
-          pageNumber: { type: 'number', description: 'Numéro de page (1-based). Omis = page active.' },
-          look: { type: 'string', enum: ['auto', 'bw'], description: 'Rendu couleur ou Noir & Blanc.' },
-          rotation: { type: 'number', enum: [90, 180, -90], description: 'Rotation en degrés.' },
-          applyToAllPages: { type: 'boolean', description: 'True pour appliquer à toutes les pages.' },
-        },
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'translate_all_pages',
-      description: 'Lance la traduction visuelle de toutes les pages du document actif vers la langue choisie.',
-      parameters: {
-        type: 'object',
-        properties: {
-          language: {
-            type: 'string',
-            enum: ['Anglais', 'Français', 'Espagnol', 'Allemand', 'Italien', 'Portugais', 'Arabe', 'Japonais'],
-          },
-        },
-        required: ['language'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'propose_retake',
-      description:
-        'Ouvre directement dans la discussion un aperçu caméra interactif permettant de refaire et réanalyser une page précise (ou le document entier) jugée floue, coupée, sombre ou illisible.',
-      parameters: {
-        type: 'object',
-        properties: {
-          docId: { type: 'string', description: 'ID du document concerné (omise = document actif).' },
-          pageNumber: { type: 'number', description: 'Numéro exact de la page à refaire (1-based).' },
-          reason: { type: 'string', description: 'Explication concise de ce qui pose problème sur ce scan.' },
-        },
-        required: ['reason'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'audit_quality',
-      description:
-        'Inspecte la lisibilité de toutes les pages du document actif ou de toute la galerie pour détecter les scans flous, vides ou douteux.',
-      parameters: {
-        type: 'object',
-        properties: {
-          scope: { type: 'string', enum: ['current', 'gallery'], description: 'Périmètre de l’audit.' },
-        },
-        required: ['scope'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'sort_gallery',
-      description:
-        'Réorganise tous les documents de la galerie dans un ordre précis selon le critère demandé (urgence, montant, date, qualité, importance, thème, ordre alphabétique…).',
-      parameters: {
-        type: 'object',
-        properties: {
-          orderedDocIds: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Liste ordonnée des IDs de documents de la galerie, du 1er au dernier.',
-          },
-          sortLabel: {
-            type: 'string',
-            description: 'Libellé court décrivant le critère de tri appliqué (ex: "Par urgence").',
-          },
-        },
-        required: ['orderedDocIds', 'sortLabel'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'move_document_position',
-      description: 'Déplace un document précis de la galerie à une nouvelle position (1 = tout en haut / en premier).',
-      parameters: {
-        type: 'object',
-        properties: {
-          docId: { type: 'string', description: 'ID du document à déplacer.' },
-          targetPosition: { type: 'number', description: 'Position cible 1-based (ex: 1 pour mettre en premier).' },
-        },
-        required: ['docId', 'targetPosition'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'open_document',
-      description: 'Ouvre un autre document de la galerie dans la vue d’édition.',
-      parameters: {
-        type: 'object',
-        properties: {
-          docId: { type: 'string', description: 'ID exact du document à ouvrir.' },
-        },
-        required: ['docId'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'batch_categorize',
-      description: 'Classe et attribue des catégories cohérentes à plusieurs documents de la galerie en une fois.',
-      parameters: {
-        type: 'object',
-        properties: {
-          assignments: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                docId: { type: 'string' },
-                category: { type: 'string' },
-              },
-              required: ['docId', 'category'],
-            },
-          },
-        },
-        required: ['assignments'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'merge_document_pages',
-      description: 'Fusionne les pages d’un autre document de la galerie à la fin du document actif.',
-      parameters: {
-        type: 'object',
-        properties: {
-          sourceDocId: { type: 'string', description: 'ID du document source à ajouter au document actif.' },
-        },
-        required: ['sourceDocId'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'update_key_field',
-      description: 'Ajoute ou met à jour une information clé (label + valeur) sur le document actif.',
-      parameters: {
-        type: 'object',
-        properties: {
-          label: { type: 'string', description: 'Nom du champ (ex: Montant, Échéance, Référence).' },
-          value: { type: 'string', description: 'Valeur extraite ou corrigée.' },
-        },
-        required: ['label', 'value'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'remove_tag',
-      description: 'Retire un mot-clé (tag) existant du document actif.',
-      parameters: {
-        type: 'object',
-        properties: {
-          tag: { type: 'string' },
-        },
-        required: ['tag'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'toggle_star',
-      description: 'Marque ou retire un document comme favori / prioritaire.',
-      parameters: {
-        type: 'object',
-        properties: {
-          starred: { type: 'boolean' },
-          docId: { type: 'string', description: 'ID optionnel (omise = document actif).' },
-        },
-        required: ['starred'],
-      },
-    },
-    {
-      type: 'function' as const,
-      name: 'copy_structured_brief',
-      description: 'Copie une fiche récapitulative structurée (titre, résumé, champs clés, actions) dans le presse-papiers.',
-      parameters: {
-        type: 'object',
-        properties: {
-          includeFullText: { type: 'boolean', description: 'True pour inclure le texte OCR complet.' },
-        },
-      },
-    },
-  ];
-
+  // 4. Streaming inline contextual Q&A + real function-calling actions for the active document & entire gallery
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
     const {
       messages = [],
       documentContext = '',
       galleryContext = '',
       qualityContext = '',
+      recentDeletionContext = '',
       isGalleryMode = false,
     } = req.body ?? {};
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -1549,25 +1107,13 @@ async function startServer() {
     }
 
     const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
-    const sys = [
-      'Tu es l’assistant intelligent intégré de FolioScan. Tu réponds en français clair, naturel et précis (1 à 6 phrases), et tu exécutes DE VRAIES ACTIONS sur le document actif et sur l’ensemble de la galerie grâce aux outils fournis.',
-      'Règles strictes : n’invente jamais de chiffre, date, nom ou contenu absent du contexte ; cite uniquement des éléments vérifiés. Si une action est demandée (ou évidente), appelle IMMÉDIATEMENT l’outil correspondant — tu peux enchaîner plusieurs appels d’outils en une seule réponse.',
-      'Liens cliquables vers les documents : dès que tu parles ou recommandes un document existant de la galerie dans ta réponse écrite, cite son titre exact accompagné de son marqueur [[doc:ID_EXACT]] (ex: **Facture Atelier Luna** [[doc:doc-123]]) pour afficher automatiquement une carte cliquable vers ce document.',
-      'Suppression & restauration : si l’utilisateur demande de supprimer un ou plusieurs documents, appelle immédiatement `delete_document` (avec `docId` ou `docIds`) et précise que la restauration reste possible pendant 1 minute.',
-      'Lisibilité & reprise caméra : vérifie toujours le bloc "Diagnostic de lisibilité" ci-dessous. Si une page ou un document y est signalé illisible, vide, flou ou douteux (ou si l’utilisateur signale un problème de lisibilité/netteté), préviens clairement quel document / quelle page exacte pose problème ET appelle IMMÉDIATEMENT `propose_retake` pour ouvrir l’aperçu caméra de reprise directement dans la discussion !',
-      isGalleryMode
-        ? 'Mode Galerie globale actif : l’utilisateur s’adresse à toute sa bibliothèque. Utilise `sort_gallery`, `move_document_position`, `batch_categorize`, `delete_document`, `open_document`, `audit_quality`, `propose_retake` et `toggle_star`. Pour trier la galerie selon un critère (montants, échéances, urgence, dates, taille, qualité, catégories…), passe TOUS les `docId` concernés dans `orderedDocIds`.'
-        : 'Capacités sur le document et la galerie : traduire (1 page ou toutes les pages), renommer, classer, retoucher N&B/pivoter, naviguer vers une page, réordonner ou supprimer des pages, supprimer le document actif ou d’autres documents (`delete_document`), fusionner un autre document, mettre à jour résumé/champs clés/tags/tâches/favoris, copier texte ou fiche Markdown, exporter PDF/image, enregistrer sur Drive, préparer un brouillon Gmail, auditer la lisibilité avec reprise caméra intégrée, et trier ou ouvrir des documents de la galerie.',
-    ];
-    if (typeof documentContext === 'string' && documentContext.trim()) {
-      sys.push(`\n\nContenu et état du document actif :\n${documentContext.slice(0, 18000)}`);
-    }
-    if (typeof qualityContext === 'string' && qualityContext.trim()) {
-      sys.push(`\n\nDiagnostic de lisibilité détecté :\n${qualityContext.slice(0, 6000)}`);
-    }
-    if (typeof galleryContext === 'string' && galleryContext.trim()) {
-      sys.push(`\n\nVue d’ensemble de tous les documents de la galerie (avec IDs exacts) :\n${galleryContext.slice(0, 14000)}`);
-    }
+    const systemPromptText = buildAssistantSystemPrompt({
+      isGalleryMode: Boolean(isGalleryMode),
+      documentContext: typeof documentContext === 'string' ? documentContext : '',
+      galleryContext: typeof galleryContext === 'string' ? galleryContext : '',
+      qualityContext: typeof qualityContext === 'string' ? qualityContext : '',
+      recentDeletionContext: typeof recentDeletionContext === 'string' ? recentDeletionContext : '',
+    });
 
     let promptInput: string;
     if (cleanHistory.length === 1) {
@@ -1653,7 +1199,7 @@ async function startServer() {
           stream = await withTimeout(
             activeAi.interactions.create({
               model: m,
-              system_instruction: sys.join(''),
+              system_instruction: systemPromptText,
               input: promptInput,
               tools: CHAT_ACTION_TOOLS,
               ...(genConfig ? { generation_config: genConfig } : {}),
@@ -2165,43 +1711,89 @@ async function startServer() {
         folderId = created.id;
       }
 
+      const safeBody = fitPayloadWithinSyncLimit(req.body as CloudSyncPayload);
+      const jsonStr = JSON.stringify(safeBody);
+
+      const uploadMultipart = async (targetFolderId: string, targetFileId: string | null) => {
+        const boundary = `fs_sync_${Date.now().toString(16)}`;
+        const metadata = JSON.stringify(
+          targetFileId
+            ? { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json' }
+            : { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json', parents: [targetFolderId] }
+        );
+        const preamble = Buffer.from(
+          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
+          'utf8'
+        );
+        const contentBuf = Buffer.from(jsonStr, 'utf8');
+        const closing = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+        const body = Buffer.concat([preamble, contentBuf, closing]);
+        const uploadUrl = targetFileId
+          ? `https://www.googleapis.com/upload/drive/v3/files/${targetFileId}?uploadType=multipart`
+          : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
+        return fetch(uploadUrl, {
+          method: targetFileId ? 'PATCH' : 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': `multipart/related; boundary=${boundary}`,
+          },
+          body,
+        });
+      };
+
       const existingFileIds = await findSyncFilesInFolder(token, folderId);
       const existingFileId = existingFileIds[0] ?? null;
-      const safeBody = fitPayloadWithinSyncLimit(req.body as CloudSyncPayload);
-      const boundary = `fs_sync_${Date.now().toString(16)}`;
-      const metadata = JSON.stringify(
-        existingFileId
-          ? { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json' }
-          : { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json', parents: [folderId] }
-      );
-      const jsonStr = JSON.stringify(safeBody);
-      const preamble = Buffer.from(
-        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
-        'utf8'
-      );
-      const contentBuf = Buffer.from(jsonStr, 'utf8');
-      const closing = Buffer.from(`\r\n--${boundary}--`, 'utf8');
-      const body = Buffer.concat([preamble, contentBuf, closing]);
 
-      const uploadUrl = existingFileId
-        ? `https://www.googleapis.com/upload/drive/v3/files/${existingFileId}?uploadType=multipart`
-        : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
+      let upstream = await uploadMultipart(folderId, existingFileId);
+      if (upstream.status === 401) {
+        res.status(401).json({ error: 'Session Google expirée.' });
+        return;
+      }
 
-      const upstream = await fetch(uploadUrl, {
-        method: existingFileId ? 'PATCH' : 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body,
-      });
-      const data = await upstream.json();
+      // Recover automatically if existing file belongs to another client/origin (403/404)
+      if (!upstream.ok && existingFileId && (upstream.status === 403 || upstream.status === 404)) {
+        upstream = await uploadMultipart(folderId, null);
+        if (upstream.status === 401) {
+          res.status(401).json({ error: 'Session Google expirée.' });
+          return;
+        }
+      }
+
+      // Recover if existing folder itself isn't writable with current origin's drive.file scope
+      if (!upstream.ok && (upstream.status === 403 || upstream.status === 404)) {
+        const freshFolderRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name: FOLIOSCAN_DRIVE_FOLDER_NAME,
+            mimeType: 'application/vnd.google-apps.folder',
+          }),
+        });
+        if (freshFolderRes.status === 401) {
+          res.status(401).json({ error: 'Session Google expirée.' });
+          return;
+        }
+        if (freshFolderRes.ok) {
+          const createdFolder = (await freshFolderRes.json()) as { id?: string };
+          if (createdFolder.id) {
+            folderId = createdFolder.id;
+            upstream = await uploadMultipart(folderId, null);
+          }
+        }
+      }
+
+      const data = (await upstream.json().catch(() => ({}))) as { id?: string };
       if (upstream.ok) {
         try {
-          const dupFileIds: string[] = [...existingFileIds.slice(1)];
-          for (const extraFolder of folders.slice(1)) {
+          const writtenId = data?.id || existingFileId;
+          const dupFileIds: string[] = existingFileIds.filter((id) => id !== writtenId);
+          for (const extraFolder of folders) {
+            if (extraFolder.id === folderId) continue;
             const extraSyncIds = await findSyncFilesInFolder(token, extraFolder.id);
-            dupFileIds.push(...extraSyncIds);
+            dupFileIds.push(...extraSyncIds.filter((id) => id !== writtenId));
           }
           for (const dupId of dupFileIds) {
             await fetch(`https://www.googleapis.com/drive/v3/files/${dupId}`, {

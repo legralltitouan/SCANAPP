@@ -216,6 +216,7 @@ function FolioScanApp() {
 
   const idbMutationSeqRef = useRef(0);
   const idbHydratedRef = useRef(false);
+  const [idbLoaded, setIdbLoaded] = useState(false);
 
   const wipeLocalSessionState = useCallback(() => {
     idbMutationSeqRef.current += 1;
@@ -269,10 +270,12 @@ function FolioScanApp() {
     const initialSeq = idbMutationSeqRef.current;
     void loadDocumentsFromIdb().then((idbDocs) => {
       idbHydratedRef.current = true;
-      if (cancelled || idbDocs === null) return;
-      if (idbMutationSeqRef.current !== initialSeq) return;
-      docsRef.current = idbDocs;
-      setDocs(idbDocs);
+      if (cancelled) return;
+      if (idbDocs !== null && idbMutationSeqRef.current === initialSeq) {
+        docsRef.current = idbDocs;
+        setDocs(idbDocs);
+      }
+      setIdbLoaded(true);
     });
     return () => {
       cancelled = true;
@@ -366,6 +369,7 @@ function FolioScanApp() {
             }
           }
 
+          const targetSig = computeDocsSyncSignature(mergedDocs);
           const payload = await buildCloudSyncPayload({
             uid,
             theme: resolvedTheme,
@@ -374,11 +378,24 @@ function FolioScanApp() {
             aiPrefs: resolvedPrefs,
           });
           await saveDriveSyncState(token, payload);
-          clearPendingDriveSync(uid);
-          setHasPendingSync(false);
           lastRemoteCheckRef.current = Date.now();
           setSyncStatus('synced');
           setLastSyncedAt(payload.updatedAt);
+
+          // Only clear pending flag if no further local edits arrived while Drive upload was in flight
+          const postSig = computeDocsSyncSignature(docsRef.current);
+          if (postSig === targetSig) {
+            clearPendingDriveSync(uid);
+            setHasPendingSync(false);
+          } else if (userRef.current?.uid === uid && accessTokenRef.current && navigator.onLine) {
+            window.setTimeout(() => {
+              const u = userRef.current;
+              const t = accessTokenRef.current;
+              if (u && u.uid === uid && t && navigator.onLine) {
+                void syncNowToDrive(uid, t, themeRef.current, docsRef.current, aiPrefsRef.current);
+              }
+            }, 60);
+          }
         } catch (err) {
           setPendingDriveSync(uid);
           setHasPendingSync(true);
@@ -389,6 +406,11 @@ function FolioScanApp() {
               const refreshed = await trySilentWorkspaceTokenRefresh(curUser.uid, curUser.email);
               if (refreshed && userRef.current?.uid === uid) {
                 setAccessToken(refreshed);
+                window.setTimeout(() => {
+                  if (userRef.current?.uid === uid && navigator.onLine) {
+                    void syncNowToDrive(uid, refreshed, themeRef.current, docsRef.current, aiPrefsRef.current);
+                  }
+                }, 60);
                 return;
               }
             }
@@ -428,14 +450,15 @@ function FolioScanApp() {
   );
 
   useEffect(() => {
-    if (!user) return;
-    idbMutationSeqRef.current += 1;
+    if (!user || !idbLoaded) return;
     const prevUid = getLastSyncedAccountUid();
     if (prevUid && prevUid !== user.uid) {
+      idbMutationSeqRef.current += 1;
       wipeLocalSessionState();
     } else if (!hasLocalLibraryEdits() && !hasPendingDriveSync(user.uid)) {
       const cleaned = prepareLocalDocsForAccount(docsRef.current, false);
       if (cleaned.length !== docsRef.current.length) {
+        idbMutationSeqRef.current += 1;
         starterRectifiedRef.current = true;
         docsRef.current = cleaned;
         setDocs(cleaned);
@@ -443,11 +466,38 @@ function FolioScanApp() {
     }
     setHasPendingSync(hasPendingDriveSync(user.uid));
     setLastSyncedAccountUid(user.uid);
-  }, [user, wipeLocalSessionState]);
+  }, [user, idbLoaded, wipeLocalSessionState]);
+
+  // Silently re-acquire Drive token on focus/visibility if user is signed in without an active token
+  useEffect(() => {
+    if (!user || accessToken || !isOnline) return;
+    let refreshing = false;
+    const attemptSilent = () => {
+      if (refreshing || document.visibilityState === 'hidden' || !navigator.onLine) return;
+      refreshing = true;
+      void trySilentWorkspaceTokenRefresh(user.uid, user.email)
+        .then((refreshed) => {
+          if (refreshed && userRef.current?.uid === user.uid && !accessTokenRef.current) {
+            setAccessToken(refreshed);
+          }
+        })
+        .finally(() => {
+          refreshing = false;
+        });
+    };
+    window.addEventListener('focus', attemptSilent);
+    window.addEventListener('online', attemptSilent);
+    document.addEventListener('visibilitychange', attemptSilent);
+    return () => {
+      window.removeEventListener('focus', attemptSilent);
+      window.removeEventListener('online', attemptSilent);
+      document.removeEventListener('visibilitychange', attemptSilent);
+    };
+  }, [user, accessToken, isOnline]);
 
   // Hydrate full per-account state from Google Drive `FolioScan/folioscan-sync.json` upon login
   useEffect(() => {
-    if (!user || !accessToken || !isOnline) return;
+    if (!idbLoaded || !user || !accessToken || !isOnline) return;
     if (cloudHydratedUid === user.uid) return;
 
     let cancelled = false;
@@ -530,8 +580,12 @@ function FolioScanApp() {
 
         if (!cancelled) {
           lastRemoteCheckRef.current = Date.now();
+          cloudHydratedUidRef.current = user.uid;
           setCloudHydratedUid(user.uid);
           setSyncStatus('synced');
+          if (hasPendingDriveSync(user.uid)) {
+            scheduleImmediateSync(docsRef.current);
+          }
         }
       } catch (err) {
         if (cancelled) return;
@@ -546,7 +600,7 @@ function FolioScanApp() {
     return () => {
       cancelled = true;
     };
-  }, [user, accessToken, isOnline, cloudHydratedUid, wipeLocalSessionState]);
+  }, [idbLoaded, user, accessToken, isOnline, cloudHydratedUid, wipeLocalSessionState, scheduleImmediateSync]);
 
   // Background sync to Google Drive whenever docs, theme, or encrypted AI config changes
   useEffect(() => {
@@ -739,6 +793,16 @@ function FolioScanApp() {
     setAuthError(null);
     setAuthIsDomainError(false);
     try {
+      if (user && !accessToken && navigator.onLine) {
+        const silentToken = await trySilentWorkspaceTokenRefresh(user.uid, user.email);
+        if (silentToken) {
+          setAccessToken(silentToken);
+          setAuthError(null);
+          setAuthIsDomainError(false);
+          return silentToken;
+        }
+      }
+
       const result = await signInWithGoogleWorkspace(
         user && !accessToken && user.email ? { loginHint: user.email } : undefined
       );
@@ -779,6 +843,11 @@ function FolioScanApp() {
       setIsSigningIn(false);
     }
   };
+
+  const handleEnsureGoogleToken = useCallback(async (): Promise<string | null> => {
+    if (accessTokenRef.current) return accessTokenRef.current;
+    return handleSignIn();
+  }, []);
 
   const handleSignOut = async () => {
     // Disarm Drive sync first so wiping local state never triggers an upload to the outgoing account
@@ -873,12 +942,20 @@ function FolioScanApp() {
     setAccessToken(null);
   };
 
+  const markUserPendingSync = useCallback(() => {
+    const uid = userRef.current?.uid;
+    if (!uid) return;
+    setPendingDriveSync(uid);
+    setHasPendingSync(true);
+  }, []);
+
   const applyPromotedCategories = (rawCategory: string, promotedIds: string[]) => {
     const targetCat = normalizeCategoryTag(rawCategory);
     if (targetCat === 'Autre' || isBroadCatchAllCategory(targetCat) || promotedIds.length === 0) return;
     const promotedSet = new Set(promotedIds);
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
+    markUserPendingSync();
     const nextDocs = docsRef.current.map((d) =>
       promotedSet.has(d.id) && d.category === 'Autre'
         ? { ...d, category: targetCat, updatedAt: new Date().toISOString() }
@@ -937,6 +1014,7 @@ function FolioScanApp() {
         if (assignments.size > 0 && !cancelled) {
           idbMutationSeqRef.current += 1;
           markLocalLibraryTouched();
+          markUserPendingSync();
           const nextDocs = docsRef.current.map((d) => {
             const nextCat = assignments.get(d.id);
             return nextCat && d.category === 'Autre'
@@ -959,15 +1037,12 @@ function FolioScanApp() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [docs, existingCategories, isOnline, scheduleImmediateSync, showToast]);
+  }, [docs, existingCategories, isOnline, markUserPendingSync, scheduleImmediateSync, showToast]);
 
   const handleSaveNewDoc = (doc: ScannedDocument) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
-    if (user?.uid && (!accessToken || !isOnline)) {
-      setPendingDriveSync(user.uid);
-      setHasPendingSync(true);
-    }
+    markUserPendingSync();
     const nextDocs = [doc, ...docsRef.current];
     docsRef.current = nextDocs;
     // Mount DocumentEditorModal immediately underneath ScannerView so the crossfade never flashes the home screen
@@ -979,11 +1054,14 @@ function FolioScanApp() {
     window.requestAnimationFrame(() => {
       setScannerOpen(false);
     });
+    const needsReconnectHint = Boolean(userRef.current && (!accessTokenRef.current || !isOnline));
     const hasText =
       Boolean(doc.ocrText?.trim()) ||
       doc.pages.some((p) => Array.isArray(p.ocrBlocks) && p.ocrBlocks.length > 0);
     showToast(
-      hasText
+      needsReconnectHint
+        ? 'Enregistré localement — touchez « Synchroniser » pour envoyer sur Drive.'
+        : hasText
         ? doc.sourceType === 'upload'
           ? 'Image prête et enregistrée.'
           : 'Document scanné et enregistré.'
@@ -994,10 +1072,7 @@ function FolioScanApp() {
   const handleUpdateDoc = (updated: ScannedDocument) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
-    if (user?.uid && (!accessToken || !isOnline)) {
-      setPendingDriveSync(user.uid);
-      setHasPendingSync(true);
-    }
+    markUserPendingSync();
     const nextDocs = docsRef.current.map((d) => (d.id === updated.id ? updated : d));
     docsRef.current = nextDocs;
     setDocs(nextDocs);
@@ -1007,10 +1082,7 @@ function FolioScanApp() {
   const handlePatchDoc = (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
-    if (user?.uid && (!accessToken || !isOnline)) {
-      setPendingDriveSync(user.uid);
-      setHasPendingSync(true);
-    }
+    markUserPendingSync();
     const nextDocs = docsRef.current.map((d) => (d.id === docId ? updater(d) : d));
     docsRef.current = nextDocs;
     setDocs(nextDocs);
@@ -1032,10 +1104,7 @@ function FolioScanApp() {
   const handleReplaceDocs = (updater: (prev: ScannedDocument[]) => ScannedDocument[]) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
-    if (user?.uid && (!accessToken || !isOnline)) {
-      setPendingDriveSync(user.uid);
-      setHasPendingSync(true);
-    }
+    markUserPendingSync();
     const prevDocs = docsRef.current;
     const prevById = new Map(prevDocs.map((d) => [d.id, d]));
     const rawNext = updater(prevDocs);
@@ -1078,11 +1147,8 @@ function FolioScanApp() {
     const deletedDoc = docsRef.current.find((d) => d.id === id) ?? null;
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
+    markUserPendingSync();
     recordLocalDeletedTombstone(id);
-    if (user?.uid && (!accessToken || !isOnline)) {
-      setPendingDriveSync(user.uid);
-      setHasPendingSync(true);
-    }
     const nextDocs = docsRef.current.filter((d) => d.id !== id);
     docsRef.current = nextDocs;
     setDocs(nextDocs);
@@ -1099,13 +1165,20 @@ function FolioScanApp() {
     }
   };
 
-  const handleRestoreRecentDeletion = () => {
+  const handleRestoreRecentDeletion = (onlyDocIds?: string[]): number => {
     if (!recentDeletion || Date.now() > recentDeletion.expiresAt) {
       setRecentDeletion(null);
       showToast('Délai de restauration de 60 secondes expiré.', 'error');
-      return;
+      return 0;
     }
-    const restoredDocs = recentDeletion.docs;
+    const filterSet =
+      Array.isArray(onlyDocIds) && onlyDocIds.length > 0 ? new Set(onlyDocIds) : null;
+    const restoredDocs = filterSet
+      ? recentDeletion.docs.filter((d) => filterSet.has(d.id))
+      : recentDeletion.docs;
+    if (restoredDocs.length === 0) {
+      return 0;
+    }
     const restoredIds = restoredDocs.map((d) => d.id);
     removeLocalDeletedTombstone(restoredIds);
     const nowIso = new Date().toISOString();
@@ -1116,21 +1189,24 @@ function FolioScanApp() {
     if (toInsert.length > 0) {
       idbMutationSeqRef.current += 1;
       markLocalLibraryTouched();
-      if (user?.uid && (!accessToken || !isOnline)) {
-        setPendingDriveSync(user.uid);
-        setHasPendingSync(true);
-      }
+      markUserPendingSync();
       const nextDocs = [...toInsert, ...docsRef.current];
       docsRef.current = nextDocs;
       setDocs(nextDocs);
       scheduleImmediateSync(nextDocs);
     }
-    setRecentDeletion(null);
+    const restoredIdSet = new Set(restoredIds);
+    setRecentDeletion((cur) => {
+      if (!cur) return null;
+      const remaining = cur.docs.filter((d) => !restoredIdSet.has(d.id));
+      return remaining.length > 0 ? { ...cur, docs: remaining } : null;
+    });
     showToast(
       restoredDocs.length > 1
         ? `${restoredDocs.length} documents restaurés.`
         : `« ${restoredDocs[0].title} » restauré.`
     );
+    return toInsert.length > 0 ? toInsert.length : restoredDocs.length;
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1214,6 +1290,7 @@ function FolioScanApp() {
           tags: Array.isArray(r.tags) ? r.tags : [],
         };
         markLocalLibraryTouched();
+        markUserPendingSync();
         const nextDocs = [newDoc, ...docsRef.current];
         docsRef.current = nextDocs;
         setDocs(nextDocs);
@@ -1341,7 +1418,10 @@ function FolioScanApp() {
             syncStatus={syncStatus}
             lastSyncedAt={lastSyncedAt}
             aiPrefs={aiPrefs}
-            onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            onToggleTheme={() => {
+              markUserPendingSync();
+              setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+            }}
             onSignIn={handleSignIn}
             onSignOut={handleSignOut}
             onOpenWorkspace={() => setWorkspaceOpen(true)}
@@ -1714,6 +1794,24 @@ function FolioScanApp() {
             onUpdate={handleUpdateDoc}
             onPatchDocument={handlePatchDoc}
             onDelete={handleDeleteDoc}
+            recentDeletion={recentDeletion}
+            onRestoreRecentDeletion={handleRestoreRecentDeletion}
+            onSetTheme={(nextTheme) => {
+              markUserPendingSync();
+              setTheme(nextTheme);
+            }}
+            onFilterGallery={({ category: nextCat, searchQuery }) => {
+              if (nextCat) {
+                const matchedCat = categories.find(
+                  (c) => c.toLowerCase() === nextCat.toLowerCase()
+                );
+                setCategory(matchedCat || nextCat);
+              }
+              if (searchQuery !== undefined) {
+                setSearch(searchQuery);
+                if (!searchQuery) setSemanticOrder(null);
+              }
+            }}
             user={user}
             accessToken={accessToken}
             isSigningIn={isSigningIn}
@@ -1732,6 +1830,28 @@ function FolioScanApp() {
         docs={docs}
         existingCategories={existingCategories}
         galleryContext={galleryContext}
+        recentDeletion={recentDeletion}
+        onRestoreRecentDeletion={handleRestoreRecentDeletion}
+        onPromotedDocs={applyPromotedCategories}
+        onPatchDocument={handlePatchDoc}
+        onSetTheme={(nextTheme) => {
+          markUserPendingSync();
+          setTheme(nextTheme);
+        }}
+        onFilterGallery={({ category: nextCat, searchQuery }) => {
+          if (nextCat) {
+            const matchedCat = categories.find(
+              (c) => c.toLowerCase() === nextCat.toLowerCase()
+            );
+            setCategory(matchedCat || nextCat);
+          }
+          if (searchQuery !== undefined) {
+            setSearch(searchQuery);
+            if (!searchQuery) setSemanticOrder(null);
+          }
+        }}
+        onEnsureGoogleToken={handleEnsureGoogleToken}
+        onUnauthorized={handleUnauthorized}
         onClose={() => setGalleryAssistantOpen(false)}
         onReplaceDocs={handleReplaceDocs}
         onOpenDocument={(id) => {
@@ -1795,7 +1915,7 @@ function FolioScanApp() {
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
-                onClick={handleRestoreRecentDeletion}
+                onClick={() => handleRestoreRecentDeletion()}
                 data-testid="restore-deleted-button"
                 className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl text-[11px] font-semibold text-[#141413] dark:text-[#F5F4F0] bg-[#EFEDE8] dark:bg-[#2A2A32] hover:bg-[#E5E2DB] dark:hover:bg-[#34343D] transition cursor-pointer"
               >

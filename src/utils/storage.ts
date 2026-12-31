@@ -431,7 +431,24 @@ export function saveDocuments(docs: ScannedDocument[]): boolean {
       localStorage.setItem(DOCS_KEY, JSON.stringify(compact));
       return true;
     } catch {
-      return false;
+      try {
+        // Last-resort metadata-preserving localStorage cache so new mobile doc IDs aren't lost
+        // while IndexedDB holds all full-resolution page buffers.
+        const minimal = docs.slice(0, 40).map((d) => ({
+          ...d,
+          originalBase64: undefined,
+          pages: d.pages.map((p, idx) => ({
+            ...p,
+            rawDataUrl: '',
+            processedDataUrl: idx === 0 && (p.processedDataUrl?.length || 0) < 120_000 ? p.processedDataUrl : '',
+            translatedDataUrl: undefined,
+          })),
+        }));
+        localStorage.setItem(DOCS_KEY, JSON.stringify(minimal));
+        return true;
+      } catch {
+        return false;
+      }
     }
   }
 }

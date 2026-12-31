@@ -17,6 +17,11 @@ import {
 } from './aiCascade';
 import { cosineSimilarity, normalizeCategoryTag, stripBoldMarkers } from './scannerMath';
 import { assessOcrCoverage, pickRicherOcrResult, sanitizeOcrBlocks } from './ocrCoverage';
+import {
+  buildAssistantSystemPrompt,
+  CHAT_ACTION_TOOLS,
+  toGeminiRestFunctionDeclarations,
+} from './chatTools';
 
 let cachedLiveModels: GeminiModelInfo[] | null = null;
 const clientCooldowns = new ModelCooldownTracker();
@@ -666,26 +671,33 @@ export async function postAiChatStream(
     documentContext = '',
     galleryContext = '',
     qualityContext = '',
+    recentDeletionContext = '',
     isGalleryMode = false,
   } = payload as {
     messages: Array<{ role: string; content: string }>;
     documentContext?: string;
     galleryContext?: string;
     qualityContext?: string;
+    recentDeletionContext?: string;
     isGalleryMode?: boolean;
   };
 
-  const systemText = [
-    isGalleryMode
-      ? 'Tu es l’assistant IA de FolioScan sur TOUTE la galerie. Réponds en français clair et concis.'
-      : 'Tu es l’assistant IA intégré de FolioScan. Réponds en français clair et précis d’après le document.',
-    'Quand tu cites un document précis de la galerie, écris son titre exact suivi de [[doc:ID_EXACT]] pour afficher un lien cliquable.',
-    documentContext ? `\nDocument actif:\n${documentContext.slice(0, 14000)}` : '',
-    galleryContext ? `\nGalerie:\n${galleryContext.slice(0, 9000)}` : '',
-    qualityContext ? `\nQualité:\n${qualityContext.slice(0, 5000)}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const systemText = buildAssistantSystemPrompt({
+    isGalleryMode: Boolean(isGalleryMode),
+    documentContext: typeof documentContext === 'string' ? documentContext : '',
+    galleryContext: typeof galleryContext === 'string' ? galleryContext : '',
+    qualityContext: typeof qualityContext === 'string' ? qualityContext : '',
+    recentDeletionContext: typeof recentDeletionContext === 'string' ? recentDeletionContext : '',
+    maxDocChars: 14000,
+    maxGalleryChars: 10000,
+    maxQualityChars: 5000,
+  });
+
+  const restTools = [{ functionDeclarations: toGeminiRestFunctionDeclarations(CHAT_ACTION_TOOLS) }];
+  const baseContents = messages.slice(-12).map((msg) => ({
+    role: msg.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: msg.content }],
+  }));
 
   const scope = clientScopeKey(prefs.apiKey);
   const candidates = buildModelCascadeCandidates({
@@ -712,23 +724,29 @@ export async function postAiChatStream(
     }
 
     try {
-      const upstream = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(prefs.apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: attemptController.signal,
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemText }] },
-            contents: messages.slice(-12).map((msg) => ({
-              role: msg.role === 'assistant' ? 'model' : 'user',
-              parts: [{ text: msg.content }],
-            })),
-          }),
-        }
-      );
+      const endpointUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(prefs.apiKey)}`;
+      const upstream = await fetch(endpointUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: attemptController.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemText }] },
+          contents: baseContents,
+          tools: restTools,
+          toolConfig: { functionCallingConfig: { mode: 'AUTO' } },
+        }),
+      });
       const data = (await upstream.json().catch(() => ({}))) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{
+              text?: string;
+              functionCall?: { name?: string; args?: Record<string, unknown> };
+              thought?: boolean;
+              thoughtSignature?: string;
+            }>;
+          };
+        }>;
         error?: { message?: string };
       };
       if (!upstream.ok) {
@@ -750,15 +768,111 @@ export async function postAiChatStream(
           { status: upstream.status, headers: { 'Content-Type': 'application/json' } }
         );
       }
-      const reply =
-        data.candidates?.[0]?.content?.parts
-          ?.map((p) => p.text || '')
-          .join('')
-          .trim() || '';
+
       clientCooldowns.clear(scope, m);
-      return new Response(JSON.stringify({ reply, model: m }), {
+      const turn1Parts = data.candidates?.[0]?.content?.parts || [];
+      let reply = turn1Parts
+        .filter((p) => !p.thought && typeof p.text === 'string')
+        .map((p) => p.text || '')
+        .join('')
+        .trim();
+
+      const detectedCalls = turn1Parts
+        .filter((p) => p.functionCall && typeof p.functionCall.name === 'string' && p.functionCall.name.trim())
+        .map((p, idx) => ({
+          id: `call-${Date.now()}-${idx}`,
+          name: p.functionCall!.name!.trim(),
+          args:
+            p.functionCall!.args && typeof p.functionCall!.args === 'object'
+              ? p.functionCall!.args
+              : {},
+        }));
+
+      // If Gemini only emitted tool calls without user-facing summary text, do turn-2 confirmation
+      if (detectedCalls.length > 0 && !reply) {
+        try {
+          const functionResponseParts = detectedCalls.map((c) => ({
+            functionResponse: {
+              name: c.name,
+              response: {
+                ok: true,
+                executed: true,
+                tool: c.name,
+                args: c.args,
+              },
+            },
+          }));
+          const followUpRes = await fetch(endpointUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: attemptController.signal,
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemText }] },
+              contents: [
+                ...baseContents,
+                { role: 'model', parts: turn1Parts },
+                { role: 'user', parts: functionResponseParts },
+              ],
+            }),
+          });
+          if (followUpRes.ok) {
+            const followData = (await followUpRes.json().catch(() => ({}))) as {
+              candidates?: Array<{
+                content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+              }>;
+            };
+            const followText =
+              followData.candidates?.[0]?.content?.parts
+                ?.filter((p) => !p.thought && typeof p.text === 'string')
+                .map((p) => p.text || '')
+                .join('')
+                .trim() || '';
+            if (followText) {
+              reply = followText;
+            }
+          }
+        } catch {
+          // Graceful fallback text below if confirmation turn fails
+        }
+      }
+
+      if (detectedCalls.length > 0 && !reply) {
+        reply = 'C’est fait.';
+      }
+
+      // Emit a synthetic SSE stream matching /api/ai/chat so DocumentTasksContext executes every action
+      const sseChunks: string[] = [];
+      for (const call of detectedCalls) {
+        sseChunks.push(
+          `data: ${JSON.stringify({
+            type: 'action',
+            callId: call.id,
+            name: call.name,
+            args: call.args,
+          })}\n\n`
+        );
+      }
+      if (reply) {
+        sseChunks.push(`data: ${JSON.stringify({ type: 'delta', text: reply })}\n\n`);
+      }
+      sseChunks.push(
+        `data: ${JSON.stringify({
+          type: 'done',
+          model: m,
+          actionCount: detectedCalls.length,
+        })}\n\n`
+      );
+
+      const encoded = new TextEncoder().encode(sseChunks.join(''));
+      const streamBody = new ReadableStream<Uint8Array>({
+        start(streamController) {
+          streamController.enqueue(encoded);
+          streamController.close();
+        },
+      });
+      return new Response(streamBody, {
         status: 200,
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
       });
     } catch (err) {
       if (signal?.aborted) throw err;

@@ -5,11 +5,17 @@ import {
   ArrowUpDown,
   Camera,
   CheckCircle2,
+  Copy,
+  Download,
   ExternalLink,
+  Filter,
+  Languages,
   Loader2,
+  Mail,
   Send,
   Square,
   Star,
+  SunMoon,
   Tag,
   Trash2,
   Undo2,
@@ -17,14 +23,15 @@ import {
 } from 'lucide-react';
 import type { ExecutedChatAction, ScannedDocument } from '../types';
 import {
-  assessDocumentQuality,
   assessGalleryQuality,
-  moveDocumentPosition,
-  reorderGalleryByIds,
   replacePageInDocument,
   type FlaggedPageSummary,
 } from '../utils/documentQuality';
-import { normalizeCategoryTag } from '../utils/scannerMath';
+import {
+  buildRecentDeletionContext,
+  executeAssistantToolAction,
+  type RecentDeletionState,
+} from '../utils/assistantActions';
 import { buildQualityContext, buildRichGalleryContext } from '../utils/galleryChatHelpers';
 import { type GalleryDocSummary, useDocumentTasks } from '../context/DocumentTasksContext';
 import { extractMentionedDocuments } from '../utils/chatDocLinks';
@@ -57,6 +64,14 @@ interface GalleryAssistantModalProps {
   docs: ScannedDocument[];
   existingCategories: string[];
   galleryContext: GalleryDocSummary[];
+  recentDeletion?: RecentDeletionState | null;
+  onRestoreRecentDeletion?: (docIds?: string[]) => number;
+  onPromotedDocs?: (category: string, promotedDocIds: string[]) => void;
+  onPatchDocument: (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => void;
+  onSetTheme?: (theme: 'light' | 'dark') => void;
+  onFilterGallery?: (opts: { category?: string; searchQuery?: string }) => void;
+  onEnsureGoogleToken?: () => Promise<string | null>;
+  onUnauthorized?: () => void;
   onClose: () => void;
   onReplaceDocs: (updater: (prev: ScannedDocument[]) => ScannedDocument[]) => void;
   onOpenDocument: (docId: string, pageIndex?: number) => void;
@@ -68,6 +83,14 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
   docs,
   existingCategories,
   galleryContext,
+  recentDeletion = null,
+  onRestoreRecentDeletion,
+  onPromotedDocs,
+  onPatchDocument,
+  onSetTheme,
+  onFilterGallery,
+  onEnsureGoogleToken,
+  onUnauthorized,
   onClose,
   onReplaceDocs,
   onOpenDocument,
@@ -79,6 +102,7 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
     stopChat,
     appendAssistantActionMessage,
     markRetakeResolved,
+    startPageTranslation,
   } = useDocumentTasks();
 
   const chatState = getChatState(GALLERY_CHAT_KEY);
@@ -179,243 +203,26 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
     name: string,
     args: Record<string, unknown>
   ): Promise<ExecutedChatAction | null> => {
-    const currentDocs = docsRef.current;
-
-    switch (name) {
-      case 'sort_gallery': {
-        const ids = Array.isArray(args.orderedDocIds)
-          ? args.orderedDocIds.map((x) => String(x))
-          : [];
-        const sortLabel = String(args.sortLabel || 'Tri personnalisé').trim();
-        if (ids.length === 0) {
-          return {
-            id: makeActionId(),
-            name,
-            label: 'Ordre non précisé',
-            status: 'warning',
-          };
-        }
-        const snapshot = [...currentDocs];
-        const reordered = reorderGalleryByIds(currentDocs, ids);
-        onReplaceDocs(() => reordered);
-        onToast(`Galerie triée : ${sortLabel}`);
-        return {
-          id: makeActionId(),
-          name,
-          label: 'Galerie réorganisée',
-          detail: sortLabel,
-          status: 'done',
-          undoDocsSnapshot: snapshot,
-        };
-      }
-
-      case 'move_document_position': {
-        const docId = String(args.docId || '').trim();
-        const pos = Number(args.targetPosition);
-        const match = currentDocs.find((d) => d.id === docId);
-        if (!match || !Number.isFinite(pos)) {
-          return {
-            id: makeActionId(),
-            name,
-            label: 'Document introuvable',
-            status: 'warning',
-          };
-        }
-        const snapshot = [...currentDocs];
-        const targetIdx = Math.max(0, Math.min(currentDocs.length - 1, Math.round(pos) - 1));
-        const moved = moveDocumentPosition(currentDocs, docId, targetIdx);
-        onReplaceDocs(() => moved);
-        onToast(`« ${match.title} » déplacé en position ${targetIdx + 1}.`);
-        return {
-          id: makeActionId(),
-          name,
-          label: `Déplacé en position ${targetIdx + 1}`,
-          detail: match.title,
-          status: 'done',
-          undoDocsSnapshot: snapshot,
-        };
-      }
-
-      case 'batch_categorize': {
-        const rawList = Array.isArray(args.assignments) ? args.assignments : [];
-        const map = new Map<string, string>();
-        for (const item of rawList) {
-          if (item && typeof item === 'object') {
-            const id = String((item as { docId?: unknown }).docId || '');
-            const cat = normalizeCategoryTag((item as { category?: unknown }).category);
-            if (id && cat) map.set(id, cat);
-          }
-        }
-        if (map.size === 0) {
-          return { id: makeActionId(), name, label: 'Aucun classement appliqué', status: 'warning' };
-        }
-        const snapshot = [...currentDocs];
-        onReplaceDocs((prev) =>
-          prev.map((d) =>
-            map.has(d.id)
-              ? { ...d, category: map.get(d.id)!, updatedAt: new Date().toISOString() }
-              : d
-          )
-        );
-        onToast(`${map.size} document${map.size > 1 ? 's' : ''} classé${map.size > 1 ? 's' : ''}.`);
-        return {
-          id: makeActionId(),
-          name,
-          label: `${map.size} document${map.size > 1 ? 's' : ''} classé${map.size > 1 ? 's' : ''}`,
-          status: 'done',
-          undoDocsSnapshot: snapshot,
-        };
-      }
-
-      case 'delete_document': {
-        const rawIds = [
-          ...(Array.isArray(args.docIds) ? args.docIds.map((x) => String(x || '').trim()) : []),
-          typeof args.docId === 'string' ? args.docId.trim() : '',
-        ].filter(Boolean);
-        const targetIdSet = new Set(rawIds);
-        const matches = currentDocs.filter((d) => targetIdSet.has(d.id));
-        if (matches.length === 0) {
-          return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
-        }
-        const snapshot = [...currentDocs];
-        const removedSet = new Set(matches.map((m) => m.id));
-        onReplaceDocs((prev) => prev.filter((d) => !removedSet.has(d.id)));
-        const expiresAt = Date.now() + 60_000;
-        setNowMs(Date.now());
-        onToast(
-          matches.length > 1
-            ? `${matches.length} documents supprimés (restauration possible 1 min).`
-            : `« ${matches[0].title} » supprimé (restauration possible 1 min).`
-        );
-        return {
-          id: makeActionId(),
-          name,
-          label:
-            matches.length > 1
-              ? `${matches.length} documents supprimés`
-              : 'Document supprimé',
-          detail:
-            matches.length > 1
-              ? matches.map((m) => m.title).join(', ')
-              : matches[0].title,
-          status: 'done',
-          undoDocsSnapshot: snapshot,
-          undoExpiresAt: expiresAt,
-        };
-      }
-
-      case 'open_document': {
-        const docId = String(args.docId || '').trim();
-        const match = currentDocs.find((d) => d.id === docId);
-        if (!match) {
-          return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
-        }
-        onClose();
-        onOpenDocument(match.id);
-        return {
-          id: makeActionId(),
-          name,
-          label: 'Document ouvert',
-          detail: match.title,
-          status: 'done',
-          openDocId: match.id,
-        };
-      }
-
-      case 'toggle_star': {
-        const docId = String(args.docId || '').trim();
-        const match = currentDocs.find((d) => d.id === docId);
-        if (!match) {
-          return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
-        }
-        const starred = Boolean(args.starred);
-        const snapshot = [...currentDocs];
-        onReplaceDocs((prev) =>
-          prev.map((d) =>
-            d.id === match.id
-              ? { ...d, starred, updatedAt: new Date().toISOString() }
-              : d
-          )
-        );
-        return {
-          id: makeActionId(),
-          name,
-          label: starred ? 'Ajouté aux favoris' : 'Retiré des favoris',
-          detail: match.title,
-          status: 'done',
-          undoDocsSnapshot: snapshot,
-        };
-      }
-
-      case 'propose_retake': {
-        const docId = String(args.docId || '').trim();
-        const match =
-          currentDocs.find((d) => d.id === docId) ||
-          currentDocs.find((d) => assessDocumentQuality(d).flaggedPages.length > 0) ||
-          currentDocs[0];
-        if (!match) {
-          return { id: makeActionId(), name, label: 'Aucun document à reprendre', status: 'warning' };
-        }
-        const total = match.pages.length;
-        const reqNum = Number(args.pageNumber);
-        const fallbackFlagged = assessDocumentQuality(match).flaggedPages[0];
-        const pageNumber =
-          Number.isFinite(reqNum) && reqNum >= 1 && reqNum <= Math.max(1, total)
-            ? Math.round(reqNum)
-            : fallbackFlagged?.pageNumber || 1;
-        const pageIndex = Math.max(0, pageNumber - 1);
-        const reason = String(args.reason || fallbackFlagged?.reason || 'Scan à refaire pour améliorer la netteté.');
-        return {
-          id: makeActionId(),
-          name,
-          label: total > 1 ? `Page ${pageNumber} de « ${match.title} »` : `« ${match.title} » à refaire`,
-          detail: reason,
-          status: 'warning',
-          retakeRequest: {
-            docId: match.id,
-            docTitle: match.title,
-            pageIndex,
-            pageNumber,
-            totalPages: total,
-            reason,
-            isSinglePage: total <= 1,
-          },
-        };
-      }
-
-      case 'audit_quality': {
-        const allFlagged = assessGalleryQuality(currentDocs);
-        if (allFlagged.length === 0) {
-          return {
-            id: makeActionId(),
-            name,
-            label: 'Audit complet : tous les scans sont nets',
-            detail: `${currentDocs.length} document${currentDocs.length > 1 ? 's' : ''} vérifié${currentDocs.length > 1 ? 's' : ''}`,
-            status: 'done',
-          };
-        }
-        const worst = allFlagged[0];
-        return {
-          id: makeActionId(),
-          name,
-          label: `${allFlagged.length} page${allFlagged.length > 1 ? 's' : ''} à vérifier`,
-          detail: `${worst.docTitle} · page ${worst.pageNumber}`,
-          status: 'warning',
-          retakeRequest: {
-            docId: worst.docId,
-            docTitle: worst.docTitle,
-            pageIndex: worst.pageIndex,
-            pageNumber: worst.pageNumber,
-            totalPages: worst.totalPages,
-            reason: worst.reason,
-            isSinglePage: worst.totalPages <= 1,
-          },
-        };
-      }
-
-      default:
-        return null;
-    }
+    return executeAssistantToolAction(name, args, {
+      allDocs: docsRef.current,
+      existingCategories,
+      galleryContext,
+      recentDeletion,
+      makeActionId,
+      onReplaceDocs,
+      onPatchDocument,
+      onRestoreRecentDeletion,
+      onOpenDocument,
+      onCloseModal: onClose,
+      onSetTheme,
+      onFilterGallery,
+      onSetNowMs: setNowMs,
+      onPromotedDocs,
+      onEnsureGoogleToken,
+      onUnauthorized,
+      onToast,
+      startPageTranslation,
+    });
   };
 
   const handleUndoAction = (act: ExecutedChatAction) => {
@@ -436,6 +243,7 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
       question: promptText,
       galleryContext: buildRichGalleryContext(docsRef.current),
       qualityContext: buildQualityContext(docsRef.current),
+      recentDeletionContext: buildRecentDeletionContext(recentDeletion),
       isGalleryMode: true,
       onAction: executeGalleryAction,
     });
@@ -542,7 +350,7 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
                         Posez une question ou donnez un ordre sur l’ensemble de vos scans.
                       </p>
                       <p className="text-xs text-[#78716C] dark:text-[#A1A1AA]">
-                        Trier selon n’importe quel critère, détecter les scans flous avec reprise caméra, reclasser, déplacer ou ouvrir un document.
+                        Trier, classer, gérer les favoris, supprimer ou restaurer, traduire, exporter en PDF/Gmail/Drive ou vérifier la netteté des scans.
                       </p>
                     </div>
 
@@ -688,12 +496,26 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
                                 ? AlertTriangle
                                 : act.name === 'sort_gallery' || act.name === 'move_document_position'
                                 ? ArrowUpDown
-                                : act.name === 'batch_categorize'
+                                : act.name === 'batch_categorize' || act.name === 'change_category'
                                 ? Tag
-                                : act.name === 'delete_document'
+                                : act.name === 'delete_document' || act.name === 'delete_pages'
                                 ? Trash2
+                                : act.name === 'restore_deleted_documents'
+                                ? Undo2
                                 : act.name === 'toggle_star'
                                 ? Star
+                                : act.name === 'filter_gallery'
+                                ? Filter
+                                : act.name === 'set_theme'
+                                ? SunMoon
+                                : act.name === 'translate_document' || act.name === 'translate_all_pages'
+                                ? Languages
+                                : act.name === 'open_gmail_draft'
+                                ? Mail
+                                : act.name === 'export_pdf' || act.name === 'export_image'
+                                ? Download
+                                : act.name === 'copy_text' || act.name === 'copy_structured_brief'
+                                ? Copy
                                 : CheckCircle2;
                             return (
                               <div
