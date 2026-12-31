@@ -503,6 +503,113 @@ export function extractJsonObject(rawText: string): string {
   throw new Error('Invalid JSON output: unterminated JSON object');
 }
 
+/**
+ * Parses an OCR JSON object, or if a dense document (e.g. multi-column CJK form)
+ * caused the model to truncate mid-`"blocks"` array, salvages all complete block
+ * objects `{ text, box, ... }` and partial metadata emitted before truncation.
+ */
+export function extractJsonObjectOrRecoverBlocks(rawText: string): Record<string, any> {
+  try {
+    const jsonText = extractJsonObject(rawText);
+    const parsed = JSON.parse(jsonText);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, any>;
+    }
+  } catch (err) {
+    const trimmed = (rawText ?? '').trim();
+    const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*)$/i);
+    const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+    const blocksKeyIdx = candidate.search(/"blocks"\s*:\s*\[/);
+    if (blocksKeyIdx === -1) {
+      throw err;
+    }
+
+    const arrayStart = candidate.indexOf('[', blocksKeyIdx);
+    if (arrayStart === -1) throw err;
+
+    const salvagedBlocks: Record<string, unknown>[] = [];
+    let i = arrayStart + 1;
+    let inString = false;
+    let escaped = false;
+    let depth = 0;
+    let objStart = -1;
+
+    for (; i < candidate.length; i++) {
+      const ch = candidate[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        if (depth === 0) objStart = i;
+        depth++;
+      } else if (ch === '}') {
+        if (depth > 0) {
+          depth--;
+          if (depth === 0 && objStart !== -1) {
+            try {
+              const obj = JSON.parse(candidate.slice(objStart, i + 1));
+              if (obj && typeof obj === 'object' && typeof obj.text === 'string' && Array.isArray(obj.box)) {
+                salvagedBlocks.push(obj as Record<string, unknown>);
+              }
+            } catch {
+              // Ignore malformed partial object
+            }
+            objStart = -1;
+          }
+        }
+      } else if (ch === ']' && depth === 0) {
+        break;
+      }
+    }
+
+    if (salvagedBlocks.length === 0) {
+      throw err;
+    }
+
+    const extractStrField = (name: string): string => {
+      const re = new RegExp(`"${name}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`);
+      const m = candidate.slice(0, blocksKeyIdx).match(re);
+      if (!m) return '';
+      try {
+        return JSON.parse(`"${m[1]}"`) as string;
+      } catch {
+        return m[1];
+      }
+    };
+
+    const salvagedOcrText =
+      extractStrField('ocrText') ||
+      salvagedBlocks
+        .map((b) => String(b.text || '').trim())
+        .filter(Boolean)
+        .join('\n');
+
+    return {
+      title: extractStrField('title') || 'Document scanné',
+      category: extractStrField('category') || 'Autre',
+      language: extractStrField('language') || '',
+      summary: extractStrField('summary') || '',
+      ocrText: salvagedOcrText,
+      blocks: salvagedBlocks,
+      keyFields: [],
+      actionItems: [],
+      tags: [],
+    };
+  }
+
+  throw new Error('Invalid JSON output: expected JSON object');
+}
+
+
 export function formatCascadeExhaustedMessage(
   lastKind: GeminiErrorKind,
   lastMessage: string,

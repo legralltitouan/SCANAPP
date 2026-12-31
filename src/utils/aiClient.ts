@@ -9,6 +9,7 @@ import {
   buildModelCascadeCandidates,
   classifyGeminiError,
   extractJsonObject,
+  extractJsonObjectOrRecoverBlocks,
   formatCascadeExhaustedMessage,
   ModelCooldownTracker,
   type AiTaskKind,
@@ -153,7 +154,8 @@ async function callDirectGeminiJson(
   task: AiTaskKind,
   mode: 'auto' | 'manual',
   body: Record<string, unknown>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { timeoutMs?: number; recoverTruncatedBlocks?: boolean }
 ): Promise<{ parsed: Record<string, unknown>; model: string }> {
   const scope = clientScopeKey(apiKey);
   const candidates = buildModelCascadeCandidates({
@@ -166,10 +168,11 @@ async function callDirectGeminiJson(
 
   let lastKind: GeminiErrorKind = 'other';
   let lastMessage = 'Erreur API Gemini.';
+  const timeoutMs = options?.timeoutMs ?? (task === 'ocr' ? 50_000 : 35_000);
 
   for (const m of candidates) {
     const attemptController = new AbortController();
-    const timeoutId = window.setTimeout(() => attemptController.abort(), 35_000);
+    const timeoutId = window.setTimeout(() => attemptController.abort(), timeoutMs);
     const onParentAbort = () => attemptController.abort();
     if (signal) {
       if (signal.aborted) {
@@ -215,8 +218,9 @@ async function callDirectGeminiJson(
       }
       const parts = data.candidates?.[0]?.content?.parts || [];
       const rawText = parts.map((p) => p.text || '').join('');
-      const jsonText = extractJsonObject(rawText);
-      const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      const parsed = options?.recoverTruncatedBlocks
+        ? extractJsonObjectOrRecoverBlocks(rawText)
+        : (JSON.parse(extractJsonObject(rawText)) as Record<string, unknown>);
       clientCooldowns.clear(scope, m);
       return { parsed, model: m };
     } catch (err) {
@@ -262,12 +266,14 @@ async function directFallbackAiPost(
       existingCategories = [],
       galleryContext = [],
       focusRegionOnly = false,
+      handwritingMode = false,
     } = payload as {
       imageBase64: string;
       mimeType?: string;
       existingCategories?: string[];
       galleryContext?: Array<{ id?: string; title?: string; category?: string; summary?: string }>;
       focusRegionOnly?: boolean;
+      handwritingMode?: boolean;
     };
     const knownTags = !focusRegionOnly && Array.isArray(existingCategories)
       ? existingCategories.filter((c) => typeof c === 'string' && c !== 'Tous' && c !== 'Autre').slice(0, 25)
@@ -279,9 +285,14 @@ async function directFallbackAiPost(
       : [];
     const categoryHint = focusRegionOnly
       ? 'Réponds exactement "Autre".'
-      : knownTags.length > 0
-      ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise EXACTEMENT son nom si pertinent.`
-      : 'Aucune catégorie créée pour l’instant.';
+      : [
+          'Catégories françaises précises recommandées : Factures, Reçus, Contrats, Santé, Identité, Notes, Courriers, Banque, Impôts, Logement, Formulaires (UNIQUEMENT pour un vrai formulaire administratif à remplir — ne mets jamais une facture, note ou lettre dans "Formulaires"), ou "Autre".',
+          knownTags.length > 0
+            ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise EXACTEMENT l'une d'elles uniquement si le type correspond vraiment.`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
 
     const runDirectOcr = (recoveryHint?: string) =>
       callDirectGeminiJson(
@@ -293,7 +304,7 @@ async function directFallbackAiPost(
           systemInstruction: {
             parts: [
               {
-                text: 'Tu es un moteur OCR géométrique, manuscrit et typographique EXHAUSTIF haute précision. Ne saute AUCUNE ligne visible — imprimée OU manuscrite (même cursive, difficile, penchée, pâle, en marge, en-tête, tableau, badge, tampon, logo avec texte, pied de page ou deuxième colonne). Pour l’écriture manuscrite difficile, déchiffre chaque mot avec précision grâce à la forme des lettres et au contexte sans inventer. STRICTEMENT 1 ligne visuelle = 1 entrée dans "blocks" (ne fusionne jamais deux lignes). Chaque ligne doit apparaître à la fois dans "ocrText" et "blocks" (1 pour 1). Retourne strictement un objet JSON valide.',
+                text: 'Tu es un moteur OCR géométrique, multilingue (latin, CJK/chinois/japonais/coréen, arabe) et manuscrit EXHAUSTIF haute précision. Ne saute AUCUNE ligne visible — imprimée, tableau à cases OU manuscrite au stylo/crayon (même cursive, difficile, penchée, pâle, en marge, en-tête, tableau, badge, tampon, pied de page ou deuxième colonne). Pour l’écriture manuscrite difficile, déchiffre chaque mot lettre par lettre grâce aux traits du stylo et au contexte sans inventer. Pour les tableaux/formulaires CJK denses, extrais chaque cellule individuellement sans jamais fusionner deux colonnes. STRICTEMENT 1 ligne ou cellule = 1 entrée dans "blocks". Chaque ligne doit apparaître à la fois dans "ocrText" et "blocks" (1 pour 1). Retourne strictement un objet JSON valide.',
               },
             ],
           },
@@ -305,8 +316,11 @@ async function directFallbackAiPost(
                 {
                   text: [
                     focusRegionOnly
-                      ? 'Zoom haute netteté sur une zone précise d’un document : extrais TOUTES les lignes lisibles (imprimées ET manuscrites) avec STRICTEMENT 1 boîte [ymin,xmin,ymax,xmax] serrée sur 0..1000 par ligne visuelle.'
-                      : 'Analyse intégralement ce document du haut jusqu’en bas et toutes colonnes visibles (imprimé ET manuscrit) sans oublier aucune ligne.',
+                      ? 'Zoom haute netteté sur une zone précise d’un document : extrais TOUTES les lignes lisibles (imprimées, CJK/asiatiques ET manuscrites) avec STRICTEMENT 1 boîte [ymin,xmin,ymax,xmax] serrée sur 0..1000 par ligne visuelle.'
+                      : 'Analyse intégralement ce document du haut jusqu’en bas et toutes colonnes visibles (imprimé, tableaux CJK ET manuscrit) sans oublier aucune ligne.',
+                    handwritingMode
+                      ? 'MODE MANUSCRIT & FORMULAIRE DENSE ACTIF : inspecte soigneusement chaque trait de stylo (bleu, noir, gris, crayon) et chaque petite case/caractère dans tout le cadre.'
+                      : '',
                     recoveryHint || '',
                     `Retourne un JSON avec: title (titre concis en français), category (${categoryHint}; sinon "Autre"), promotedDocIds (ids parmi ${JSON.stringify(peerOthers)} à regrouper, sinon []), language, summary (2 phrases max), ocrText (transcription intégrale fidèle ligne par ligne), blocks (liste EXHAUSTIVE STRICTEMENT 1 ligne visuelle par entrée { text, box: [ymin,xmin,ymax,xmax] 0..1000, bold, italic, underline, fontStyle: "sans"|"serif"|"mono", weight, align, angleDeg }), keyFields ([{label,value}]), actionItems ([string]), tags ([string]).`,
                   ]
@@ -318,7 +332,8 @@ async function directFallbackAiPost(
           ],
           generationConfig: { responseMimeType: 'application/json', temperature: 0 },
         },
-        signal
+        signal,
+        { timeoutMs: handwritingMode ? 55_000 : 45_000, recoverTruncatedBlocks: true }
       );
 
     const parseDirect = (parsed: Record<string, unknown>) => {
@@ -500,7 +515,7 @@ async function directFallbackAiPost(
             role: 'user',
             parts: [
               {
-                text: `Regroupe ces documents non classés ("Autre") si au moins 2 partagent un même thème (sinon réutilise une catégorie existante ${JSON.stringify(existingTags)}). Retourne JSON {"groups":[{"category":string,"docIds":[string]}]}. Documents: ${JSON.stringify(others)}`,
+                text: `Regroupe uniquement les documents partageant réellement le même domaine précis (Factures, Reçus, Contrats, Santé, Notes, Courriers, etc.). Interdis absolument d'utiliser "Formulaires", "Documents" ou "Scans" comme fourre-tout pour des documents différents. Catégories existantes : ${JSON.stringify(existingTags)}. Retourne JSON {"groups":[{"category":string,"docIds":[string]}]}. Documents: ${JSON.stringify(others)}`,
               },
             ],
           },
@@ -521,7 +536,8 @@ async function directFallbackAiPost(
       const ids = Array.isArray(g?.docIds)
         ? g.docIds.filter((id): id is string => typeof id === 'string' && validIds.has(id))
         : [];
-      if (ids.length >= 2 || (ids.length === 1 && existingSet.has(cat))) {
+      if (cat.toLowerCase() === 'formulaires' && ids.length < 2) continue;
+      if (ids.length >= 2 || (ids.length === 1 && existingSet.has(cat) && cat.toLowerCase() !== 'formulaires')) {
         assignments.push({ category: cat, docIds: ids });
       }
     }
@@ -663,6 +679,7 @@ export async function postAiChatStream(
     isGalleryMode
       ? 'Tu es l’assistant IA de FolioScan sur TOUTE la galerie. Réponds en français clair et concis.'
       : 'Tu es l’assistant IA intégré de FolioScan. Réponds en français clair et précis d’après le document.',
+    'Quand tu cites un document précis de la galerie, écris son titre exact suivi de [[doc:ID_EXACT]] pour afficher un lien cliquable.',
     documentContext ? `\nDocument actif:\n${documentContext.slice(0, 14000)}` : '',
     galleryContext ? `\nGalerie:\n${galleryContext.slice(0, 9000)}` : '',
     qualityContext ? `\nQualité:\n${qualityContext.slice(0, 5000)}` : '',

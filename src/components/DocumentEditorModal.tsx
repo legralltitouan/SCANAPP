@@ -85,8 +85,10 @@ import {
   type FlaggedPageSummary,
 } from '../utils/documentQuality';
 import { buildQualityContext, buildRichGalleryContext } from '../utils/galleryChatHelpers';
+import { extractMentionedDocuments } from '../utils/chatDocLinks';
 import { type GalleryDocSummary, useDocumentTasks } from '../context/DocumentTasksContext';
 import { ChatCameraRetakeCard, type RetakeReplacementPayload } from './ChatCameraRetakeCard';
+import { ChatDocumentCard } from './ChatDocumentCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import { AuthDiagnosticCard } from './WorkspaceGate';
 import { ExportDocIcon, GmailIcon, GeminiSparkle, GoogleDriveIcon } from './BrandIcons';
@@ -243,7 +245,24 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   const chatLoading = chatState.loading;
   const [chatInput, setChatInput] = useState('');
   const [undoneActionIds, setUndoneActionIds] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  const hasActiveRestoreTimer = React.useMemo(
+    () =>
+      chatMessages.some((m) =>
+        m.actions?.some(
+          (a) => a.undoExpiresAt && !undoneActionIds[a.id] && a.undoExpiresAt > nowMs
+        )
+      ),
+    [chatMessages, undoneActionIds, nowMs]
+  );
+
+  useEffect(() => {
+    if (!hasActiveRestoreTimer) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveRestoreTimer]);
 
   // Refs keeping latest state available inside async sequential chat tool actions
   const docRef = useRef<ScannedDocument>(doc);
@@ -262,6 +281,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   // Export & Workspace state
   const [exporting, setExporting] = useState<string | null>(null);
   const [gmailDraftUrl, setGmailDraftUrl] = useState<string | null>(null);
+  const [gmailWebDraftUrl, setGmailWebDraftUrl] = useState<string | null>(null);
   const [showDrivePicker, setShowDrivePicker] = useState(false);
   const [driveSavedLink, setDriveSavedLink] = useState<{ url: string; folder: string } | null>(null);
   const [confirmAction, setConfirmAction] = useState<null | { kind: 'delete' }>(null);
@@ -318,6 +338,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
 
   useEffect(() => {
     setGmailDraftUrl(null);
+    setGmailWebDraftUrl(null);
     setDriveSavedLink(null);
     setShowDrivePicker(false);
     setOcrRetryError(null);
@@ -332,6 +353,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
   // Clear previously generated draft/drive links when switching Original <-> Translated so users never open a stale language draft
   useEffect(() => {
     setGmailDraftUrl(null);
+    setGmailWebDraftUrl(null);
     setDriveSavedLink(null);
   }, [isShowingTranslated]);
 
@@ -1270,7 +1292,9 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
           if (onReplaceDocs) {
             const snapshotList = [...allDocsRef.current];
             onReplaceDocs((prev) => prev.filter((d) => d.id !== cur.id));
-            onToast(`« ${cur.title} » supprimé.`);
+            const expiresAt = Date.now() + 60_000;
+            setNowMs(Date.now());
+            onToast(`« ${cur.title} » supprimé (restauration possible 1 min).`);
             onClose();
             return {
               id: makeActionId(),
@@ -1279,6 +1303,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               detail: cur.title,
               status: 'done',
               undoDocsSnapshot: snapshotList,
+              undoExpiresAt: expiresAt,
             };
           }
           setConfirmAction({ kind: 'delete' });
@@ -1312,27 +1337,47 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       }
 
       case 'delete_document': {
-        const requestedId = typeof args.docId === 'string' ? args.docId.trim() : '';
-        const target = requestedId
-          ? allDocsRef.current.find((d) => d.id === requestedId)
-          : cur;
-        if (!target) {
+        const rawIds = [
+          ...(Array.isArray(args.docIds) ? args.docIds.map((x) => String(x || '').trim()) : []),
+          typeof args.docId === 'string' ? args.docId.trim() : '',
+        ].filter(Boolean);
+        const targetIdSet = new Set(rawIds.length > 0 ? rawIds : [cur.id]);
+        const matches = allDocsRef.current.filter((d) => targetIdSet.has(d.id));
+        if (matches.length === 0) {
           return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
         }
-        if (target.id !== cur.id && onReplaceDocs) {
+        const includesCurrent = matches.some((m) => m.id === cur.id);
+        const expiresAt = Date.now() + 60_000;
+        setNowMs(Date.now());
+        if (onReplaceDocs && (!includesCurrent || matches.length > 1)) {
           const snapshotList = [...allDocsRef.current];
-          onReplaceDocs((prev) => prev.filter((d) => d.id !== target.id));
-          onToast(`« ${target.title} » supprimé.`);
+          const removedSet = new Set(matches.map((m) => m.id));
+          onReplaceDocs((prev) => prev.filter((d) => !removedSet.has(d.id)));
+          if (includesCurrent) {
+            onClose();
+          }
+          onToast(
+            matches.length > 1
+              ? `${matches.length} documents supprimés (restauration possible 1 min).`
+              : `« ${matches[0].title} » supprimé (restauration possible 1 min).`
+          );
           return {
             id: makeActionId(),
             name,
-            label: 'Document supprimé de la galerie',
-            detail: target.title,
+            label:
+              matches.length > 1
+                ? `${matches.length} documents supprimés`
+                : 'Document supprimé de la galerie',
+            detail:
+              matches.length > 1
+                ? matches.map((m) => m.title).join(', ')
+                : matches[0].title,
             status: 'done',
             undoDocsSnapshot: snapshotList,
+            undoExpiresAt: expiresAt,
           };
         }
-        onToast(`« ${cur.title} » supprimé.`);
+        onToast(`« ${cur.title} » supprimé (restauration possible 1 min).`);
         onDelete(cur.id);
         return {
           id: makeActionId(),
@@ -1814,7 +1859,13 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
           const snapshotList = [...allDocsRef.current];
           const match = snapshotList.find((d) => d.id === targetId);
           if (!match) return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
-          onReplaceDocs((prev) => prev.map((d) => (d.id === targetId ? { ...d, starred } : d)));
+          onReplaceDocs((prev) =>
+            prev.map((d) =>
+              d.id === targetId
+                ? { ...d, starred, updatedAt: new Date().toISOString() }
+                : d
+            )
+          );
           return {
             id: makeActionId(),
             name,
@@ -1876,10 +1927,18 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
 
   const handleUndoChatAction = (action: ExecutedChatAction) => {
     if (undoneActionIds[action.id]) return;
+    if (action.undoExpiresAt && Date.now() > action.undoExpiresAt) {
+      onToast('Délai de restauration de 60 secondes expiré.', 'error');
+      return;
+    }
     if (action.undoDocsSnapshot && onReplaceDocs) {
       onReplaceDocs(() => action.undoDocsSnapshot!);
       setUndoneActionIds((prev) => ({ ...prev, [action.id]: true }));
-      onToast('Action sur la galerie annulée.');
+      onToast(
+        action.name === 'delete_document' || action.name === 'delete_pages'
+          ? 'Document restauré.'
+          : 'Action sur la galerie annulée.'
+      );
       return;
     }
     if (!action.undoSnapshot) return;
@@ -2125,6 +2184,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     setShowDrivePicker(false);
     setExporting('gmail-draft');
     setGmailDraftUrl(null);
+    setGmailWebDraftUrl(null);
     try {
       // Generate crisp lightweight 1650px PDF so Gmail draft uploads fast & cleanly under attachment limits
       const pdf = await generateDocumentPdf(currentDoc, showTranslatedRef.current, 1650);
@@ -2159,16 +2219,12 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
           ? `https://mail.google.com/mail/u/0/#inbox?compose=${encodeURIComponent(composeId)}`
           : 'https://mail.google.com/mail/u/0/#drafts';
 
+      setGmailWebDraftUrl(webDraftUrl);
+
       if (isMobileDevice) {
         const nativeUrl = buildGmailMobileAppUrl(mobilePlatform, webDraftUrl);
         setGmailDraftUrl(nativeUrl);
-        // Trigger native Gmail app via same-window navigation so mobile never opens an in-app web inbox
-        try {
-          window.location.href = nativeUrl;
-        } catch {
-          // User can still tap the confirmation button below
-        }
-        onToast('Brouillon PDF créé dans Gmail → Brouillons.');
+        onToast('Brouillon prêt dans Gmail (Brouillons).');
         return true;
       }
 
@@ -2344,6 +2400,30 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
         )}
 
         <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              const nextStarred = !doc.starred;
+              applyDocUpdate({
+                ...docRef.current,
+                starred: nextStarred,
+                updatedAt: new Date().toISOString(),
+              });
+              onToast(nextStarred ? 'Ajouté aux favoris.' : 'Retiré des favoris.');
+            }}
+            aria-label={doc.starred ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+            aria-pressed={Boolean(doc.starred)}
+            title={doc.starred ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+            data-testid="editor-star-button"
+            className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full transition cursor-pointer shrink-0 ${
+              doc.starred
+                ? 'text-[#D94126] bg-[#FEF2F0] dark:bg-[#2F1D19]'
+                : 'text-[#78716C] dark:text-[#A1A1AA] hover:text-[#D94126] hover:bg-[#EFEDE8] dark:hover:bg-[#242429]'
+            }`}
+          >
+            <Star className={`w-[18px] h-[18px] ${doc.starred ? 'fill-current' : ''}`} />
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -3136,193 +3216,234 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                         )}
 
                         {/* Follow-up conversation thread with live streaming, action cards, retake camera & undo */}
-                        {chatMessages.map((m, idx) => (
-                          <motion.div
-                            key={m.id}
-                            initial={{ opacity: 0, y: 8, scale: 0.985 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-                            className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed space-y-2 ${
-                              m.role === 'user'
-                                ? 'bg-[#141413] text-white dark:bg-[#F5F4F0] dark:text-[#141413] ml-8'
-                                : m.error
-                                ? 'bg-[#FEF2F2] dark:bg-[#2B1718] text-[#B91C1C] dark:text-[#FCA5A5] mr-4'
-                                : m.stopped && !m.content.trim() && !m.actions?.length
-                                ? 'bg-[#F5F4F0] dark:bg-[#232329] text-[#78716C] dark:text-[#A1A1AA] mr-4 italic text-xs'
-                                : 'bg-[#F5F4F0] dark:bg-[#232329] text-[#141413] dark:text-[#F5F4F0] mr-4'
-                            }`}
-                          >
-                            {m.error ? (
-                              <>
-                                <p>{m.error}</p>
-                                {!chatLoading && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRetryQuestion(idx)}
-                                    className="text-xs font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
-                                  >
-                                    Réessayer
-                                  </button>
-                                )}
-                              </>
-                            ) : m.streaming && !m.content && !m.actions?.length ? (
-                              <span className="inline-flex items-center gap-2 text-xs text-[#78716C] dark:text-[#A1A1AA]">
-                                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94126]" />
-                                <span>Analyse en cours…</span>
-                              </span>
-                            ) : m.content ? (
-                              <>
-                                <p className="whitespace-pre-wrap">
-                                  {m.role === 'assistant'
-                                    ? m.content.split(/(\*\*[^*\n]+\*\*)/g).map((part, pIdx) =>
-                                        part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
-                                          <strong key={pIdx} className="font-semibold">
-                                            {part.slice(2, -2)}
-                                          </strong>
-                                        ) : (
-                                          <React.Fragment key={pIdx}>{part}</React.Fragment>
-                                        )
-                                      )
-                                    : m.content}
-                                  {m.streaming && (
-                                    <span
-                                      aria-hidden="true"
-                                      className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-[#D94126] animate-pulse rounded-[1px]"
-                                    />
-                                  )}
-                                </p>
-                                {m.stopped && m.content !== 'Requête interrompue.' && (
-                                  <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA] italic">
-                                    Réponse interrompue
-                                  </p>
-                                )}
-                              </>
-                            ) : null}
+                        {chatMessages.map((m, idx) => {
+                          const actionOpenDocIds = (m.actions || [])
+                            .map((a) => a.openDocId)
+                            .filter((id): id is string => Boolean(id));
+                          const { displayContent, mentionedDocs } =
+                            m.role === 'assistant' && m.content
+                              ? extractMentionedDocuments(m.content, allDocsRef.current, {
+                                  excludeDocIds: [doc.id, ...actionOpenDocIds],
+                                })
+                              : { displayContent: m.content, mentionedDocs: [] };
 
-                            {m.actions && m.actions.length > 0 && (
-                              <div className="space-y-1.5">
-                                {m.actions.map((act) => {
-                                  if (act.retakeRequest) {
-                                    return (
-                                      <ChatCameraRetakeCard
-                                        key={act.id}
-                                        request={act.retakeRequest}
-                                        existingCategories={existingCategories}
-                                        galleryContext={galleryContext}
-                                        onApplyReplacement={(targetDocId, targetPageIdx, payload) =>
-                                          handleApplyChatRetakeReplacement(
-                                            targetDocId,
-                                            targetPageIdx,
-                                            payload,
-                                            act.id
-                                          )
-                                        }
-                                      />
-                                    );
-                                  }
-
-                                  const isUndone = Boolean(undoneActionIds[act.id]);
-                                  const ActionIcon =
-                                    act.status === 'error' || act.status === 'warning'
-                                      ? AlertTriangle
-                                      : act.name === 'translate_document' ||
-                                        act.name === 'translate_all_pages' ||
-                                        act.name === 'toggle_translation_view'
-                                      ? Languages
-                                      : act.name === 'export_pdf'
-                                      ? FileDown
-                                      : act.name === 'export_image'
-                                      ? ImageIcon
-                                      : act.name === 'open_gmail_draft'
-                                      ? Mail
-                                      : act.name === 'save_to_drive'
-                                      ? FolderUp
-                                      : act.name === 'add_tag' ||
-                                        act.name === 'remove_tag' ||
-                                        act.name === 'change_category' ||
-                                        act.name === 'batch_categorize'
-                                      ? Tag
-                                      : act.name === 'sort_gallery' ||
-                                        act.name === 'move_document_position' ||
-                                        act.name === 'reorder_pages'
-                                      ? ArrowUpDown
-                                      : act.name === 'delete_pages' || act.name === 'delete_document'
-                                      ? Trash2
-                                      : act.name === 'toggle_star'
-                                      ? Star
-                                      : act.name === 'apply_filter' ||
-                                        act.name === 'rotate_page' ||
-                                        act.name === 'retouch_page'
-                                      ? Wand2
-                                      : CheckCircle2;
-                                  return (
-                                    <motion.div
-                                      key={act.id}
-                                      initial={{ opacity: 0, y: 6, scale: 0.96 }}
-                                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                                      transition={{ type: 'spring', stiffness: 420, damping: 28 }}
-                                      className={`flex items-center justify-between gap-2.5 rounded-xl px-3 py-2 border text-xs ${
-                                        act.status === 'error'
-                                          ? 'bg-[#FEF2F2] dark:bg-[#2B1718] border-[#FECACA] dark:border-[#5C2020] text-[#991B1B] dark:text-[#FCA5A5]'
-                                          : act.status === 'warning'
-                                          ? 'bg-[#FFFBEB] dark:bg-[#2A2112] border-[#FDE68A] dark:border-[#5C4418] text-[#92400E] dark:text-[#FCD34D]'
-                                          : isUndone
-                                          ? 'bg-white/60 dark:bg-[#1A1A20] border-[#E5E2DB] dark:border-[#2F2F38] text-[#78716C] line-through'
-                                          : 'bg-white dark:bg-[#19191E] border-[#10B981]/35 text-[#141413] dark:text-[#F5F4F0]'
-                                      }`}
+                          return (
+                            <motion.div
+                              key={m.id}
+                              initial={{ opacity: 0, y: 8, scale: 0.985 }}
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                              className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed space-y-2 ${
+                                m.role === 'user'
+                                  ? 'bg-[#141413] text-white dark:bg-[#F5F4F0] dark:text-[#141413] ml-8'
+                                  : m.error
+                                  ? 'bg-[#FEF2F2] dark:bg-[#2B1718] text-[#B91C1C] dark:text-[#FCA5A5] mr-4'
+                                  : m.stopped && !m.content.trim() && !m.actions?.length
+                                  ? 'bg-[#F5F4F0] dark:bg-[#232329] text-[#78716C] dark:text-[#A1A1AA] mr-4 italic text-xs'
+                                  : 'bg-[#F5F4F0] dark:bg-[#232329] text-[#141413] dark:text-[#F5F4F0] mr-4'
+                              }`}
+                            >
+                              {m.error ? (
+                                <>
+                                  <p>{m.error}</p>
+                                  {!chatLoading && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRetryQuestion(idx)}
+                                      className="text-xs font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
                                     >
-                                      <div className="flex items-center gap-2 min-w-0">
-                                        <ActionIcon
-                                          className={`w-3.5 h-3.5 shrink-0 ${
-                                            act.status === 'error'
-                                              ? 'text-[#DC2626]'
-                                              : act.status === 'warning'
-                                              ? 'text-[#D97706]'
-                                              : isUndone
-                                              ? 'text-[#78716C]'
-                                              : 'text-[#10B981]'
-                                          }`}
+                                      Réessayer
+                                    </button>
+                                  )}
+                                </>
+                              ) : m.streaming && !m.content && !m.actions?.length ? (
+                                <span className="inline-flex items-center gap-2 text-xs text-[#78716C] dark:text-[#A1A1AA]">
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94126]" />
+                                  <span>Analyse en cours…</span>
+                                </span>
+                              ) : displayContent ? (
+                                <>
+                                  <p className="whitespace-pre-wrap">
+                                    {m.role === 'assistant'
+                                      ? displayContent.split(/(\*\*[^*\n]+\*\*)/g).map((part, pIdx) =>
+                                          part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+                                            <strong key={pIdx} className="font-semibold">
+                                              {part.slice(2, -2)}
+                                            </strong>
+                                          ) : (
+                                            <React.Fragment key={pIdx}>{part}</React.Fragment>
+                                          )
+                                        )
+                                      : displayContent}
+                                    {m.streaming && (
+                                      <span
+                                        aria-hidden="true"
+                                        className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-[#D94126] animate-pulse rounded-[1px]"
+                                      />
+                                    )}
+                                  </p>
+                                  {m.stopped && m.content !== 'Requête interrompue.' && (
+                                    <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA] italic">
+                                      Réponse interrompue
+                                    </p>
+                                  )}
+                                </>
+                              ) : null}
+
+                              {mentionedDocs.length > 0 && onOpenDocument && (
+                                <div className="space-y-1.5">
+                                  {mentionedDocs.map((docItem) => (
+                                    <ChatDocumentCard
+                                      key={docItem.id}
+                                      doc={docItem}
+                                      onOpen={(id) => onOpenDocument(id)}
+                                    />
+                                  ))}
+                                </div>
+                              )}
+
+                              {m.actions && m.actions.length > 0 && (
+                                <div className="space-y-1.5">
+                                  {m.actions.map((act) => {
+                                    if (act.retakeRequest) {
+                                      return (
+                                        <ChatCameraRetakeCard
+                                          key={act.id}
+                                          request={act.retakeRequest}
+                                          existingCategories={existingCategories}
+                                          galleryContext={galleryContext}
+                                          onApplyReplacement={(targetDocId, targetPageIdx, payload) =>
+                                            handleApplyChatRetakeReplacement(
+                                              targetDocId,
+                                              targetPageIdx,
+                                              payload,
+                                              act.id
+                                            )
+                                          }
                                         />
-                                        <div className="min-w-0">
-                                          <p className="font-semibold truncate">{act.label}</p>
-                                          {act.detail && (
-                                            <p className="text-[11px] opacity-75 truncate">{act.detail}</p>
-                                          )}
+                                      );
+                                    }
+
+                                    const isUndone = Boolean(undoneActionIds[act.id]);
+                                    const undoRemainingSecs = act.undoExpiresAt
+                                      ? Math.max(0, Math.ceil((act.undoExpiresAt - nowMs) / 1000))
+                                      : null;
+                                    const isUndoExpired =
+                                      undoRemainingSecs !== null && undoRemainingSecs <= 0;
+                                    const ActionIcon =
+                                      act.status === 'error' || act.status === 'warning'
+                                        ? AlertTriangle
+                                        : act.name === 'translate_document' ||
+                                          act.name === 'translate_all_pages' ||
+                                          act.name === 'toggle_translation_view'
+                                        ? Languages
+                                        : act.name === 'export_pdf'
+                                        ? FileDown
+                                        : act.name === 'export_image'
+                                        ? ImageIcon
+                                        : act.name === 'open_gmail_draft'
+                                        ? Mail
+                                        : act.name === 'save_to_drive'
+                                        ? FolderUp
+                                        : act.name === 'add_tag' ||
+                                          act.name === 'remove_tag' ||
+                                          act.name === 'change_category' ||
+                                          act.name === 'batch_categorize'
+                                        ? Tag
+                                        : act.name === 'sort_gallery' ||
+                                          act.name === 'move_document_position' ||
+                                          act.name === 'reorder_pages'
+                                        ? ArrowUpDown
+                                        : act.name === 'delete_pages' || act.name === 'delete_document'
+                                        ? Trash2
+                                        : act.name === 'toggle_star'
+                                        ? Star
+                                        : act.name === 'apply_filter' ||
+                                          act.name === 'rotate_page' ||
+                                          act.name === 'retouch_page'
+                                        ? Wand2
+                                        : CheckCircle2;
+                                    return (
+                                      <motion.div
+                                        key={act.id}
+                                        initial={{ opacity: 0, y: 6, scale: 0.96 }}
+                                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                                        transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                                        className={`flex items-center justify-between gap-2.5 rounded-xl px-3 py-2 border text-xs ${
+                                          act.status === 'error'
+                                            ? 'bg-[#FEF2F2] dark:bg-[#2B1718] border-[#FECACA] dark:border-[#5C2020] text-[#991B1B] dark:text-[#FCA5A5]'
+                                            : act.status === 'warning'
+                                            ? 'bg-[#FFFBEB] dark:bg-[#2A2112] border-[#FDE68A] dark:border-[#5C4418] text-[#92400E] dark:text-[#FCD34D]'
+                                            : isUndone
+                                            ? 'bg-white/60 dark:bg-[#1A1A20] border-[#E5E2DB] dark:border-[#2F2F38] text-[#78716C] line-through'
+                                            : 'bg-white dark:bg-[#19191E] border-[#10B981]/35 text-[#141413] dark:text-[#F5F4F0]'
+                                        }`}
+                                      >
+                                        <div className="flex items-center gap-2 min-w-0">
+                                          <ActionIcon
+                                            className={`w-3.5 h-3.5 shrink-0 ${
+                                              act.status === 'error'
+                                                ? 'text-[#DC2626]'
+                                                : act.status === 'warning'
+                                                ? 'text-[#D97706]'
+                                                : isUndone
+                                                ? 'text-[#78716C]'
+                                                : 'text-[#10B981]'
+                                            }`}
+                                          />
+                                          <div className="min-w-0">
+                                            <p className="font-semibold truncate">{act.label}</p>
+                                            {act.detail && (
+                                              <p className="text-[11px] opacity-75 truncate">{act.detail}</p>
+                                            )}
+                                          </div>
                                         </div>
-                                      </div>
-                                      {act.openDocId && onOpenDocument && (
-                                        <button
-                                          type="button"
-                                          onClick={() => onOpenDocument(act.openDocId!)}
-                                          className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-[#D94126] text-white shrink-0 cursor-pointer"
-                                        >
-                                          <span>Ouvrir</span>
-                                          <ExternalLink className="w-3 h-3" />
-                                        </button>
-                                      )}
-                                      {(act.undoSnapshot || (act.undoDocsSnapshot && onReplaceDocs)) &&
-                                        !isUndone && (
+                                        {act.openDocId && onOpenDocument && (
                                           <button
                                             type="button"
-                                            onClick={() => handleUndoChatAction(act)}
+                                            onClick={() => onOpenDocument(act.openDocId!)}
                                             className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-[#78716C] hover:text-[#141413] dark:hover:text-white hover:bg-[#EFEDE8] dark:hover:bg-[#2A2A32] shrink-0 transition cursor-pointer"
                                           >
-                                            <Undo2 className="w-3 h-3" />
-                                            <span>Annuler</span>
+                                            <span>Ouvrir</span>
+                                            <ExternalLink className="w-3 h-3" />
                                           </button>
                                         )}
-                                      {isUndone && (
-                                        <span className="text-[10px] font-medium shrink-0 no-underline">
-                                          Annulé
-                                        </span>
-                                      )}
-                                    </motion.div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </motion.div>
-                        ))}
+                                        {(act.undoSnapshot || (act.undoDocsSnapshot && onReplaceDocs)) &&
+                                          !isUndone &&
+                                          !isUndoExpired && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleUndoChatAction(act)}
+                                              className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-[#78716C] hover:text-[#141413] dark:hover:text-white hover:bg-[#EFEDE8] dark:hover:bg-[#2A2A32] shrink-0 transition cursor-pointer"
+                                            >
+                                              <Undo2 className="w-3 h-3" />
+                                              <span>
+                                                {undoRemainingSecs !== null
+                                                  ? `Restaurer (${undoRemainingSecs}s)`
+                                                  : 'Annuler'}
+                                              </span>
+                                            </button>
+                                          )}
+                                        {isUndone && (
+                                          <span className="text-[10px] font-medium shrink-0 no-underline">
+                                            {act.name === 'delete_document' || act.name === 'delete_pages'
+                                              ? 'Restauré'
+                                              : 'Annulé'}
+                                          </span>
+                                        )}
+                                        {!isUndone && isUndoExpired && (
+                                          <span className="text-[10px] font-medium text-[#A8A29E] shrink-0">
+                                            Expiré
+                                          </span>
+                                        )}
+                                      </motion.div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </motion.div>
+                          );
+                        })}
                         <div ref={chatEndRef} />
                       </div>
 
@@ -3432,7 +3553,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                           <AuthDiagnosticCard error={authError} isDomainError={authIsDomainError} />
                         )}
 
-                        {/* Mobile-only 1-tap OS share sheet with real PDF attached (no Google login needed) */}
+                        {/* Mobile-only 1-tap OS share sheet -> opens Gmail/Mail compose immediately with PDF attached */}
                         {isMobileDevice && canNativeSharePdf && (
                           <button
                             type="button"
@@ -3447,10 +3568,10 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                               </span>
                               <span className="min-w-0">
                                 <span className="block text-sm font-semibold text-[#141413] dark:text-[#F5F4F0] truncate">
-                                  Partager le PDF
+                                  Envoyer via Gmail / Mail
                                 </span>
                                 <span className="block text-[11px] text-[#78716C] dark:text-[#A1A1AA] truncate">
-                                  Gmail, Mail, WhatsApp… (PDF joint)
+                                  Ouvre directement l’app avec le PDF joint
                                 </span>
                               </span>
                             </span>
@@ -3462,45 +3583,58 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                           </button>
                         )}
 
-                        {/* Single Gmail slot: replaces itself cleanly after draft creation instead of stacking a duplicate button */}
+                        {/* Single Gmail draft slot: opens native app (fixed Android intent) or exact web draft */}
                         {gmailDraftUrl ? (
-                          <div className="flex items-center gap-2">
-                            <a
-                              href={gmailDraftUrl}
-                              target={isMobileDevice ? undefined : '_blank'}
-                              rel={isMobileDevice ? undefined : 'noopener noreferrer'}
-                              data-testid="open-gmail-draft-link"
-                              className="flex-1 min-h-[54px] px-4 py-2.5 rounded-2xl bg-[#FDF1EE] dark:bg-[#2A1916] border border-[#D94126]/30 hover:border-[#D94126] text-[#B9321A] dark:text-[#FF8A65] flex items-center justify-between gap-3 transition"
-                            >
-                              <span className="flex items-center gap-3 min-w-0 text-left">
-                                <GmailIcon className="w-5 h-5 shrink-0" />
-                                <span className="min-w-0">
-                                  <span className="block text-sm font-semibold truncate">
-                                    {isMobileDevice
-                                      ? 'Ouvrir l’app Gmail (Brouillons)'
-                                      : 'Ouvrir le brouillon Gmail'}
-                                  </span>
-                                  <span className="block text-[11px] opacity-80 truncate">
-                                    PDF et objet prêts dans votre compte
+                          <div className="space-y-1.5">
+                            <div className="flex items-center gap-2">
+                              <a
+                                href={gmailDraftUrl}
+                                target={isMobileDevice ? undefined : '_blank'}
+                                rel={isMobileDevice ? undefined : 'noopener noreferrer'}
+                                data-testid="open-gmail-draft-link"
+                                className="flex-1 min-h-[54px] px-4 py-2.5 rounded-2xl bg-[#FDF1EE] dark:bg-[#2A1916] border border-[#D94126]/30 hover:border-[#D94126] text-[#B9321A] dark:text-[#FF8A65] flex items-center justify-between gap-3 transition"
+                              >
+                                <span className="flex items-center gap-3 min-w-0 text-left">
+                                  <GmailIcon className="w-5 h-5 shrink-0" />
+                                  <span className="min-w-0">
+                                    <span className="block text-sm font-semibold truncate">
+                                      {isMobileDevice
+                                        ? 'Ouvrir l’app Gmail (Brouillons)'
+                                        : 'Ouvrir le brouillon Gmail'}
+                                    </span>
+                                    <span className="block text-[11px] opacity-80 truncate">
+                                      PDF et objet prêts dans votre compte
+                                    </span>
                                   </span>
                                 </span>
-                              </span>
-                              <ExternalLink className="w-4 h-4 shrink-0" />
-                            </a>
-                            <button
-                              type="button"
-                              disabled={Boolean(exporting) || isSigningIn}
-                              onClick={() => void handleOpenInGmailDirect()}
-                              aria-label="Recréer le brouillon Gmail"
-                              title="Recréer le brouillon"
-                              className="min-h-[54px] w-[48px] rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126] text-[#78716C] hover:text-[#D94126] flex items-center justify-center shrink-0 transition cursor-pointer disabled:opacity-50"
-                            >
-                              {exporting === 'gmail-draft' ? (
-                                <Loader2 className="w-4 h-4 animate-spin" />
-                              ) : (
-                                <RotateCw className="w-4 h-4" />
-                              )}
-                            </button>
+                                <ExternalLink className="w-4 h-4 shrink-0" />
+                              </a>
+                              <button
+                                type="button"
+                                disabled={Boolean(exporting) || isSigningIn}
+                                onClick={() => void handleOpenInGmailDirect()}
+                                aria-label="Recréer le brouillon Gmail"
+                                title="Recréer le brouillon"
+                                className="min-h-[54px] w-[48px] rounded-2xl border border-[#E5E2DB] dark:border-[#2C2C32] hover:border-[#D94126] text-[#78716C] hover:text-[#D94126] flex items-center justify-center shrink-0 transition cursor-pointer disabled:opacity-50"
+                              >
+                                {exporting === 'gmail-draft' ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                ) : (
+                                  <RotateCw className="w-4 h-4" />
+                                )}
+                              </button>
+                            </div>
+                            {isMobileDevice && gmailWebDraftUrl && (
+                              <a
+                                href={gmailWebDraftUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-[#78716C] hover:text-[#D94126] transition"
+                              >
+                                <span>Ouvrir le brouillon exact sur Gmail web</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
                           </div>
                         ) : (
                           <button

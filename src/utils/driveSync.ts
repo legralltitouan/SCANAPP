@@ -9,9 +9,11 @@ import {
 export const FOLIOSCAN_DRIVE_FOLDER_NAME = 'FolioScan';
 export const FOLIOSCAN_SYNC_FILENAME = 'folioscan-sync.json';
 const LOCAL_HAS_USER_EDITS_KEY = 'folioscan_user_modified_v1';
+const LOCAL_DELETED_TOMBSTONES_KEY = 'folioscan_deleted_docs_v1';
 const LAST_SYNCED_UID_KEY = 'folioscan_last_uid_v1';
 const PENDING_SYNC_UID_PREFIX = 'folioscan_pending_sync_v1_';
 const DEFAULT_MAX_SYNC_BYTES = 18_000_000;
+const TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const STARTER_DOC_IDS = new Set([
   'doc-invoice-luna',
@@ -25,12 +27,98 @@ function isJsonResponse(res: Response): boolean {
   return ct.includes('application/json');
 }
 
+export interface DeletedDocTombstone {
+  id: string;
+  deletedAt: string;
+}
+
 export interface CloudSyncPayload {
   version: 1;
   updatedAt: string;
   theme: 'light' | 'dark';
   documents: ScannedDocument[];
+  deletedDocIds?: DeletedDocTombstone[];
   aiConfig: SyncedAiPreferences;
+}
+
+export function normalizeDeletedTombstones(
+  list: readonly DeletedDocTombstone[] | undefined,
+  nowMs = Date.now()
+): DeletedDocTombstone[] {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const byId = new Map<string, DeletedDocTombstone>();
+  for (const item of list) {
+    if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+    if (STARTER_DOC_IDS.has(item.id)) continue;
+    const ts = Date.parse(item.deletedAt || '');
+    if (!Number.isFinite(ts)) continue;
+    if (nowMs - ts > TOMBSTONE_RETENTION_MS) continue;
+    const existing = byId.get(item.id);
+    if (!existing || ts > (Date.parse(existing.deletedAt) || 0)) {
+      byId.set(item.id, { id: item.id, deletedAt: new Date(ts).toISOString() });
+    }
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => (Date.parse(b.deletedAt) || 0) - (Date.parse(a.deletedAt) || 0)
+  );
+}
+
+export function mergeDeletedTombstones(
+  a: readonly DeletedDocTombstone[] | undefined,
+  b: readonly DeletedDocTombstone[] | undefined,
+  nowMs = Date.now()
+): DeletedDocTombstone[] {
+  return normalizeDeletedTombstones([...(a ?? []), ...(b ?? [])], nowMs);
+}
+
+export function loadLocalDeletedTombstones(): DeletedDocTombstone[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_DELETED_TOMBSTONES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? normalizeDeletedTombstones(parsed) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalDeletedTombstones(list: readonly DeletedDocTombstone[]): void {
+  try {
+    const normalized = normalizeDeletedTombstones(list);
+    if (normalized.length === 0) {
+      localStorage.removeItem(LOCAL_DELETED_TOMBSTONES_KEY);
+    } else {
+      localStorage.setItem(LOCAL_DELETED_TOMBSTONES_KEY, JSON.stringify(normalized));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function recordLocalDeletedTombstone(docId: string, deletedAt = new Date().toISOString()): DeletedDocTombstone[] {
+  const next = mergeDeletedTombstones(loadLocalDeletedTombstones(), [{ id: docId, deletedAt }]);
+  saveLocalDeletedTombstones(next);
+  return next;
+}
+
+export function removeLocalDeletedTombstone(docIds: string | readonly string[]): DeletedDocTombstone[] {
+  const idsToRemove = new Set(
+    (Array.isArray(docIds) ? docIds : [docIds])
+      .map((id) => (typeof id === 'string' ? id.trim() : ''))
+      .filter(Boolean)
+  );
+  if (idsToRemove.size === 0) return loadLocalDeletedTombstones();
+  const next = loadLocalDeletedTombstones().filter((t) => !idsToRemove.has(t.id));
+  saveLocalDeletedTombstones(next);
+  return next;
+}
+
+export function clearLocalDeletedTombstones(): void {
+  try {
+    localStorage.removeItem(LOCAL_DELETED_TOMBSTONES_KEY);
+  } catch {
+    // Ignore
+  }
 }
 
 export function markLocalLibraryTouched(): void {
@@ -113,6 +201,30 @@ export function compactDocumentsForSync(docs: readonly ScannedDocument[]): Scann
   }));
 }
 
+export function computeDocsSyncSignature(docs: readonly ScannedDocument[]): string {
+  return docs
+    .map((d) => {
+      const pageSig = (d.pages || [])
+        .map(
+          (p) =>
+            `${p.id}:${p.look}:${p.rotation}:${p.translatedDataUrl ? 1 : 0}:${p.ocrBlocks?.length || 0}`
+        )
+        .join(',');
+      return [
+        d.id,
+        d.updatedAt || d.createdAt || '',
+        d.starred ? '1' : '0',
+        d.title || '',
+        d.category || 'Autre',
+        (d.tags || []).join(';'),
+        (d.ocrText || '').length,
+        pageSig,
+      ].join(':');
+    })
+    .sort()
+    .join('|');
+}
+
 export function fitPayloadWithinSyncLimit(
   payload: CloudSyncPayload,
   maxBytes = DEFAULT_MAX_SYNC_BYTES
@@ -120,7 +232,7 @@ export function fitPayloadWithinSyncLimit(
   const serialized = JSON.stringify(payload);
   if (serialized.length <= maxBytes) return payload;
 
-  // Strip redundant raw camera originals ONLY on pages that already have a rendered flatbed scan
+  // Step 1: Strip redundant raw camera originals ONLY on pages that already have a rendered flatbed scan
   const slimDocs: ScannedDocument[] = payload.documents.map((doc) => ({
     ...doc,
     originalBase64: undefined,
@@ -131,9 +243,24 @@ export function fitPayloadWithinSyncLimit(
     ),
   }));
 
-  return {
+  const step1Payload: CloudSyncPayload = {
     ...payload,
     documents: slimDocs,
+  };
+  if (JSON.stringify(step1Payload).length <= maxBytes) return step1Payload;
+
+  // Step 2: Strip heavy cached translatedDataUrl images if cumulative gallery still exceeds limit
+  // (translatedBlocks are preserved so translations can still be re-rendered locally)
+  const slimDocsNoTranslatedImg: ScannedDocument[] = slimDocs.map((doc) => ({
+    ...doc,
+    pages: doc.pages.map((page) => ({
+      ...page,
+      translatedDataUrl: undefined,
+    })),
+  }));
+  return {
+    ...step1Payload,
+    documents: slimDocsNoTranslatedImg,
   };
 }
 
@@ -160,31 +287,49 @@ export function prepareLocalDocsForAccount(
   return compactDocumentsForSync(excludeStarterSampleDocs(localDocs));
 }
 
+function isDeletedByTombstone(
+  doc: ScannedDocument,
+  tombstoneMap: ReadonlyMap<string, number>
+): boolean {
+  const delTs = tombstoneMap.get(doc.id);
+  if (delTs === undefined) return false;
+  const docTs = Date.parse(doc.updatedAt || doc.createdAt || '') || 0;
+  return delTs >= docTs;
+}
+
 export function mergeDocumentsForAccount(
   localDocs: readonly ScannedDocument[],
   cloudDocs: readonly ScannedDocument[],
-  localEditedByUser: boolean
+  localEditedByUser: boolean,
+  tombstones?: readonly DeletedDocTombstone[]
 ): ScannedDocument[] {
-  const nonStarterLocalDocs = excludeStarterSampleDocs(localDocs);
-  if (cloudDocs.length === 0) {
+  const tombstoneMap = new Map<string, number>();
+  for (const t of normalizeDeletedTombstones(tombstones)) {
+    tombstoneMap.set(t.id, Date.parse(t.deletedAt) || 0);
+  }
+
+  const filterAlive = (docs: readonly ScannedDocument[]) =>
+    excludeStarterSampleDocs(docs).filter((d) => !isDeletedByTombstone(d, tombstoneMap));
+
+  const nonStarterLocalDocs = filterAlive(localDocs);
+  const aliveCloudDocs = filterAlive(cloudDocs);
+
+  if (aliveCloudDocs.length === 0) {
     return localEditedByUser ? compactDocumentsForSync(nonStarterLocalDocs) : [];
   }
   if (nonStarterLocalDocs.length === 0) {
-    return compactDocumentsForSync(cloudDocs);
+    return compactDocumentsForSync(aliveCloudDocs);
   }
   // Fresh device with untouched local docs -> load the signed-in account's real cloud documents cleanly
   if (!localEditedByUser && isStarterSampleOnly(localDocs)) {
-    return compactDocumentsForSync(cloudDocs);
+    return compactDocumentsForSync(aliveCloudDocs);
   }
 
   const byId = new Map<string, ScannedDocument>();
-  for (const doc of cloudDocs) {
-    if (doc && typeof doc.id === 'string' && !STARTER_DOC_IDS.has(doc.id)) {
-      byId.set(doc.id, doc);
-    }
+  for (const doc of aliveCloudDocs) {
+    byId.set(doc.id, doc);
   }
   for (const doc of nonStarterLocalDocs) {
-    if (!doc || typeof doc.id !== 'string') continue;
     const existing = byId.get(doc.id);
     if (!existing) {
       byId.set(doc.id, doc);
@@ -217,12 +362,26 @@ export function mergeCloudPayloads(
     (p): p is CloudSyncPayload => Boolean(p && typeof p === 'object' && Array.isArray(p.documents))
   );
   if (valid.length === 0) return null;
+
+  const mergedTombstones = normalizeDeletedTombstones(
+    valid.flatMap((p) => (Array.isArray(p.deletedDocIds) ? p.deletedDocIds : []))
+  );
+  const tombstoneMap = new Map<string, number>();
+  for (const t of mergedTombstones) {
+    tombstoneMap.set(t.id, Date.parse(t.deletedAt) || 0);
+  }
+
   if (valid.length === 1) {
     return {
       version: 1,
       updatedAt: valid[0].updatedAt || new Date().toISOString(),
       theme: valid[0].theme === 'dark' ? 'dark' : 'light',
-      documents: compactDocumentsForSync(excludeStarterSampleDocs(valid[0].documents)),
+      documents: compactDocumentsForSync(
+        excludeStarterSampleDocs(valid[0].documents).filter(
+          (d) => !isDeletedByTombstone(d, tombstoneMap)
+        )
+      ),
+      ...(mergedTombstones.length > 0 ? { deletedDocIds: mergedTombstones } : {}),
       aiConfig: valid[0].aiConfig ?? { modelMode: 'auto', selectedModel: '', updatedAt: '' },
     };
   }
@@ -237,6 +396,7 @@ export function mergeCloudPayloads(
   for (const p of valid) {
     for (const doc of p.documents) {
       if (!doc || typeof doc.id !== 'string' || STARTER_DOC_IDS.has(doc.id)) continue;
+      if (isDeletedByTombstone(doc, tombstoneMap)) continue;
       const existing = byId.get(doc.id);
       if (!existing) {
         byId.set(doc.id, doc);
@@ -284,6 +444,7 @@ export function mergeCloudPayloads(
     updatedAt: newest.updatedAt || new Date().toISOString(),
     theme: newest.theme === 'dark' ? 'dark' : 'light',
     documents: mergedDocs,
+    ...(mergedTombstones.length > 0 ? { deletedDocIds: mergedTombstones } : {}),
     aiConfig: bestAi,
   };
 }
@@ -292,16 +453,19 @@ export async function buildCloudSyncPayload(params: {
   uid: string;
   theme: 'light' | 'dark';
   documents: readonly ScannedDocument[];
+  deletedDocIds?: readonly DeletedDocTombstone[];
   aiPrefs: LocalAiPreferences;
 }): Promise<CloudSyncPayload> {
   const encryptedApiKey = params.aiPrefs.apiKey
     ? await encryptApiKeyForAccount(params.aiPrefs.apiKey, params.uid)
     : '';
+  const tombstones = normalizeDeletedTombstones(params.deletedDocIds);
   return {
     version: 1,
     updatedAt: new Date().toISOString(),
     theme: params.theme,
     documents: compactDocumentsForSync(excludeStarterSampleDocs(params.documents)),
+    ...(tombstones.length > 0 ? { deletedDocIds: tombstones } : {}),
     aiConfig: {
       modelMode: params.aiPrefs.modelMode,
       selectedModel: params.aiPrefs.selectedModel,
@@ -342,6 +506,7 @@ async function findFolioScanFoldersDirect(accessToken: string): Promise<Array<{ 
   const q = `mimeType='application/vnd.google-apps.folder' and name='${FOLIOSCAN_DRIVE_FOLDER_NAME}' and trashed=false`;
   const url = `https://www.googleapis.com/drive/v3/files?pageSize=20&orderBy=modifiedTime desc&fields=files(id,name)&q=${encodeURIComponent(q)}`;
   const res = await fetch(url, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (res.status === 401) throw new Error('AUTH_EXPIRED');
@@ -377,6 +542,7 @@ async function findSyncFilesInFolderDirect(
   const q = `'${folderId}' in parents and name='${FOLIOSCAN_SYNC_FILENAME}' and trashed=false`;
   const url = `https://www.googleapis.com/drive/v3/files?pageSize=10&orderBy=modifiedTime desc&fields=files(id,name)&q=${encodeURIComponent(q)}`;
   const res = await fetch(url, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (res.status === 401) throw new Error('AUTH_EXPIRED');
@@ -391,6 +557,7 @@ export async function loadDriveSyncState(
   // Try backend route first (when running with server.ts), fall back seamlessly to direct Drive API (GitHub Pages)
   try {
     const res = await fetch('/api/workspace/drive/sync', {
+      cache: 'no-store',
       headers: { Authorization: `Bearer ${accessToken}` },
     });
     if (res.status === 401) throw new Error('AUTH_EXPIRED');
@@ -415,6 +582,7 @@ export async function loadDriveSyncState(
     const fileIds = await findSyncFilesInFolderDirect(accessToken, folder.id);
     for (const fileId of fileIds.slice(0, 3)) {
       const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (dl.status === 401) throw new Error('AUTH_EXPIRED');
@@ -455,7 +623,8 @@ export async function saveDriveSyncState(
     if (err instanceof Error && err.message === 'AUTH_EXPIRED') throw err;
   }
 
-  const folderId = await ensureFolioScanFolderDirect(accessToken);
+  const folders = await findFolioScanFoldersDirect(accessToken);
+  const folderId = folders[0]?.id ?? (await ensureFolioScanFolderDirect(accessToken));
   const existingFileIds = await findSyncFilesInFolderDirect(accessToken, folderId);
   const existingFileId = existingFileIds[0] ?? null;
 
@@ -484,6 +653,23 @@ export async function saveDriveSyncState(
   });
   if (up.status === 401) throw new Error('AUTH_EXPIRED');
   if (!up.ok) throw new Error('Échec de synchronisation vers Google Drive.');
+
+  // Clean up duplicate sync files so split mobile/PC folders never leave stale snapshots
+  try {
+    const duplicateFileIds: string[] = [...existingFileIds.slice(1)];
+    for (const extraFolder of folders.slice(1)) {
+      const extraSyncIds = await findSyncFilesInFolderDirect(accessToken, extraFolder.id);
+      duplicateFileIds.push(...extraSyncIds);
+    }
+    for (const dupId of duplicateFileIds) {
+      await fetch(`https://www.googleapis.com/drive/v3/files/${dupId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }).catch(() => undefined);
+    }
+  } catch {
+    // Non-critical cleanup; primary write already succeeded
+  }
 }
 
 export async function purgeDriveFolioScanFolder(

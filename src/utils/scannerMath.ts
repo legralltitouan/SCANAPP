@@ -1427,6 +1427,33 @@ export function rotateNormalizedBox(
   ];
 }
 
+const GENERIC_NON_CATEGORIES = new Set([
+  'inconnu',
+  'non classe',
+  'non classé',
+  'divers',
+  'other',
+  'autre',
+  'autres',
+  'document',
+  'documents',
+  'scan',
+  'scans',
+  'image',
+  'images',
+  'fichier',
+  'fichiers',
+  'page',
+  'pages',
+  'papier',
+  'papiers',
+  'pdf',
+  'texte',
+  'textes',
+  'photo',
+  'photos',
+]);
+
 /**
  * Normalize an AI-generated French category tag cleanly, falling back to 'Autre' if empty or generic.
  */
@@ -1435,10 +1462,19 @@ export function normalizeCategoryTag(raw: unknown): string {
   const cleaned = raw.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 28);
   if (!cleaned) return 'Autre';
   const lower = cleaned.toLowerCase();
-  if (lower === 'inconnu' || lower === 'non classe' || lower === 'non classé' || lower === 'divers' || lower === 'other') {
+  if (GENERIC_NON_CATEGORIES.has(lower)) {
     return 'Autre';
   }
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+/**
+ * Categories that should only apply when explicitly clear for an individual form document,
+ * never as a batch umbrella sweeping unrelated invoices/notes/letters together.
+ */
+export function isBroadCatchAllCategory(category: string): boolean {
+  const norm = normalizeCategoryTag(category).toLowerCase();
+  return norm === 'autre' || norm === 'formulaires' || norm === 'formulaire' || norm === 'administratif';
 }
 
 /**

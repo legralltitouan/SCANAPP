@@ -165,12 +165,19 @@ export function buildGmailMobileAppUrl(
   platform: MobilePlatform,
   fallbackWebUrl?: string
 ): string {
+  const safeFallback =
+    fallbackWebUrl?.trim() || 'https://mail.google.com/mail/u/0/#drafts';
   if (platform === 'ios') {
     return 'googlegmail://';
   }
   if (platform === 'android') {
-    return 'intent://#Intent;scheme=googlegmail;package=com.google.android.gm;end';
+    // Android Gmail (com.google.android.gm) does NOT support googlegmail:// scheme;
+    // using scheme=googlegmail forces Android Chrome to redirect to Google Play Store.
+    // Launching MAIN/LAUNCHER on com.google.android.gm with S.browser_fallback_url opens
+    // the installed Gmail app directly, or falls back cleanly to Gmail web draft if absent.
+    return `intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=com.google.android.gm;S.browser_fallback_url=${encodeURIComponent(safeFallback)};end`;
   }
-  return fallbackWebUrl?.trim() || 'https://mail.google.com/mail/u/0/#drafts';
+  return safeFallback;
 }
+
 

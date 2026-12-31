@@ -27,8 +27,10 @@ import {
 import { normalizeCategoryTag } from '../utils/scannerMath';
 import { buildQualityContext, buildRichGalleryContext } from '../utils/galleryChatHelpers';
 import { type GalleryDocSummary, useDocumentTasks } from '../context/DocumentTasksContext';
+import { extractMentionedDocuments } from '../utils/chatDocLinks';
 import { GeminiSparkle } from './BrandIcons';
 import { ChatCameraRetakeCard, type RetakeReplacementPayload } from './ChatCameraRetakeCard';
+import { ChatDocumentCard } from './ChatDocumentCard';
 
 const GALLERY_CHAT_KEY = '__gallery__';
 
@@ -85,11 +87,28 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
 
   const [input, setInput] = useState('');
   const [undoneActionIds, setUndoneActionIds] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const chatEndRef = useRef<HTMLDivElement>(null);
   const docsRef = useRef(docs);
   docsRef.current = docs;
 
   const flaggedGalleryPages = useMemo(() => assessGalleryQuality(docs), [docs]);
+
+  const hasActiveRestoreTimer = useMemo(
+    () =>
+      chatMessages.some((m) =>
+        m.actions?.some(
+          (a) => a.undoExpiresAt && !undoneActionIds[a.id] && a.undoExpiresAt > nowMs
+        )
+      ),
+    [chatMessages, undoneActionIds, nowMs]
+  );
+
+  useEffect(() => {
+    if (!open || !hasActiveRestoreTimer) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open, hasActiveRestoreTimer]);
 
   useEffect(() => {
     if (!open) return;
@@ -249,21 +268,39 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
       }
 
       case 'delete_document': {
-        const docId = String(args.docId || '').trim();
-        const match = currentDocs.find((d) => d.id === docId);
-        if (!match) {
+        const rawIds = [
+          ...(Array.isArray(args.docIds) ? args.docIds.map((x) => String(x || '').trim()) : []),
+          typeof args.docId === 'string' ? args.docId.trim() : '',
+        ].filter(Boolean);
+        const targetIdSet = new Set(rawIds);
+        const matches = currentDocs.filter((d) => targetIdSet.has(d.id));
+        if (matches.length === 0) {
           return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
         }
         const snapshot = [...currentDocs];
-        onReplaceDocs((prev) => prev.filter((d) => d.id !== match.id));
-        onToast(`« ${match.title} » supprimé.`);
+        const removedSet = new Set(matches.map((m) => m.id));
+        onReplaceDocs((prev) => prev.filter((d) => !removedSet.has(d.id)));
+        const expiresAt = Date.now() + 60_000;
+        setNowMs(Date.now());
+        onToast(
+          matches.length > 1
+            ? `${matches.length} documents supprimés (restauration possible 1 min).`
+            : `« ${matches[0].title} » supprimé (restauration possible 1 min).`
+        );
         return {
           id: makeActionId(),
           name,
-          label: 'Document supprimé',
-          detail: match.title,
+          label:
+            matches.length > 1
+              ? `${matches.length} documents supprimés`
+              : 'Document supprimé',
+          detail:
+            matches.length > 1
+              ? matches.map((m) => m.title).join(', ')
+              : matches[0].title,
           status: 'done',
           undoDocsSnapshot: snapshot,
+          undoExpiresAt: expiresAt,
         };
       }
 
@@ -294,7 +331,11 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
         const starred = Boolean(args.starred);
         const snapshot = [...currentDocs];
         onReplaceDocs((prev) =>
-          prev.map((d) => (d.id === match.id ? { ...d, starred } : d))
+          prev.map((d) =>
+            d.id === match.id
+              ? { ...d, starred, updatedAt: new Date().toISOString() }
+              : d
+          )
         );
         return {
           id: makeActionId(),
@@ -379,9 +420,13 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
 
   const handleUndoAction = (act: ExecutedChatAction) => {
     if (!act.undoDocsSnapshot || undoneActionIds[act.id]) return;
+    if (act.undoExpiresAt && Date.now() > act.undoExpiresAt) {
+      onToast('Délai de restauration de 60 secondes expiré.', 'error');
+      return;
+    }
     onReplaceDocs(() => act.undoDocsSnapshot!);
     setUndoneActionIds((prev) => ({ ...prev, [act.id]: true }));
-    onToast('Modification annulée.');
+    onToast(act.name === 'delete_document' ? 'Document restauré.' : 'Modification annulée.');
   };
 
   const sendQuestion = (promptText: string) => {
@@ -537,150 +582,196 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
                   </div>
                 )}
 
-                {chatMessages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed space-y-2 ${
-                      m.role === 'user'
-                        ? 'bg-[#141413] text-white dark:bg-[#F5F4F0] dark:text-[#141413] ml-8'
-                        : m.error
-                        ? 'bg-[#FEF2F2] dark:bg-[#2B1718] text-[#B91C1C] dark:text-[#FCA5A5] mr-4'
-                        : 'bg-[#F5F4F0] dark:bg-[#232329] text-[#141413] dark:text-[#F5F4F0] mr-4'
-                    }`}
-                  >
-                    {m.error ? (
-                      <div className="space-y-1.5">
-                        <p>{m.error}</p>
-                        {!chatLoading && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const idx = chatMessages.findIndex((msg) => msg.id === m.id);
-                              for (let i = idx - 1; i >= 0; i--) {
-                                if (chatMessages[i]?.role === 'user' && chatMessages[i].content.trim()) {
-                                  sendQuestion(chatMessages[i].content);
-                                  break;
-                                }
-                              }
-                            }}
-                            className="text-xs font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
-                          >
-                            Réessayer
-                          </button>
-                        )}
-                      </div>
-                    ) : m.streaming && !m.content && !m.actions?.length ? (
-                      <span className="inline-flex items-center gap-2 text-xs text-[#78716C] dark:text-[#A1A1AA]">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94126]" />
-                        <span>Analyse de la galerie…</span>
-                      </span>
-                    ) : m.content ? (
-                      <p className="whitespace-pre-wrap">
-                        {m.role === 'assistant'
-                          ? m.content.split(/(\*\*[^*\n]+\*\*)/g).map((part, pIdx) =>
-                              part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
-                                <strong key={pIdx} className="font-semibold">
-                                  {part.slice(2, -2)}
-                                </strong>
-                              ) : (
-                                <React.Fragment key={pIdx}>{part}</React.Fragment>
-                              )
-                            )
-                          : m.content}
-                      </p>
-                    ) : null}
+                {chatMessages.map((m) => {
+                  const actionOpenDocIds = (m.actions || [])
+                    .map((a) => a.openDocId)
+                    .filter((id): id is string => Boolean(id));
+                  const { displayContent, mentionedDocs } =
+                    m.role === 'assistant' && m.content
+                      ? extractMentionedDocuments(m.content, docs, {
+                          excludeDocIds: actionOpenDocIds,
+                        })
+                      : { displayContent: m.content, mentionedDocs: [] };
 
-                    {m.actions && m.actions.length > 0 && (
-                      <div className="space-y-2">
-                        {m.actions.map((act) => {
-                          if (act.retakeRequest) {
-                            return (
-                              <ChatCameraRetakeCard
-                                key={act.id}
-                                request={act.retakeRequest}
-                                existingCategories={existingCategories}
-                                galleryContext={galleryContext}
-                                onApplyReplacement={(docId, pIdx, payload) =>
-                                  handleApplyReplacement(docId, pIdx, payload, act.id)
+                  return (
+                    <div
+                      key={m.id}
+                      className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed space-y-2 ${
+                        m.role === 'user'
+                          ? 'bg-[#141413] text-white dark:bg-[#F5F4F0] dark:text-[#141413] ml-8'
+                          : m.error
+                          ? 'bg-[#FEF2F2] dark:bg-[#2B1718] text-[#B91C1C] dark:text-[#FCA5A5] mr-4'
+                          : 'bg-[#F5F4F0] dark:bg-[#232329] text-[#141413] dark:text-[#F5F4F0] mr-4'
+                      }`}
+                    >
+                      {m.error ? (
+                        <div className="space-y-1.5">
+                          <p>{m.error}</p>
+                          {!chatLoading && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const idx = chatMessages.findIndex((msg) => msg.id === m.id);
+                                for (let i = idx - 1; i >= 0; i--) {
+                                  if (chatMessages[i]?.role === 'user' && chatMessages[i].content.trim()) {
+                                    sendQuestion(chatMessages[i].content);
+                                    break;
+                                  }
                                 }
-                              />
-                            );
-                          }
-                          const isUndone = Boolean(undoneActionIds[act.id]);
-                          const ActionIcon =
-                            act.status === 'error' || act.status === 'warning'
-                              ? AlertTriangle
-                              : act.name === 'sort_gallery' || act.name === 'move_document_position'
-                              ? ArrowUpDown
-                              : act.name === 'batch_categorize'
-                              ? Tag
-                              : act.name === 'delete_document'
-                              ? Trash2
-                              : act.name === 'toggle_star'
-                              ? Star
-                              : CheckCircle2;
-                          return (
-                            <div
-                              key={act.id}
-                              className={`flex items-center justify-between gap-2.5 rounded-xl px-3 py-2 border text-xs ${
-                                act.status === 'error'
-                                  ? 'bg-[#FEF2F2] dark:bg-[#2B1718] border-[#FECACA] dark:border-[#5C2020] text-[#991B1B] dark:text-[#FCA5A5]'
-                                  : act.status === 'warning'
-                                  ? 'bg-[#FFFBEB] dark:bg-[#2A2112] border-[#FDE68A] dark:border-[#5C4418] text-[#92400E] dark:text-[#FCD34D]'
-                                  : isUndone
-                                  ? 'bg-white/60 dark:bg-[#1A1A20] border-[#E5E2DB] dark:border-[#2F2F38] text-[#78716C] line-through'
-                                  : 'bg-white dark:bg-[#19191E] border-[#10B981]/35 text-[#141413] dark:text-[#F5F4F0]'
-                              }`}
+                              }}
+                              className="text-xs font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
                             >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <ActionIcon
-                                  className={`w-3.5 h-3.5 shrink-0 ${
-                                    act.status === 'error'
-                                      ? 'text-[#DC2626]'
-                                      : act.status === 'warning'
-                                      ? 'text-[#D97706]'
-                                      : isUndone
-                                      ? 'text-[#78716C]'
-                                      : 'text-[#10B981]'
-                                  }`}
+                              Réessayer
+                            </button>
+                          )}
+                        </div>
+                      ) : m.streaming && !m.content && !m.actions?.length ? (
+                        <span className="inline-flex items-center gap-2 text-xs text-[#78716C] dark:text-[#A1A1AA]">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94126]" />
+                          <span>Analyse de la galerie…</span>
+                        </span>
+                      ) : displayContent ? (
+                        <p className="whitespace-pre-wrap">
+                          {m.role === 'assistant'
+                            ? displayContent.split(/(\*\*[^*\n]+\*\*)/g).map((part, pIdx) =>
+                                part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+                                  <strong key={pIdx} className="font-semibold">
+                                    {part.slice(2, -2)}
+                                  </strong>
+                                ) : (
+                                  <React.Fragment key={pIdx}>{part}</React.Fragment>
+                                )
+                              )
+                            : displayContent}
+                        </p>
+                      ) : null}
+
+                      {mentionedDocs.length > 0 && (
+                        <div className="space-y-1.5">
+                          {mentionedDocs.map((docItem) => (
+                            <ChatDocumentCard
+                              key={docItem.id}
+                              doc={docItem}
+                              onOpen={(id) => {
+                                onClose();
+                                onOpenDocument(id);
+                              }}
+                            />
+                          ))}
+                        </div>
+                      )}
+
+                      {m.actions && m.actions.length > 0 && (
+                        <div className="space-y-2">
+                          {m.actions.map((act) => {
+                            if (act.retakeRequest) {
+                              return (
+                                <ChatCameraRetakeCard
+                                  key={act.id}
+                                  request={act.retakeRequest}
+                                  existingCategories={existingCategories}
+                                  galleryContext={galleryContext}
+                                  onApplyReplacement={(docId, pIdx, payload) =>
+                                    handleApplyReplacement(docId, pIdx, payload, act.id)
+                                  }
                                 />
-                                <div className="min-w-0">
-                                  <p className="font-semibold truncate">{act.label}</p>
-                                  {act.detail && (
-                                    <p className="text-[11px] opacity-75 truncate">{act.detail}</p>
-                                  )}
+                              );
+                            }
+                            const isUndone = Boolean(undoneActionIds[act.id]);
+                            const undoRemainingSecs = act.undoExpiresAt
+                              ? Math.max(0, Math.ceil((act.undoExpiresAt - nowMs) / 1000))
+                              : null;
+                            const isUndoExpired =
+                              undoRemainingSecs !== null && undoRemainingSecs <= 0;
+                            const ActionIcon =
+                              act.status === 'error' || act.status === 'warning'
+                                ? AlertTriangle
+                                : act.name === 'sort_gallery' || act.name === 'move_document_position'
+                                ? ArrowUpDown
+                                : act.name === 'batch_categorize'
+                                ? Tag
+                                : act.name === 'delete_document'
+                                ? Trash2
+                                : act.name === 'toggle_star'
+                                ? Star
+                                : CheckCircle2;
+                            return (
+                              <div
+                                key={act.id}
+                                className={`flex items-center justify-between gap-2.5 rounded-xl px-3 py-2 border text-xs ${
+                                  act.status === 'error'
+                                    ? 'bg-[#FEF2F2] dark:bg-[#2B1718] border-[#FECACA] dark:border-[#5C2020] text-[#991B1B] dark:text-[#FCA5A5]'
+                                    : act.status === 'warning'
+                                    ? 'bg-[#FFFBEB] dark:bg-[#2A2112] border-[#FDE68A] dark:border-[#5C4418] text-[#92400E] dark:text-[#FCD34D]'
+                                    : isUndone
+                                    ? 'bg-white/60 dark:bg-[#1A1A20] border-[#E5E2DB] dark:border-[#2F2F38] text-[#78716C] line-through'
+                                    : 'bg-white dark:bg-[#19191E] border-[#10B981]/35 text-[#141413] dark:text-[#F5F4F0]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <ActionIcon
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      act.status === 'error'
+                                        ? 'text-[#DC2626]'
+                                        : act.status === 'warning'
+                                        ? 'text-[#D97706]'
+                                        : isUndone
+                                        ? 'text-[#78716C]'
+                                        : 'text-[#10B981]'
+                                    }`}
+                                  />
+                                  <div className="min-w-0">
+                                    <p className="font-semibold truncate">{act.label}</p>
+                                    {act.detail && (
+                                      <p className="text-[11px] opacity-75 truncate">{act.detail}</p>
+                                    )}
+                                  </div>
                                 </div>
+                                {act.openDocId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onClose();
+                                      onOpenDocument(act.openDocId!);
+                                    }}
+                                    className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-[#78716C] hover:text-[#141413] dark:hover:text-white hover:bg-[#EFEDE8] dark:hover:bg-[#2A2A32] shrink-0 transition cursor-pointer"
+                                  >
+                                    <span>Ouvrir</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </button>
+                                )}
+                                {act.undoDocsSnapshot && !isUndone && !isUndoExpired && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUndoAction(act)}
+                                    className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-[#78716C] hover:text-[#141413] dark:hover:text-white hover:bg-[#EFEDE8] dark:hover:bg-[#2A2A32] shrink-0 transition cursor-pointer"
+                                  >
+                                    <Undo2 className="w-3 h-3" />
+                                    <span>
+                                      {undoRemainingSecs !== null
+                                        ? `Restaurer (${undoRemainingSecs}s)`
+                                        : 'Annuler'}
+                                    </span>
+                                  </button>
+                                )}
+                                {isUndone && (
+                                  <span className="text-[10px] font-medium shrink-0 no-underline">
+                                    {act.name === 'delete_document' ? 'Restauré' : 'Annulé'}
+                                  </span>
+                                )}
+                                {!isUndone && isUndoExpired && (
+                                  <span className="text-[10px] font-medium text-[#A8A29E] shrink-0">
+                                    Expiré
+                                  </span>
+                                )}
                               </div>
-                              {act.openDocId && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onClose();
-                                    onOpenDocument(act.openDocId!);
-                                  }}
-                                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-[#D94126] text-white shrink-0 cursor-pointer"
-                                >
-                                  <span>Ouvrir</span>
-                                  <ExternalLink className="w-3 h-3" />
-                                </button>
-                              )}
-                              {act.undoDocsSnapshot && !isUndone && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleUndoAction(act)}
-                                  className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-[#78716C] hover:text-[#141413] dark:hover:text-white hover:bg-[#EFEDE8] dark:hover:bg-[#2A2A32] shrink-0 transition cursor-pointer"
-                                >
-                                  <Undo2 className="w-3 h-3" />
-                                  <span>Annuler</span>
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ))}
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
                 <div ref={chatEndRef} />
               </div>
 

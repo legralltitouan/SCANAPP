@@ -12,6 +12,7 @@ import {
   buildModelCascadeCandidates,
   classifyGeminiError,
   extractJsonObject,
+  extractJsonObjectOrRecoverBlocks,
   formatCascadeExhaustedMessage,
   getSafeThinkingLevel,
   ModelCooldownTracker,
@@ -143,6 +144,7 @@ async function callAiInteractionWithFallback<T = any>(options: {
   createParams: Record<string, any>;
   desiredThinking?: 'minimal' | 'low' | 'medium' | 'high';
   requireJson?: boolean;
+  recoverTruncatedBlocks?: boolean;
   timeoutMs?: number;
 }): Promise<{ interaction: T; model: string; parsedJson?: Record<string, any> }> {
   const {
@@ -155,6 +157,7 @@ async function callAiInteractionWithFallback<T = any>(options: {
     createParams,
     desiredThinking,
     requireJson = false,
+    recoverTruncatedBlocks = false,
     timeoutMs = 45_000,
   } = options;
 
@@ -192,8 +195,9 @@ async function callAiInteractionWithFallback<T = any>(options: {
       )) as unknown as T & { output_text?: string };
 
       if (requireJson) {
-        const jsonText = extractJsonObject(interaction.output_text || '');
-        const parsedJson = JSON.parse(jsonText) as Record<string, any>;
+        const parsedJson = recoverTruncatedBlocks
+          ? extractJsonObjectOrRecoverBlocks(interaction.output_text || '')
+          : (JSON.parse(extractJsonObject(interaction.output_text || '')) as Record<string, any>);
         serverCooldowns.clear(scope, m);
         return { interaction, model: m, parsedJson };
       }
@@ -457,14 +461,16 @@ async function startServer() {
     const categoryHint = focusRegionOnly
       ? `Réponds exactement "Autre".`
       : [
+          `Catégories françaises précises recommandées : Factures, Reçus, Contrats, Santé, Identité, Notes, Courriers, Banque, Impôts, Logement, Formulaires (UNIQUEMENT pour de vrais formulaires administratifs à remplir — ne mets JAMAIS une facture, note, lettre ou document généraliste dans "Formulaires" !), ou "Autre".`,
           knownTags.length > 0
-            ? `Catégories déjà existantes dans la galerie : ${knownTags.join(', ')}. Si ce document appartient clairement à l'une d'elles, réutilise EXACTEMENT son nom.`
-            : `Aucune catégorie créée pour l'instant.`,
+            ? `Catégories déjà présentes dans la galerie : ${knownTags.join(', ')}. Réutilise EXACTEMENT l'une d'elles UNIQUEMENT si ce document appartient clairement au même type précis ; sinon choisis sa vraie catégorie spécifique ou "Autre".`
+            : '',
           peerOthers.length > 0
-            ? `Documents non classés ("Autre") actuellement dans la galerie : ${JSON.stringify(peerOthers)}. Si ce nouveau document forme un groupe cohérent (même domaine/type) avec un ou plusieurs de ces documents "Autre", invente un tag français court (1 à 2 mots, au pluriel si naturel) adapté à ce groupe, mets ce tag dans "category" ET liste leurs "id" dans "promotedDocIds".`
-            : `S'il n'y a aucun autre document similaire dans la galerie pour le moment, n'invente PAS de catégorie isolée : réponds exactement "Autre".`,
-          `Sinon, réponds exactement "Autre".`,
-        ].join(' ');
+            ? `Documents actuellement dans "Autre" : ${JSON.stringify(peerOthers)}. Si ce nouveau document partage clairement le MÊME sujet/type métier spécifique avec un ou plusieurs d'entre eux (jamais un fourre-tout comme "Formulaires" ou "Documents"), indique cette catégorie et leurs id dans "promotedDocIds".`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
     const { client: activeAi, model, mode, hasKey, hasPersonalKey, scope } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
 
     const ocrSchema = {
@@ -534,7 +540,7 @@ async function startServer() {
 
     const buildOcrCreateParams = (recoveryHint?: string) => ({
       system_instruction:
-        'Tu es un moteur OCR géométrique, manuscrit et typographique EXHAUSTIF de classe mondiale. RÈGLES ABSOLUES : (1) Ne saute AUCUNE ligne visible — imprimée OU manuscrite au stylo/crayon (même écriture cursive, rapide, difficile, penchée, pâle, annotée en marge ou dans une case de formulaire, en bas de page, dans un en-tête, un badge, un tampon, un tableau, ou sur une deuxième colonne). (2) Pour l’écriture manuscrite difficile, déchiffre chaque mot lettre par lettre en t’appuyant sur les traits du stylo et le contexte sans inventer de texte absent. (3) STRICTEMENT 1 ligne ou cellule visuelle = 1 objet dans "blocks" : ne fusionne JAMAIS deux lignes empilées ni deux colonnes adjacentes ! Dans un tableau ou formulaire à cases, chaque "box" [ymin,xmin,ymax,xmax] doit rester STRICTEMENT à l’intérieur des bordures de sa case (sans jamais traverser une ligne verticale | ou horizontale —). (4) Chaque ligne présente dans "blocks" doit aussi apparaître dans "ocrText" dans l’ordre naturel (colonne de gauche de haut en bas, puis droite). (5) Les coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 doivent épouser AU PIXEL PRÈS les majuscules, accents, jambages et le premier/dernier caractère de chaque segment. (6) Si certains mots sont en gras, entoure UNIQUEMENT ces mots avec **...** dans text. (7) Ne traduis rien : transcris dans la langue d’origine.',
+        'Tu es un moteur OCR géométrique, multilingue (latin, chinois/japonais/coréen CJK, arabe) et manuscrit EXHAUSTIF de classe mondiale. RÈGLES ABSOLUES : (1) Ne saute AUCUNE ligne visible — imprimée, formulaire tableau dense CJK OU manuscrite au stylo/crayon (même écriture cursive, rapide, difficile, penchée, pâle, annotée en marge ou dans une case de formulaire, en bas de page, dans un en-tête, un badge, un tampon, un tableau, ou sur une deuxième colonne). (2) Pour l’écriture manuscrite difficile, déchiffre chaque mot lettre par lettre en t’appuyant sur les traits du stylo et le contexte sans inventer de texte absent. (3) STRICTEMENT 1 ligne ou cellule visuelle = 1 objet dans "blocks" : ne fusionne JAMAIS deux lignes empilées ni deux colonnes adjacentes ! Dans un tableau ou formulaire CJK à cases, chaque "box" [ymin,xmin,ymax,xmax] doit rester STRICTEMENT à l’intérieur des bordures de sa case (sans jamais traverser une ligne verticale | ou horizontale —). (4) Chaque ligne présente dans "blocks" doit aussi apparaître dans "ocrText" dans l’ordre naturel (colonne de gauche de haut en bas, puis droite). (5) Les coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 doivent épouser AU PIXEL PRÈS les majuscules, accents, jambages, caractères CJK et le premier/dernier caractère de chaque segment. (6) Si certains mots sont en gras, entoure UNIQUEMENT ces mots avec **...** dans text. (7) Ne traduis rien : transcris dans la langue d’origine.',
       input: [
         {
           type: 'image',
@@ -545,13 +551,13 @@ async function startServer() {
           type: 'text',
           text: [
             focusRegionOnly
-              ? 'Cette image est un zoom haute netteté sur une zone précise d’un document. Extrais ABSOLUMENT TOUTES les lignes lisibles (imprimées ET manuscrites au stylo/crayon, même cursives/difficiles, petites, badges, tampons, annotations) avec STRICTEMENT 1 boîte [ymin,xmin,ymax,xmax] serrée à l’intérieur de chaque case sur 0..1000.'
-              : 'Analyse intégralement cette image du haut jusqu’en bas ET de gauche à droite (TOUTES les colonnes, cases de tableau et lignes manuscrites au stylo/crayon) sans oublier aucune ligne.',
+              ? 'Cette image est un zoom haute netteté sur une zone précise d’un document. Extrais ABSOLUMENT TOUTES les lignes lisibles (imprimées, caractères chinois/japonais/coréens ET manuscrites au stylo/crayon, même cursives/difficiles, petites, badges, tampons, annotations) avec STRICTEMENT 1 boîte [ymin,xmin,ymax,xmax] serrée à l’intérieur de chaque case sur 0..1000.'
+              : 'Analyse intégralement cette image du haut jusqu’en bas ET de gauche à droite (TOUTES les colonnes, cases de tableau CJK et lignes manuscrites au stylo/crayon) sans oublier aucune ligne.',
             handwritingMode
-              ? 'MODE MANUSCRIT ACTIF : inspecte soigneusement chaque trait de stylo (bleu, noir, gris, crayon), même fin ou cursif, dans les champs vides, sur les lignes soulignées, dans les cases de formulaire et dans les marges.'
+              ? 'MODE MANUSCRIT & FORMULAIRE DENSE ACTIF : inspecte soigneusement chaque trait de stylo (bleu, noir, gris, crayon), chaque caractère chinois/japonais/coréen, même fin ou cursif, dans les champs vides, sur les lignes soulignées, dans les cases de formulaire et dans les marges.'
               : '',
             recoveryHint || '',
-            `Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper, ou []), language (ex: Français, Anglais, Arabe), summary (résumé clair en 2 phrases max), ocrText (TOUT le texte visible ligne par ligne, dans l’ordre de lecture par colonne), blocks (liste EXHAUSTIVE ordonnée avec STRICTEMENT 1 ligne visuelle ou cellule par entrée — même nombre de lignes que ocrText ! — avec text fidèle dans la langue d’origine — mots partiellement en gras entourés de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux caractères entre 0 et 1000 sans chevaucher les lignes de tableau, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
+            `Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper, ou []), language (ex: Français, Anglais, Chinois, Japonais, Arabe), summary (résumé clair en 2 phrases max), ocrText (TOUT le texte visible ligne par ligne, dans l’ordre de lecture par colonne), blocks (liste EXHAUSTIVE ordonnée avec STRICTEMENT 1 ligne visuelle ou cellule par entrée — même nombre de lignes que ocrText ! — avec text fidèle dans la langue d’origine — mots partiellement en gras entourés de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux caractères entre 0 et 1000 sans chevaucher les lignes de tableau, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
           ]
             .filter(Boolean)
             .join('\n\n'),
@@ -592,7 +598,8 @@ async function startServer() {
         hasPersonalKey,
         desiredThinking: handwritingMode ? 'medium' : 'low',
         requireJson: true,
-        timeoutMs: handwritingMode ? 45_000 : 32_000,
+        recoverTruncatedBlocks: true,
+        timeoutMs: handwritingMode ? 55_000 : 45_000,
         createParams: buildOcrCreateParams(),
       });
 
@@ -615,7 +622,7 @@ async function startServer() {
               firstCoverage.reason === 'missing_blocks'
                 ? `ATTENTION : une passe précédente a extrait ${firstCoverage.ocrWordCount} mots dans ocrText mais 0 bloc localisé. Tu DOIS remplir le tableau "blocks" avec CHAQUE ligne et ses coordonnées [ymin,xmin,ymax,xmax] précises.`
                 : firstCoverage.reason === 'empty'
-                ? `ATTENTION : vérifie très attentivement l’image (texte pâle, petit, incliné, manuscrit, tableau ou en bord de page) et extrais toute ligne réellement lisible.`
+                ? `ATTENTION : vérifie très attentivement l’image (texte pâle, petit, incliné, CJK/asiatique, manuscrit, tableau ou en bord de page) et extrais toute ligne réellement lisible.`
                 : `ATTENTION : une passe précédente n’a localisé que ${firstCoverage.blockCount} blocs (${Math.round(firstCoverage.coverageRatio * 100)}% du texte). Parcours chaque paragraphe, marge, tableau, badge et pied de page du haut jusqu’en bas pour ne manquer AUCUNE ligne.`;
             const retryCall = await callAiInteractionWithFallback<any>({
               client: activeAi,
@@ -626,7 +633,8 @@ async function startServer() {
               hasPersonalKey,
               desiredThinking: 'low',
               requireJson: true,
-              timeoutMs: 32_000,
+              recoverTruncatedBlocks: true,
+              timeoutMs: 45_000,
               createParams: buildOcrCreateParams(recoveryHint),
             });
             const second = parseOcrPayload(retryCall.parsedJson ?? {});
@@ -864,13 +872,16 @@ async function startServer() {
           }))
       : [];
     const categoryHint = [
+      `Catégories françaises précises recommandées : Factures, Reçus, Contrats, Santé, Identité, Notes, Courriers, Banque, Impôts, Logement, Formulaires (uniquement pour un vrai formulaire administratif à remplir), ou "Autre".`,
       knownTags.length > 0
-        ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise EXACTEMENT l'une d'elles si ce document y appartient.`
-        : `Aucune catégorie existante pour l'instant.`,
+        ? `Catégories déjà existantes : ${knownTags.join(', ')}. Réutilise EXACTEMENT l'une d'elles UNIQUEMENT si ce document correspond réellement à ce type précis.`
+        : '',
       peerOthers.length > 0
-        ? `Documents non classés ("Autre") dans la galerie : ${JSON.stringify(peerOthers)}. Si ce document forme un groupe cohérent avec au moins 1 de ces documents "Autre", invente un tag français court adapté (1-2 mots), mets-le dans "category" ET ajoute leurs id dans "promotedDocIds".`
-        : `S'il est seul de son type, réponds exactement "Autre" sans créer de catégorie isolée.`,
-    ].join(' ');
+        ? `Documents non classés ("Autre") : ${JSON.stringify(peerOthers)}. Si ce document forme un groupe spécifique évident avec au moins 1 d'entre eux (jamais un fourre-tout "Formulaires" ou "Documents"), indique ce tag dans "category" et leurs id dans "promotedDocIds".`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
 
     const { client: activeAi, model, mode, hasKey, hasPersonalKey, scope } = getAiClientAndModel(req, 'gemini-helium');
     try {
@@ -1005,7 +1016,7 @@ async function startServer() {
         timeoutMs: 22_000,
         createParams: {
           system_instruction:
-            'Tu organises dynamiquement une bibliothèque de documents. Tu ne crées une nouvelle catégorie (tag français court de 1 à 2 mots) QUE lorsqu’au moins 2 documents partagent clairement le même thème/type, ou tu classes un document isolé dans une catégorie déjà existante si elle correspond vraiment. Un document vraiment unique reste dans "Autre" (ne pas le retourner).',
+            'Tu organises dynamiquement une bibliothèque de documents en catégories françaises précises (ex: Factures, Reçus, Contrats, Santé, Identité, Notes, Courriers, Banque, Impôts). RÈGLE STRICTE : n’invente JAMAIS une catégorie fourre-tout comme "Formulaires", "Documents", "Scans", "Fichiers" ou "Papiers" pour regrouper des documents variés. N’utilise "Formulaires" que pour de vrais formulaires administratifs à remplir. Ne regroupe ensemble que des documents partageant réellement le même domaine précis, et ne force jamais un document isolé dans une catégorie existante qui ne correspond pas exactement — laisse-le dans "Autre".',
           input: JSON.stringify({
             existingCategories: existingTags,
             uncategorizedDocuments: others,
@@ -1050,8 +1061,9 @@ async function startServer() {
         const ids = Array.isArray(g?.docIds)
           ? g.docIds.filter((id: unknown): id is string => typeof id === 'string' && validIds.has(id))
           : [];
-        // Only allow brand-new emergent category when >= 2 docs are grouped together (unless matching an existing tag)
-        if (ids.length >= 2 || (ids.length === 1 && existingSet.has(cat))) {
+        // Never batch-collapse unrelated docs into Formulaires via background clustering; require >= 2 clear peers
+        if (cat.toLowerCase() === 'formulaires' && ids.length < 2) continue;
+        if (ids.length >= 2 || (ids.length === 1 && existingSet.has(cat) && cat.toLowerCase() !== 'formulaires')) {
           assignments.push({ category: cat, docIds: ids });
         }
       }
@@ -1296,11 +1308,17 @@ async function startServer() {
     {
       type: 'function' as const,
       name: 'delete_document',
-      description: 'Supprime le document actif ou un document précis de la galerie (avec annulation possible).',
+      description:
+        'Supprime le document actif ou un ou plusieurs documents précis de la galerie (avec possibilité de restauration pendant 1 minute).',
       parameters: {
         type: 'object',
         properties: {
-          docId: { type: 'string', description: 'ID du document à supprimer (omise = document actif).' },
+          docId: { type: 'string', description: 'ID exact du document à supprimer (omise = document actif).' },
+          docIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Liste d’IDs exacts pour supprimer plusieurs documents en une seule action.',
+          },
         },
       },
     },
@@ -1533,11 +1551,13 @@ async function startServer() {
     const { client: activeAi, model, hasKey } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
     const sys = [
       'Tu es l’assistant intelligent intégré de FolioScan. Tu réponds en français clair, naturel et précis (1 à 6 phrases), et tu exécutes DE VRAIES ACTIONS sur le document actif et sur l’ensemble de la galerie grâce aux outils fournis.',
-      'Règles strictes : ne invente jamais de chiffre, date, nom ou contenu absent du contexte ; cite uniquement des éléments vérifiés. Si une action est demandée (ou évidente), appelle IMMÉDIATEMENT l’outil correspondant — tu peux enchaîner plusieurs appels d’outils en une seule réponse.',
+      'Règles strictes : n’invente jamais de chiffre, date, nom ou contenu absent du contexte ; cite uniquement des éléments vérifiés. Si une action est demandée (ou évidente), appelle IMMÉDIATEMENT l’outil correspondant — tu peux enchaîner plusieurs appels d’outils en une seule réponse.',
+      'Liens cliquables vers les documents : dès que tu parles ou recommandes un document existant de la galerie dans ta réponse écrite, cite son titre exact accompagné de son marqueur [[doc:ID_EXACT]] (ex: **Facture Atelier Luna** [[doc:doc-123]]) pour afficher automatiquement une carte cliquable vers ce document.',
+      'Suppression & restauration : si l’utilisateur demande de supprimer un ou plusieurs documents, appelle immédiatement `delete_document` (avec `docId` ou `docIds`) et précise que la restauration reste possible pendant 1 minute.',
       'Lisibilité & reprise caméra : vérifie toujours le bloc "Diagnostic de lisibilité" ci-dessous. Si une page ou un document y est signalé illisible, vide, flou ou douteux (ou si l’utilisateur signale un problème de lisibilité/netteté), préviens clairement quel document / quelle page exacte pose problème ET appelle IMMÉDIATEMENT `propose_retake` pour ouvrir l’aperçu caméra de reprise directement dans la discussion !',
       isGalleryMode
-        ? 'Mode Galerie globale actif : l’utilisateur s’adresse à toute sa bibliothèque. Utilise surtout `sort_gallery`, `move_document_position`, `batch_categorize`, `delete_document`, `open_document`, `audit_quality`, `propose_retake` et `toggle_star`. Pour trier la galerie selon un critère (montants, échéances, urgence, dates, taille, qualité, catégories…), passe TOUS les `docId` concernés dans `orderedDocIds`.'
-        : 'Capacités sur le document et la galerie : traduire (1 page ou toutes les pages), renommer, classer, retoucher N&B/pivoter, naviguer vers une page, réordonner ou supprimer des pages, fusionner un autre document, mettre à jour résumé/champs clés/tags/tâches/favoris, copier texte ou fiche Markdown, exporter PDF/image, enregistrer sur Drive, préparer un brouillon Gmail, auditer la lisibilité avec reprise caméra intégrée, et trier ou ouvrir des documents de la galerie.',
+        ? 'Mode Galerie globale actif : l’utilisateur s’adresse à toute sa bibliothèque. Utilise `sort_gallery`, `move_document_position`, `batch_categorize`, `delete_document`, `open_document`, `audit_quality`, `propose_retake` et `toggle_star`. Pour trier la galerie selon un critère (montants, échéances, urgence, dates, taille, qualité, catégories…), passe TOUS les `docId` concernés dans `orderedDocIds`.'
+        : 'Capacités sur le document et la galerie : traduire (1 page ou toutes les pages), renommer, classer, retoucher N&B/pivoter, naviguer vers une page, réordonner ou supprimer des pages, supprimer le document actif ou d’autres documents (`delete_document`), fusionner un autre document, mettre à jour résumé/champs clés/tags/tâches/favoris, copier texte ou fiche Markdown, exporter PDF/image, enregistrer sur Drive, préparer un brouillon Gmail, auditer la lisibilité avec reprise caméra intégrée, et trier ou ouvrir des documents de la galerie.',
     ];
     if (typeof documentContext === 'string' && documentContext.trim()) {
       sys.push(`\n\nContenu et état du document actif :\n${documentContext.slice(0, 18000)}`);
@@ -2040,7 +2060,10 @@ async function startServer() {
   async function findFolioScanFolders(token: string): Promise<{ status: number; folders: Array<{ id: string; name: string }> }> {
     const q = `mimeType='application/vnd.google-apps.folder' and name='${FOLIOSCAN_DRIVE_FOLDER_NAME}' and trashed=false`;
     const url = `https://www.googleapis.com/drive/v3/files?pageSize=20&orderBy=modifiedTime desc&fields=files(id,name)&q=${encodeURIComponent(q)}`;
-    const upstream = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    const upstream = await fetch(url, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` },
+    });
     if (!upstream.ok) return { status: upstream.status, folders: [] };
     const data = (await upstream.json()) as { files?: Array<{ id: string; name: string }> };
     return { status: upstream.status, folders: Array.isArray(data.files) ? data.files : [] };
@@ -2049,13 +2072,17 @@ async function startServer() {
   async function findSyncFilesInFolder(token: string, folderId: string): Promise<string[]> {
     const q = `'${folderId}' in parents and name='${FOLIOSCAN_SYNC_FILENAME}' and trashed=false`;
     const url = `https://www.googleapis.com/drive/v3/files?pageSize=10&orderBy=modifiedTime desc&fields=files(id,name)&q=${encodeURIComponent(q)}`;
-    const upstream = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    const upstream = await fetch(url, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` },
+    });
     if (!upstream.ok) return [];
     const data = (await upstream.json()) as { files?: Array<{ id: string }> };
     return Array.isArray(data.files) ? data.files.map((f) => f.id).filter(Boolean) : [];
   }
 
   app.get('/api/workspace/drive/sync', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const token = getBearerToken(req);
     if (!token) {
       res.status(401).json({ error: 'Connexion Google requise.' });
@@ -2076,6 +2103,7 @@ async function startServer() {
         const fileIds = await findSyncFilesInFolder(token, folder.id);
         for (const fileId of fileIds.slice(0, 3)) {
           const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+            cache: 'no-store',
             headers: { Authorization: `Bearer ${token}` },
           });
           if (dl.status === 401) {
@@ -2168,6 +2196,23 @@ async function startServer() {
         body,
       });
       const data = await upstream.json();
+      if (upstream.ok) {
+        try {
+          const dupFileIds: string[] = [...existingFileIds.slice(1)];
+          for (const extraFolder of folders.slice(1)) {
+            const extraSyncIds = await findSyncFilesInFolder(token, extraFolder.id);
+            dupFileIds.push(...extraSyncIds);
+          }
+          for (const dupId of dupFileIds) {
+            await fetch(`https://www.googleapis.com/drive/v3/files/${dupId}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${token}` },
+            }).catch(() => undefined);
+          }
+        } catch {
+          // Non-critical cleanup; primary upload succeeded
+        }
+      }
       res.status(upstream.status).json(data);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur écriture Drive Sync' });

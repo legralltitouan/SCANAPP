@@ -6,6 +6,8 @@ import {
   RefreshCw,
   Search,
   Star,
+  Trash2,
+  Undo2,
   Upload,
   X,
 } from 'lucide-react';
@@ -20,6 +22,7 @@ import {
   isUnauthorizedDomainError,
   signInWithGoogleWorkspace,
   signOutWorkspace,
+  trySilentWorkspaceTokenRefresh,
 } from './utils/workspaceAuth';
 import {
   clearDocumentsFromIdb,
@@ -39,18 +42,25 @@ import {
 } from './utils/aiSettings';
 import {
   buildCloudSyncPayload,
+  clearLocalDeletedTombstones,
   clearLocalLibraryTouched,
   clearPendingDriveSync,
+  computeDocsSyncSignature,
   getLastSyncedAccountUid,
   hasLocalLibraryEdits,
   hasPendingDriveSync,
   loadDriveSyncState,
+  loadLocalDeletedTombstones,
   markLocalLibraryTouched,
+  mergeDeletedTombstones,
   mergeDocumentsForAccount,
   prepareLocalDocsForAccount,
   purgeDriveFolioScanFolder,
+  recordLocalDeletedTombstone,
+  removeLocalDeletedTombstone,
   resolveSyncedAiPreferences,
   saveDriveSyncState,
+  saveLocalDeletedTombstones,
   setLastSyncedAccountUid,
   setPendingDriveSync,
 } from './utils/driveSync';
@@ -59,6 +69,7 @@ import {
   deriveDynamicCategories,
   formatBytes,
   formatShortDate,
+  isBroadCatchAllCategory,
   normalizeCategoryTag,
 } from './utils/scannerMath';
 import {
@@ -86,10 +97,17 @@ function FolioScanApp() {
   const isOnline = useOnlineStatus();
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadTheme());
   const [docs, setDocs] = useState<ScannedDocument[]>(() => loadDocuments());
-  const [category, setCategory] = useState<'Tous' | DocCategory>('Tous');
-  const categories = useMemo(() => deriveDynamicCategories(docs), [docs]);
+  const [category, setCategory] = useState<'Tous' | 'Favoris' | DocCategory>('Tous');
+  const starredCount = useMemo(() => docs.filter((d) => Boolean(d.starred)).length, [docs]);
+  const categories = useMemo(() => {
+    const base = deriveDynamicCategories(docs);
+    if (starredCount > 0 || category === 'Favoris') {
+      return ['Tous', 'Favoris', ...base.slice(1)];
+    }
+    return base;
+  }, [docs, starredCount, category]);
   const existingCategories = useMemo(
-    () => categories.filter((c) => c !== 'Tous' && c !== 'Autre'),
+    () => categories.filter((c) => c !== 'Tous' && c !== 'Favoris' && c !== 'Autre'),
     [categories]
   );
   const galleryContext = useMemo<GalleryDocSummary[]>(
@@ -107,7 +125,7 @@ function FolioScanApp() {
   const [searchingSemantic, setSearchingSemantic] = useState(false);
 
   useEffect(() => {
-    if (category !== 'Tous' && !categories.includes(category)) {
+    if (category !== 'Tous' && category !== 'Favoris' && !categories.includes(category)) {
       setCategory('Tous');
     }
   }, [categories, category]);
@@ -136,22 +154,56 @@ function FolioScanApp() {
   themeRef.current = theme;
   const aiPrefsRef = useRef(aiPrefs);
   aiPrefsRef.current = aiPrefs;
+  const userRef = useRef<User | null>(null);
+  const accessTokenRef = useRef<string | null>(null);
+  const cloudHydratedUidRef = useRef<string | null>(null);
+  cloudHydratedUidRef.current = cloudHydratedUid;
+  const syncChainRef = useRef<Promise<void>>(Promise.resolve());
+  const immediateSyncTimerRef = useRef<number | null>(null);
 
   const flaggedGalleryCount = useMemo(() => assessGalleryQuality(docs).length, [docs]);
 
   const [toast, setToast] = useState<{ message: string; tone: 'ok' | 'error' } | null>(null);
+  const [recentDeletion, setRecentDeletion] = useState<{
+    id: string;
+    docs: ScannedDocument[];
+    expiresAt: number;
+  } | null>(null);
+  const [deletionSecondsLeft, setDeletionSecondsLeft] = useState(0);
   const toastTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    if (!recentDeletion) {
+      setDeletionSecondsLeft(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const remaining = Math.ceil((recentDeletion.expiresAt - Date.now()) / 1000);
+      if (remaining <= 0) {
+        setRecentDeletion(null);
+        setDeletionSecondsLeft(0);
+      } else {
+        setDeletionSecondsLeft(remaining);
+      }
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 500);
+    return () => window.clearInterval(timer);
+  }, [recentDeletion]);
+
+  useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (immediateSyncTimerRef.current) window.clearTimeout(immediateSyncTimerRef.current);
     };
   }, []);
 
   // Google Workspace Auth (strictly in-memory access token)
   const [user, setUser] = useState<User | null>(null);
+  userRef.current = user;
   const [accessToken, setAccessToken] = useState<string | null>(null);
+  accessTokenRef.current = accessToken;
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authIsDomainError, setAuthIsDomainError] = useState(false);
@@ -172,6 +224,7 @@ function FolioScanApp() {
     lastReclusterSigRef.current = '';
     resetAllTasks();
     clearLocalLibraryTouched();
+    clearLocalDeletedTombstones();
     clearPendingDriveSync(getLastSyncedAccountUid());
     clearLocalAiPreferences();
     setLastSyncedAccountUid(null);
@@ -238,10 +291,18 @@ function FolioScanApp() {
   }, [aiPrefs]);
 
   useEffect(() => {
+    let active = true;
     const unsub = initWorkspaceAuth(
       (u, token) => {
         setUser(u);
         setAccessToken(token);
+        if (!token && navigator.onLine) {
+          void trySilentWorkspaceTokenRefresh(u.uid, u.email).then((refreshed) => {
+            if (active && refreshed && userRef.current?.uid === u.uid && !accessTokenRef.current) {
+              setAccessToken(refreshed);
+            }
+          });
+        }
       },
       () => {
         setUser(null);
@@ -250,41 +311,120 @@ function FolioScanApp() {
         setSyncStatus('idle');
       }
     );
-    return unsub;
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   const syncNowToDrive = useCallback(
-    async (
+    (
       uid: string,
       token: string,
       nextTheme: 'light' | 'dark',
       nextDocs: ScannedDocument[],
       nextPrefs: LocalAiPreferences
-    ) => {
-      setSyncStatus('syncing');
-      try {
-        const payload = await buildCloudSyncPayload({
-          uid,
-          theme: nextTheme,
-          documents: nextDocs,
-          aiPrefs: nextPrefs,
-        });
-        await saveDriveSyncState(token, payload);
-        clearPendingDriveSync(uid);
-        setHasPendingSync(false);
-        setSyncStatus('synced');
-        setLastSyncedAt(payload.updatedAt);
-      } catch (err) {
-        setPendingDriveSync(uid);
-        setHasPendingSync(true);
-        if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
-          clearCachedWorkspaceToken();
-          setAccessToken(null);
+    ): Promise<void> => {
+      const run = async () => {
+        if (userRef.current?.uid !== uid || !accessTokenRef.current) return;
+        setSyncStatus('syncing');
+        try {
+          // Read-merge-write: preserve any scans pushed from another device (e.g. mobile -> PC)
+          // while honoring explicit deletions tracked via tombstones.
+          let localTombstones = loadLocalDeletedTombstones();
+          let mergedDocs = nextDocs;
+          let resolvedTheme = nextTheme;
+          let resolvedPrefs = nextPrefs;
+
+          const remote = await loadDriveSyncState(token).catch((err) => {
+            if (err instanceof Error && err.message === 'AUTH_EXPIRED') throw err;
+            return null;
+          });
+
+          if (remote) {
+            localTombstones = mergeDeletedTombstones(localTombstones, remote.deletedDocIds);
+            saveLocalDeletedTombstones(localTombstones);
+            mergedDocs = mergeDocumentsForAccount(
+              nextDocs,
+              Array.isArray(remote.documents) ? remote.documents : [],
+              true,
+              localTombstones
+            );
+            const curSig = computeDocsSyncSignature(nextDocs);
+            const mergedSig = computeDocsSyncSignature(mergedDocs);
+            if (curSig !== mergedSig && userRef.current?.uid === uid) {
+              idbMutationSeqRef.current += 1;
+              docsRef.current = mergedDocs;
+              setDocs(mergedDocs);
+            }
+            resolvedPrefs = await resolveSyncedAiPreferences(remote.aiConfig, nextPrefs, uid);
+            const remoteAiTs = Date.parse(remote.aiConfig?.updatedAt || '') || 0;
+            const localAiTs = Date.parse(nextPrefs.updatedAt || '') || 0;
+            if (remoteAiTs > localAiTs && userRef.current?.uid === uid) {
+              aiPrefsRef.current = resolvedPrefs;
+              setAiPrefs(resolvedPrefs);
+            }
+          }
+
+          const payload = await buildCloudSyncPayload({
+            uid,
+            theme: resolvedTheme,
+            documents: mergedDocs,
+            deletedDocIds: localTombstones,
+            aiPrefs: resolvedPrefs,
+          });
+          await saveDriveSyncState(token, payload);
+          clearPendingDriveSync(uid);
+          setHasPendingSync(false);
+          lastRemoteCheckRef.current = Date.now();
+          setSyncStatus('synced');
+          setLastSyncedAt(payload.updatedAt);
+        } catch (err) {
+          setPendingDriveSync(uid);
+          setHasPendingSync(true);
+          if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+            clearCachedWorkspaceToken();
+            const curUser = userRef.current;
+            if (curUser && navigator.onLine) {
+              const refreshed = await trySilentWorkspaceTokenRefresh(curUser.uid, curUser.email);
+              if (refreshed && userRef.current?.uid === uid) {
+                setAccessToken(refreshed);
+                return;
+              }
+            }
+            setAccessToken(null);
+          }
+          setSyncStatus('error');
         }
-        setSyncStatus('error');
-      }
+      };
+
+      syncChainRef.current = syncChainRef.current.then(run, run);
+      return syncChainRef.current;
     },
     []
+  );
+
+  const scheduleImmediateSync = useCallback(
+    (nextDocsOverride?: ScannedDocument[]) => {
+      if (immediateSyncTimerRef.current) {
+        window.clearTimeout(immediateSyncTimerRef.current);
+      }
+      immediateSyncTimerRef.current = window.setTimeout(() => {
+        immediateSyncTimerRef.current = null;
+        const curUser = userRef.current;
+        const curToken = accessTokenRef.current;
+        if (!curUser || !curToken || !navigator.onLine) return;
+        if (cloudHydratedUidRef.current !== curUser.uid) return;
+        void syncNowToDrive(
+          curUser.uid,
+          curToken,
+          themeRef.current,
+          nextDocsOverride ?? docsRef.current,
+          aiPrefsRef.current
+        );
+      }, 30);
+    },
+    [syncNowToDrive]
   );
 
   useEffect(() => {
@@ -320,16 +460,20 @@ function FolioScanApp() {
 
         idbMutationSeqRef.current += 1;
         const localEdited = hasLocalLibraryEdits() || hasPendingDriveSync(user.uid);
+        let tombstones = loadLocalDeletedTombstones();
         let resolvedDocs = prepareLocalDocsForAccount(docsRef.current, localEdited);
         let resolvedTheme = themeRef.current;
         let resolvedPrefs = aiPrefsRef.current;
 
         if (cloud) {
           const cloudDocs = Array.isArray(cloud.documents) ? cloud.documents : [];
+          tombstones = mergeDeletedTombstones(tombstones, cloud.deletedDocIds);
+          saveLocalDeletedTombstones(tombstones);
           resolvedDocs = mergeDocumentsForAccount(
             docsRef.current,
             cloudDocs,
-            localEdited
+            localEdited,
+            tombstones
           );
           if (cloud.theme === 'dark' || cloud.theme === 'light') {
             resolvedTheme = cloud.theme;
@@ -341,25 +485,21 @@ function FolioScanApp() {
           );
           if (cancelled) return;
 
+          docsRef.current = resolvedDocs;
           setDocs(resolvedDocs);
           setTheme(resolvedTheme);
           setAiPrefs(resolvedPrefs);
           setLastSyncedAt(cloud.updatedAt || new Date().toISOString());
 
-          // Immediately flush back to Drive if local scans or multi-folder merge added/updated documents
-          const cloudSig = cloudDocs
-            .map((d) => `${d.id}:${d.updatedAt || d.createdAt}`)
-            .sort()
-            .join('|');
-          const resolvedSig = resolvedDocs
-            .map((d) => `${d.id}:${d.updatedAt || d.createdAt}`)
-            .sort()
-            .join('|');
+          // Immediately flush back to Drive if local scans, deletes, or multi-folder merge changed documents
+          const cloudSig = computeDocsSyncSignature(cloudDocs);
+          const resolvedSig = computeDocsSyncSignature(resolvedDocs);
           if (localEdited || cloudSig !== resolvedSig) {
             const mergedPayload = await buildCloudSyncPayload({
               uid: user.uid,
               theme: resolvedTheme,
               documents: resolvedDocs,
+              deletedDocIds: tombstones,
               aiPrefs: resolvedPrefs,
             });
             await saveDriveSyncState(accessToken, mergedPayload);
@@ -371,11 +511,13 @@ function FolioScanApp() {
           setHasPendingSync(false);
         } else {
           // Initialize Drive FolioScan sync file on first connection (never uploading starter demo docs)
+          docsRef.current = resolvedDocs;
           setDocs(resolvedDocs);
           const initialPayload = await buildCloudSyncPayload({
             uid: user.uid,
             theme: resolvedTheme,
             documents: resolvedDocs,
+            deletedDocIds: tombstones,
             aiPrefs: resolvedPrefs,
           });
           await saveDriveSyncState(accessToken, initialPayload);
@@ -406,7 +548,7 @@ function FolioScanApp() {
     };
   }, [user, accessToken, isOnline, cloudHydratedUid, wipeLocalSessionState]);
 
-  // Debounced background sync to Google Drive whenever docs, theme, or encrypted AI config changes
+  // Background sync to Google Drive whenever docs, theme, or encrypted AI config changes
   useEffect(() => {
     if (!user) return;
     if (!accessToken || !isOnline) {
@@ -420,57 +562,119 @@ function FolioScanApp() {
 
     const timer = window.setTimeout(() => {
       void syncNowToDrive(user.uid, accessToken, theme, docs, aiPrefs);
-    }, 1200);
+    }, 450);
 
     return () => window.clearTimeout(timer);
   }, [user, accessToken, isOnline, cloudHydratedUid, theme, docs, aiPrefs, syncNowToDrive]);
 
-  // Pull newer remote updates from another device when user switches back to this tab/device
+  // Flush any pending local edits immediately when leaving/backgrounding mobile browser + pull live remote changes
   useEffect(() => {
     if (!user || !accessToken || !isOnline || cloudHydratedUid !== user.uid) return;
 
-    const pullRemoteUpdates = () => {
+    const pullRemoteUpdates = (force = false) => {
       if (document.visibilityState === 'hidden') return;
-      if (Date.now() - lastRemoteCheckRef.current < 20_000) return;
+      if (!force && Date.now() - lastRemoteCheckRef.current < 5_000) return;
       lastRemoteCheckRef.current = Date.now();
-      void (async () => {
+      const uid = user.uid;
+      const runPull = async () => {
+        if (userRef.current?.uid !== uid || !accessTokenRef.current) return;
+        const curToken = accessTokenRef.current;
         try {
-          const cloud = await loadDriveSyncState(accessToken);
+          const cloud = await loadDriveSyncState(curToken);
           if (!cloud || !Array.isArray(cloud.documents)) return;
+          const tombstones = mergeDeletedTombstones(loadLocalDeletedTombstones(), cloud.deletedDocIds);
+          saveLocalDeletedTombstones(tombstones);
+          const localHasEdits = hasLocalLibraryEdits() || hasPendingDriveSync(uid);
           const merged = mergeDocumentsForAccount(
             docsRef.current,
             cloud.documents,
-            hasLocalLibraryEdits() || hasPendingDriveSync(user.uid)
+            localHasEdits,
+            tombstones
           );
-          const curSig = docsRef.current
-            .map((d) => `${d.id}:${d.updatedAt || d.createdAt}`)
-            .sort()
-            .join('|');
-          const nextSig = merged
-            .map((d) => `${d.id}:${d.updatedAt || d.createdAt}`)
-            .sort()
-            .join('|');
-          if (curSig !== nextSig) {
+          const curSig = computeDocsSyncSignature(docsRef.current);
+          const nextSig = computeDocsSyncSignature(merged);
+          const cloudSig = computeDocsSyncSignature(cloud.documents);
+          if (curSig !== nextSig && userRef.current?.uid === uid) {
             idbMutationSeqRef.current += 1;
+            docsRef.current = merged;
             setDocs(merged);
             setLastSyncedAt(cloud.updatedAt || new Date().toISOString());
+          }
+          if ((cloud.theme === 'dark' || cloud.theme === 'light') && cloud.theme !== themeRef.current) {
+            const remoteTs = Date.parse(cloud.updatedAt || '') || 0;
+            if (remoteTs > lastRemoteCheckRef.current - 60_000 && !hasPendingDriveSync(uid)) {
+              themeRef.current = cloud.theme;
+              setTheme(cloud.theme);
+            }
+          }
+          const resolvedPrefs = await resolveSyncedAiPreferences(cloud.aiConfig, aiPrefsRef.current, uid);
+          const remoteAiTs = Date.parse(cloud.aiConfig?.updatedAt || '') || 0;
+          const localAiTs = Date.parse(aiPrefsRef.current.updatedAt || '') || 0;
+          if (remoteAiTs > localAiTs && userRef.current?.uid === uid) {
+            aiPrefsRef.current = resolvedPrefs;
+            setAiPrefs(resolvedPrefs);
+          }
+          // If local had pending changes or merged result differs from Drive, write unified copy back
+          if (hasPendingDriveSync(uid) || cloudSig !== nextSig) {
+            const unifiedPayload = await buildCloudSyncPayload({
+              uid,
+              theme: themeRef.current,
+              documents: merged,
+              deletedDocIds: tombstones,
+              aiPrefs: resolvedPrefs,
+            });
+            await saveDriveSyncState(curToken, unifiedPayload);
+            clearPendingDriveSync(uid);
+            setHasPendingSync(false);
+            setLastSyncedAt(unifiedPayload.updatedAt);
+            setSyncStatus('synced');
           }
         } catch (err) {
           if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
             clearCachedWorkspaceToken();
+            const refreshed = await trySilentWorkspaceTokenRefresh(uid, userRef.current?.email);
+            if (refreshed && userRef.current?.uid === uid) {
+              setAccessToken(refreshed);
+              return;
+            }
             setAccessToken(null);
           }
         }
-      })();
+      };
+      syncChainRef.current = syncChainRef.current.then(runPull, runPull);
     };
 
-    window.addEventListener('focus', pullRemoteUpdates);
-    document.addEventListener('visibilitychange', pullRemoteUpdates);
-    return () => {
-      window.removeEventListener('focus', pullRemoteUpdates);
-      document.removeEventListener('visibilitychange', pullRemoteUpdates);
+    const onVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        if (hasLocalLibraryEdits() || hasPendingDriveSync(user.uid)) {
+          void syncNowToDrive(user.uid, accessToken, themeRef.current, docsRef.current, aiPrefsRef.current);
+        }
+      } else {
+        pullRemoteUpdates(true);
+      }
     };
-  }, [user, accessToken, isOnline, cloudHydratedUid]);
+
+    const onPageHide = () => {
+      if (hasLocalLibraryEdits() || hasPendingDriveSync(user.uid)) {
+        void syncNowToDrive(user.uid, accessToken, themeRef.current, docsRef.current, aiPrefsRef.current);
+      }
+    };
+
+    const onFocusOrOnline = () => pullRemoteUpdates(true);
+    const pollInterval = window.setInterval(() => pullRemoteUpdates(false), 15_000);
+
+    window.addEventListener('focus', onFocusOrOnline);
+    window.addEventListener('online', onFocusOrOnline);
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibilityOrHide);
+    return () => {
+      window.clearInterval(pollInterval);
+      window.removeEventListener('focus', onFocusOrOnline);
+      window.removeEventListener('online', onFocusOrOnline);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibilityOrHide);
+    };
+  }, [user, accessToken, isOnline, cloudHydratedUid, syncNowToDrive]);
 
   // Automatically rectify unrectified starter sample scans once so every card looks crisp & flatbed-straight
   useEffect(() => {
@@ -605,19 +809,23 @@ function FolioScanApp() {
       await syncNowToDrive(user.uid, freshToken, theme, docs, aiPrefs);
       return;
     }
-    // Pull and merge remote changes before pushing local state
+    // Pull and merge remote changes with tombstones before pushing local state
     try {
       setSyncStatus('syncing');
       const cloud = await loadDriveSyncState(accessToken);
+      const tombstones = mergeDeletedTombstones(loadLocalDeletedTombstones(), cloud?.deletedDocIds);
+      saveLocalDeletedTombstones(tombstones);
       const merged = cloud && Array.isArray(cloud.documents)
         ? mergeDocumentsForAccount(
             docsRef.current,
             cloud.documents,
-            hasLocalLibraryEdits() || hasPendingDriveSync(user.uid)
+            hasLocalLibraryEdits() || hasPendingDriveSync(user.uid),
+            tombstones
           )
         : docsRef.current;
       if (merged !== docsRef.current) {
         idbMutationSeqRef.current += 1;
+        docsRef.current = merged;
         setDocs(merged);
       }
       await syncNowToDrive(user.uid, accessToken, theme, merged, aiPrefs);
@@ -667,16 +875,18 @@ function FolioScanApp() {
 
   const applyPromotedCategories = (rawCategory: string, promotedIds: string[]) => {
     const targetCat = normalizeCategoryTag(rawCategory);
-    if (targetCat === 'Autre' || promotedIds.length === 0) return;
+    if (targetCat === 'Autre' || isBroadCatchAllCategory(targetCat) || promotedIds.length === 0) return;
     const promotedSet = new Set(promotedIds);
+    idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
-    setDocs((prev) =>
-      prev.map((d) =>
-        promotedSet.has(d.id) && d.category === 'Autre'
-          ? { ...d, category: targetCat, updatedAt: new Date().toISOString() }
-          : d
-      )
+    const nextDocs = docsRef.current.map((d) =>
+      promotedSet.has(d.id) && d.category === 'Autre'
+        ? { ...d, category: targetCat, updatedAt: new Date().toISOString() }
+        : d
     );
+    docsRef.current = nextDocs;
+    setDocs(nextDocs);
+    scheduleImmediateSync(nextDocs);
   };
 
   // Automatic emergent AI clustering: whenever >= 2 documents sit in 'Autre', check if they form a shared theme
@@ -715,7 +925,8 @@ function FolioScanApp() {
           const cat = normalizeCategoryTag(g.category);
           if (cat === 'Autre') continue;
           const validIds = Array.isArray(g.docIds) ? g.docIds : [];
-          if (validIds.length >= 2 || (validIds.length >= 1 && existingSet.has(cat.toLowerCase()))) {
+          if (isBroadCatchAllCategory(cat) && validIds.length < 2) continue;
+          if (validIds.length >= 2 || (validIds.length >= 1 && existingSet.has(cat.toLowerCase()) && !isBroadCatchAllCategory(cat))) {
             for (const id of validIds) assignments.set(id, cat);
             if (!existingSet.has(cat.toLowerCase()) && !createdLabel) {
               createdLabel = cat;
@@ -724,15 +935,17 @@ function FolioScanApp() {
         }
 
         if (assignments.size > 0 && !cancelled) {
+          idbMutationSeqRef.current += 1;
           markLocalLibraryTouched();
-          setDocs((prev) =>
-            prev.map((d) => {
-              const nextCat = assignments.get(d.id);
-              return nextCat && d.category === 'Autre'
-                ? { ...d, category: nextCat, updatedAt: new Date().toISOString() }
-                : d;
-            })
-          );
+          const nextDocs = docsRef.current.map((d) => {
+            const nextCat = assignments.get(d.id);
+            return nextCat && d.category === 'Autre'
+              ? { ...d, category: nextCat, updatedAt: new Date().toISOString() }
+              : d;
+          });
+          docsRef.current = nextDocs;
+          setDocs(nextDocs);
+          scheduleImmediateSync(nextDocs);
           if (createdLabel) {
             showToast(`Nouvelle catégorie détectée : ${createdLabel}`);
           }
@@ -746,7 +959,7 @@ function FolioScanApp() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [docs, existingCategories, isOnline, showToast]);
+  }, [docs, existingCategories, isOnline, scheduleImmediateSync, showToast]);
 
   const handleSaveNewDoc = (doc: ScannedDocument) => {
     idbMutationSeqRef.current += 1;
@@ -755,11 +968,14 @@ function FolioScanApp() {
       setPendingDriveSync(user.uid);
       setHasPendingSync(true);
     }
+    const nextDocs = [doc, ...docsRef.current];
+    docsRef.current = nextDocs;
     // Mount DocumentEditorModal immediately underneath ScannerView so the crossfade never flashes the home screen
-    setDocs((prev) => [doc, ...prev]);
+    setDocs(nextDocs);
     setEditorFromScanner(true);
     setActiveDocId(doc.id);
     setPendingImportFiles([]);
+    scheduleImmediateSync(nextDocs);
     window.requestAnimationFrame(() => {
       setScannerOpen(false);
     });
@@ -782,7 +998,10 @@ function FolioScanApp() {
       setPendingDriveSync(user.uid);
       setHasPendingSync(true);
     }
-    setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+    const nextDocs = docsRef.current.map((d) => (d.id === updated.id ? updated : d));
+    docsRef.current = nextDocs;
+    setDocs(nextDocs);
+    scheduleImmediateSync(nextDocs);
   };
 
   const handlePatchDoc = (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => {
@@ -792,19 +1011,126 @@ function FolioScanApp() {
       setPendingDriveSync(user.uid);
       setHasPendingSync(true);
     }
-    setDocs((prev) => prev.map((d) => (d.id === docId ? updater(d) : d)));
+    const nextDocs = docsRef.current.map((d) => (d.id === docId ? updater(d) : d));
+    docsRef.current = nextDocs;
+    setDocs(nextDocs);
+    scheduleImmediateSync(nextDocs);
   };
 
-  const handleDeleteDoc = (id: string) => {
+  const handleToggleStar = (docId: string) => {
+    const match = docsRef.current.find((d) => d.id === docId);
+    if (!match) return;
+    const nextStarred = !Boolean(match.starred);
+    handlePatchDoc(docId, (prev) => ({
+      ...prev,
+      starred: nextStarred,
+      updatedAt: new Date().toISOString(),
+    }));
+    showToast(nextStarred ? 'Ajouté aux favoris.' : 'Retiré des favoris.');
+  };
+
+  const handleReplaceDocs = (updater: (prev: ScannedDocument[]) => ScannedDocument[]) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     if (user?.uid && (!accessToken || !isOnline)) {
       setPendingDriveSync(user.uid);
       setHasPendingSync(true);
     }
-    setDocs((prev) => prev.filter((d) => d.id !== id));
+    const prevDocs = docsRef.current;
+    const prevById = new Map(prevDocs.map((d) => [d.id, d]));
+    const rawNext = updater(prevDocs);
+    const nextIds = new Set(rawNext.map((d) => d.id));
+
+    const removedDocs = prevDocs.filter((d) => !nextIds.has(d.id));
+    for (const removed of removedDocs) {
+      recordLocalDeletedTombstone(removed.id);
+    }
+    if (removedDocs.length > 0) {
+      setRecentDeletion({
+        id: `del-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        docs: removedDocs,
+        expiresAt: Date.now() + 60_000,
+      });
+    }
+
+    const restoredIds = rawNext.filter((d) => !prevById.has(d.id)).map((d) => d.id);
+    let normalizedNext = rawNext;
+    if (restoredIds.length > 0) {
+      removeLocalDeletedTombstone(restoredIds);
+      const restoredSet = new Set(restoredIds);
+      const restoredAt = new Date().toISOString();
+      normalizedNext = rawNext.map((d) =>
+        restoredSet.has(d.id) ? { ...d, updatedAt: restoredAt } : d
+      );
+      setRecentDeletion((cur) => {
+        if (!cur) return null;
+        const remaining = cur.docs.filter((d) => !restoredSet.has(d.id));
+        return remaining.length > 0 ? { ...cur, docs: remaining } : null;
+      });
+    }
+
+    docsRef.current = normalizedNext;
+    setDocs(normalizedNext);
+    scheduleImmediateSync(normalizedNext);
+  };
+
+  const handleDeleteDoc = (id: string) => {
+    const deletedDoc = docsRef.current.find((d) => d.id === id) ?? null;
+    idbMutationSeqRef.current += 1;
+    markLocalLibraryTouched();
+    recordLocalDeletedTombstone(id);
+    if (user?.uid && (!accessToken || !isOnline)) {
+      setPendingDriveSync(user.uid);
+      setHasPendingSync(true);
+    }
+    const nextDocs = docsRef.current.filter((d) => d.id !== id);
+    docsRef.current = nextDocs;
+    setDocs(nextDocs);
     setActiveDocId(null);
-    showToast('Document supprimé.');
+    scheduleImmediateSync(nextDocs);
+    if (deletedDoc) {
+      setRecentDeletion({
+        id: `del-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        docs: [deletedDoc],
+        expiresAt: Date.now() + 60_000,
+      });
+    } else {
+      showToast('Document supprimé.');
+    }
+  };
+
+  const handleRestoreRecentDeletion = () => {
+    if (!recentDeletion || Date.now() > recentDeletion.expiresAt) {
+      setRecentDeletion(null);
+      showToast('Délai de restauration de 60 secondes expiré.', 'error');
+      return;
+    }
+    const restoredDocs = recentDeletion.docs;
+    const restoredIds = restoredDocs.map((d) => d.id);
+    removeLocalDeletedTombstone(restoredIds);
+    const nowIso = new Date().toISOString();
+    const existingIds = new Set(docsRef.current.map((d) => d.id));
+    const toInsert = restoredDocs
+      .filter((d) => !existingIds.has(d.id))
+      .map((d) => ({ ...d, updatedAt: nowIso }));
+    if (toInsert.length > 0) {
+      idbMutationSeqRef.current += 1;
+      markLocalLibraryTouched();
+      if (user?.uid && (!accessToken || !isOnline)) {
+        setPendingDriveSync(user.uid);
+        setHasPendingSync(true);
+      }
+      const nextDocs = [...toInsert, ...docsRef.current];
+      docsRef.current = nextDocs;
+      setDocs(nextDocs);
+      scheduleImmediateSync(nextDocs);
+    }
+    setRecentDeletion(null);
+    showToast(
+      restoredDocs.length > 1
+        ? `${restoredDocs.length} documents restaurés.`
+        : `« ${restoredDocs[0].title} » restauré.`
+    );
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -888,12 +1214,15 @@ function FolioScanApp() {
           tags: Array.isArray(r.tags) ? r.tags : [],
         };
         markLocalLibraryTouched();
-        setDocs((prev) => [newDoc, ...prev]);
+        const nextDocs = [newDoc, ...docsRef.current];
+        docsRef.current = nextDocs;
+        setDocs(nextDocs);
         if (promotedIds.length > 0 && resolvedCat !== 'Autre') {
           applyPromotedCategories(resolvedCat, promotedIds);
         }
         lastImportedId = newDoc.id;
       }
+      scheduleImmediateSync();
       if (lastImportedId && imageFiles.length === 0) {
         setActiveDocId(lastImportedId);
       }
@@ -937,7 +1266,11 @@ function FolioScanApp() {
   const filteredDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
     let list = docs.filter((d) => {
-      if (category !== 'Tous' && d.category !== category) return false;
+      if (category === 'Favoris') {
+        if (!d.starred) return false;
+      } else if (category !== 'Tous' && d.category !== category) {
+        return false;
+      }
       if (!q || semanticOrder) return true;
       return (
         d.title.toLowerCase().includes(q) ||
@@ -960,12 +1293,12 @@ function FolioScanApp() {
   );
 
   const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = { Tous: docs.length };
+    const counts: Record<string, number> = { Tous: docs.length, Favoris: starredCount };
     for (const d of docs) {
       counts[d.category] = (counts[d.category] || 0) + 1;
     }
     return counts;
-  }, [docs]);
+  }, [docs, starredCount]);
 
   return (
     <div className="relative min-h-screen bg-[#F7F6F3] dark:bg-[#101012] text-[#141413] dark:text-[#F5F4F0] flex flex-col overflow-x-clip">
@@ -1184,6 +1517,13 @@ function FolioScanApp() {
                       className="absolute inset-0 -z-10 rounded-full bg-[#141413] dark:bg-[#F5F4F0] shadow-xs"
                     />
                   )}
+                  {cat === 'Favoris' && (
+                    <Star
+                      className={`w-3 h-3 shrink-0 ${
+                        active ? 'fill-[#FBBF24] text-[#FBBF24]' : 'fill-[#F59E0B] text-[#F59E0B]'
+                      }`}
+                    />
+                  )}
                   <span>{cat}</span>
                   {count > 0 && (
                     <span
@@ -1218,10 +1558,9 @@ function FolioScanApp() {
             {filteredDocs.map((doc, idx) => {
               const cover = doc.pages[0]?.translatedDataUrl || doc.pages[0]?.processedDataUrl || doc.pages[0]?.rawDataUrl;
               return (
-                <motion.button
+                <motion.div
                   key={doc.id}
                   layout
-                  type="button"
                   initial={{ opacity: 0, y: 14, scale: 0.97 }}
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   transition={{
@@ -1230,61 +1569,75 @@ function FolioScanApp() {
                     ease: [0.22, 1, 0.36, 1],
                   }}
                   whileHover={{ y: -3, transition: { type: 'spring', stiffness: 380, damping: 26 } }}
-                  whileTap={{ scale: 0.97 }}
-                  onClick={() => {
-                    setEditorFromScanner(false);
-                    setActiveDocId(doc.id);
-                  }}
-                  className="group text-left rounded-2xl bg-white/95 dark:bg-[#18181B]/95 border border-[#E5E2DB] dark:border-white/[0.08] overflow-hidden hover:border-[#9B72CB]/45 dark:hover:border-[#9B72CB]/55 hover:shadow-[0_18px_40px_rgba(20,20,19,0.12)] dark:hover:shadow-[0_20px_44px_rgba(0,0,0,0.45)] transition-all duration-300 cursor-pointer flex flex-col"
+                  className="group relative rounded-2xl bg-white/95 dark:bg-[#18181B]/95 border border-[#E5E2DB] dark:border-white/[0.08] overflow-hidden hover:border-[#9B72CB]/45 dark:hover:border-[#9B72CB]/55 hover:shadow-[0_18px_40px_rgba(20,20,19,0.12)] dark:hover:shadow-[0_20px_44px_rgba(0,0,0,0.45)] transition-all duration-300 flex flex-col"
                 >
-                  <div className="aspect-[3/4] w-full bg-[#EFEDE8] dark:bg-[#222226] overflow-hidden relative">
-                    {cover ? (
-                      <img
-                        src={cover}
-                        alt={doc.title}
-                        decoding="async"
-                        className="w-full h-full object-cover group-hover:scale-[1.035] transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center p-4 text-center text-xs text-[#78716C]">
-                        {doc.summary || doc.title}
-                      </div>
-                    )}
-                    {doc.starred && (
-                      <span
-                        aria-label="Document favori"
-                        className="absolute top-2 right-2 w-6 h-6 rounded-full bg-black/55 text-[#FBBF24] flex items-center justify-center backdrop-blur-xs"
-                      >
-                        <Star className="w-3.5 h-3.5 fill-current" />
-                      </span>
-                    )}
-                    {doc.pages.length > 1 && (
-                      <span className="absolute bottom-2 right-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-mono text-white">
-                        {doc.pages.length} p.
-                      </span>
-                    )}
-                  </div>
-                  <div className="p-3 space-y-0.5">
-                    <h2 className="text-sm font-semibold text-[#141413] dark:text-[#F5F4F0] truncate">
-                      {doc.title}
-                    </h2>
-                    <p className="text-[11px] font-mono text-[#78716C] dark:text-[#A8A29E] truncate flex items-center gap-1.5">
-                      {(isAnyChatRunning(doc.id) || isDocTranslating(doc.id)) && (
-                        <span
-                          aria-label={isDocTranslating(doc.id) ? 'Traduction en cours' : 'Analyse en cours'}
-                          className="w-2 h-2 rounded-full bg-[#D94126] animate-pulse shrink-0"
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditorFromScanner(false);
+                      setActiveDocId(doc.id);
+                    }}
+                    className="w-full flex-1 text-left flex flex-col cursor-pointer focus:outline-none"
+                  >
+                    <div className="aspect-[3/4] w-full bg-[#EFEDE8] dark:bg-[#222226] overflow-hidden relative">
+                      {cover ? (
+                        <img
+                          src={cover}
+                          alt={doc.title}
+                          decoding="async"
+                          className="w-full h-full object-cover group-hover:scale-[1.035] transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]"
                         />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center p-4 text-center text-xs text-[#78716C]">
+                          {doc.summary || doc.title}
+                        </div>
                       )}
-                      <span className="truncate">
-                        {isDocTranslating(doc.id)
-                          ? 'Traduction en cours…'
-                          : isAnyChatRunning(doc.id)
-                          ? 'Analyse en cours…'
-                          : `${formatShortDate(doc.updatedAt)} · ${formatBytes(doc.sizeBytes)}`}
-                      </span>
-                    </p>
-                  </div>
-                </motion.button>
+                      {doc.pages.length > 1 && (
+                        <span className="absolute bottom-2 right-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-mono text-white">
+                          {doc.pages.length} p.
+                        </span>
+                      )}
+                    </div>
+                    <div className="p-3 space-y-0.5">
+                      <h2 className="text-sm font-semibold text-[#141413] dark:text-[#F5F4F0] truncate">
+                        {doc.title}
+                      </h2>
+                      <p className="text-[11px] font-mono text-[#78716C] dark:text-[#A8A29E] truncate flex items-center gap-1.5">
+                        {(isAnyChatRunning(doc.id) || isDocTranslating(doc.id)) && (
+                          <span
+                            aria-label={isDocTranslating(doc.id) ? 'Traduction en cours' : 'Analyse en cours'}
+                            className="w-2 h-2 rounded-full bg-[#D94126] animate-pulse shrink-0"
+                          />
+                        )}
+                        <span className="truncate">
+                          {isDocTranslating(doc.id)
+                            ? 'Traduction en cours…'
+                            : isAnyChatRunning(doc.id)
+                            ? 'Analyse en cours…'
+                            : `${formatShortDate(doc.updatedAt)} · ${formatBytes(doc.sizeBytes)}`}
+                        </span>
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleStar(doc.id);
+                    }}
+                    aria-label={doc.starred ? `Retirer ${doc.title} des favoris` : `Ajouter ${doc.title} aux favoris`}
+                    aria-pressed={Boolean(doc.starred)}
+                    data-testid={`card-star-${doc.id}`}
+                    className={`absolute top-2 right-2 z-10 w-8 h-8 rounded-full flex items-center justify-center backdrop-blur-xs transition cursor-pointer ${
+                      doc.starred
+                        ? 'bg-black/60 text-[#FBBF24] opacity-100 shadow-xs'
+                        : 'bg-black/35 text-white/90 opacity-85 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-black/55 hover:text-[#FBBF24]'
+                    }`}
+                  >
+                    <Star className={`w-4 h-4 ${doc.starred ? 'fill-current' : ''}`} />
+                  </button>
+                </motion.div>
               );
             })}
           </section>
@@ -1349,10 +1702,7 @@ function FolioScanApp() {
             existingCategories={existingCategories}
             galleryContext={galleryContext}
             onPromotedDocs={applyPromotedCategories}
-            onReplaceDocs={(updater) => {
-              markLocalLibraryTouched();
-              setDocs(updater);
-            }}
+            onReplaceDocs={handleReplaceDocs}
             onOpenDocument={(id) => {
               setEditorFromScanner(false);
               setActiveDocId(id);
@@ -1383,10 +1733,7 @@ function FolioScanApp() {
         existingCategories={existingCategories}
         galleryContext={galleryContext}
         onClose={() => setGalleryAssistantOpen(false)}
-        onReplaceDocs={(updater) => {
-          markLocalLibraryTouched();
-          setDocs(updater);
-        }}
+        onReplaceDocs={handleReplaceDocs}
         onOpenDocument={(id) => {
           setEditorFromScanner(false);
           setActiveDocId(id);
@@ -1418,6 +1765,55 @@ function FolioScanApp() {
         onConfirm={() => void handleConfirmPurgeAllData()}
         onCancel={() => setConfirmPurgeOpen(false)}
       />
+
+      {/* Global 60-Second Undo Banner for Deleted Documents */}
+      <AnimatePresence>
+        {recentDeletion && deletionSecondsLeft > 0 && (
+          <motion.div
+            key={recentDeletion.id}
+            initial={{ opacity: 0, y: 20, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.96 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 30 }}
+            role="status"
+            data-testid="restore-deleted-banner"
+            className="fixed bottom-[max(5.5rem,calc(env(safe-area-inset-bottom)+4.75rem))] sm:bottom-6 left-1/2 -translate-x-1/2 z-[75] w-[min(420px,calc(100vw-2rem))] flex items-center justify-between gap-2.5 rounded-2xl px-3.5 py-2.5 border border-[#10B981]/35 bg-white/97 dark:bg-[#19191E]/97 backdrop-blur-xl text-[#141413] dark:text-[#F5F4F0] text-xs shadow-[0_18px_45px_rgba(0,0,0,0.18)]"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Trash2 className="w-4 h-4 shrink-0 text-[#10B981]" />
+              <div className="min-w-0">
+                <p className="font-semibold truncate">
+                  {recentDeletion.docs.length > 1
+                    ? `${recentDeletion.docs.length} documents supprimés`
+                    : 'Document supprimé'}
+                </p>
+                <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA] truncate">
+                  {recentDeletion.docs.map((d) => d.title).join(', ')}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleRestoreRecentDeletion}
+                data-testid="restore-deleted-button"
+                className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl text-[11px] font-semibold text-[#141413] dark:text-[#F5F4F0] bg-[#EFEDE8] dark:bg-[#2A2A32] hover:bg-[#E5E2DB] dark:hover:bg-[#34343D] transition cursor-pointer"
+              >
+                <Undo2 className="w-3.5 h-3.5 text-[#10B981]" />
+                <span>Restaurer ({deletionSecondsLeft}s)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecentDeletion(null)}
+                aria-label="Fermer"
+                className="w-7 h-7 rounded-lg flex items-center justify-center text-[#78716C] hover:text-[#141413] dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Minimal Top-Center Toast (never obscures bottom action sheets or Sign-In button) */}
       <AnimatePresence>

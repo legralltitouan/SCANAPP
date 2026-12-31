@@ -4,6 +4,7 @@ import {
   buildModelCascadeCandidates,
   classifyGeminiError,
   extractJsonObject,
+  extractJsonObjectOrRecoverBlocks,
   formatCascadeExhaustedMessage,
   getSafeThinkingLevel,
   isDeprecatedModel,
@@ -120,4 +121,19 @@ test('formatCascadeExhaustedMessage returns helpful French guidance', () => {
   assert.match(formatCascadeExhaustedMessage('quota', '429', false), /Quota temporairement atteint/);
   assert.match(formatCascadeExhaustedMessage('auth', '401', true), /clé API Gemini semble invalide/);
   assert.match(formatCascadeExhaustedMessage('overload', '503', false), /surchargés/);
+});
+
+test('extractJsonObjectOrRecoverBlocks salvages completed OCR blocks when dense CJK JSON truncates mid-stream', () => {
+  const truncated = `\`\`\`json
+{"title":"Demande dossier médical","category":"Santé","language":"Chinois","summary":"Formulaire hospitalier.","blocks":[
+  {"text":"臺大醫院病歷摘要及複製本申請書","box":[40,180,82,820],"bold":true},
+  {"text":"一、領件時請備妥相關證件：","box":[110,90,132,390]},
+  {"text":"二、作業程序及領件時間：","box":[360,90,382,380]`;
+  const recovered = extractJsonObjectOrRecoverBlocks(truncated);
+  assert.equal(recovered.title, 'Demande dossier médical');
+  assert.equal(recovered.category, 'Santé');
+  assert.equal(Array.isArray(recovered.blocks), true);
+  assert.equal(recovered.blocks.length, 2);
+  assert.equal(recovered.blocks[0].text, '臺大醫院病歷摘要及複製本申請書');
+  assert.ok(recovered.ocrText.includes('一、領件時請備妥相關證件：'));
 });

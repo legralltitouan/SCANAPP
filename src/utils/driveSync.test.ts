@@ -214,3 +214,116 @@ test('fitPayloadWithinSyncLimit strips redundant rawDataUrl only when JSON excee
   assert.equal(compacted.documents[0].pages[0].processedDataUrl, 'data:image/jpeg;base64,PROCESSED');
 });
 
+import {
+  computeDocsSyncSignature,
+  normalizeDeletedTombstones,
+  recordLocalDeletedTombstone,
+  removeLocalDeletedTombstone,
+  loadLocalDeletedTombstones,
+} from './driveSync';
+
+test('mergeDocumentsForAccount and mergeCloudPayloads honor deletedDocIds tombstones while preserving newer mobile scans', () => {
+  const now = Date.now();
+  const isoAgo = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
+
+  const pcLocal = [
+    makeDoc('doc-pc-1', 'Scan PC', isoAgo(3)),
+  ];
+  const remoteFromMobile = [
+    makeDoc('doc-pc-1', 'Scan PC', isoAgo(3)),
+    makeDoc('doc-mobile-new', 'Scan Mobile Récent', isoAgo(0.5)),
+    makeDoc('doc-deleted-on-pc', 'Ancien doc supprimé', isoAgo(4)),
+  ];
+  const merged = mergeDocumentsForAccount(pcLocal, remoteFromMobile, true, [
+    { id: 'doc-deleted-on-pc', deletedAt: isoAgo(2) },
+  ]);
+  assert.equal(merged.length, 2);
+  assert.ok(merged.some((d) => d.id === 'doc-mobile-new'));
+  assert.ok(merged.some((d) => d.id === 'doc-pc-1'));
+  assert.equal(merged.some((d) => d.id === 'doc-deleted-on-pc'), false);
+
+  // Restoring a deleted doc bumps updatedAt newer than deletedAt so merge keeps the restored doc
+  const restoredVersion = makeDoc('doc-deleted-on-pc', 'Doc restauré', isoAgo(0.1));
+  const mergedAfterRestore = mergeDocumentsForAccount([restoredVersion], pcLocal, true, [
+    { id: 'doc-deleted-on-pc', deletedAt: isoAgo(2) },
+  ]);
+  assert.ok(mergedAfterRestore.some((d) => d.id === 'doc-deleted-on-pc'));
+
+  const cloudMerged = mergeCloudPayloads([
+    {
+      version: 1,
+      updatedAt: isoAgo(1),
+      theme: 'light',
+      documents: remoteFromMobile,
+      deletedDocIds: [],
+      aiConfig: { modelMode: 'auto', selectedModel: '', updatedAt: isoAgo(2) },
+    },
+    {
+      version: 1,
+      updatedAt: isoAgo(0.5),
+      theme: 'light',
+      documents: pcLocal,
+      deletedDocIds: [{ id: 'doc-deleted-on-pc', deletedAt: isoAgo(2) }],
+      aiConfig: { modelMode: 'auto', selectedModel: '', updatedAt: isoAgo(2) },
+    },
+  ]);
+  assert.ok(cloudMerged !== null);
+  assert.equal(cloudMerged.documents.length, 2);
+  assert.ok(cloudMerged.documents.some((d) => d.id === 'doc-mobile-new'));
+  assert.equal(cloudMerged.documents.some((d) => d.id === 'doc-deleted-on-pc'), false);
+
+  const pruned = normalizeDeletedTombstones(
+    [
+      { id: 'old-expired', deletedAt: new Date(now - 35 * 86_400_000).toISOString() },
+      { id: 'fresh-tombstone', deletedAt: isoAgo(1) },
+    ],
+    now
+  );
+  assert.deepEqual(pruned.map((t) => t.id), ['fresh-tombstone']);
+});
+
+test('computeDocsSyncSignature reflects starred, title, and category changes cleanly', () => {
+  const docA = makeDoc('doc-1', 'Facture Eau', '2026-07-01T10:00:00.000Z');
+  const sigInitial = computeDocsSyncSignature([docA]);
+
+  const docStarred = { ...docA, starred: true };
+  assert.notEqual(computeDocsSyncSignature([docStarred]), sigInitial);
+
+  const docRecategorized = { ...docA, category: 'Logement' };
+  assert.notEqual(computeDocsSyncSignature([docRecategorized]), sigInitial);
+});
+
+test('removeLocalDeletedTombstone clears tombstones cleanly upon restore', () => {
+  const backing = new Map<string, string>();
+  const originalLocalStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => backing.set(k, String(v)),
+      removeItem: (k: string) => backing.delete(k),
+    },
+  });
+
+  try {
+    recordLocalDeletedTombstone('doc-temp-1');
+    recordLocalDeletedTombstone('doc-temp-2');
+    assert.equal(loadLocalDeletedTombstones().length, 2);
+    removeLocalDeletedTombstone('doc-temp-1');
+    assert.deepEqual(
+      loadLocalDeletedTombstones().map((t) => t.id),
+      ['doc-temp-2']
+    );
+  } finally {
+    if (originalLocalStorage !== undefined) {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalLocalStorage,
+      });
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
+});
+
+

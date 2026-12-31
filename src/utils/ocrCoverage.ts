@@ -37,13 +37,17 @@ export interface UncoveredInkGridReport {
 }
 
 function normalizeWords(input: string): string[] {
-  return input
+  const spaced = input
     .toLowerCase()
     .replace(/\*\*/g, '')
+    // Separate CJK ideographs / Japanese kana so dense CJK lines without spaces are measured character-by-character
+    .replace(/([\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])/gu, ' $1 ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim()
+    .trim();
+  if (!spaced) return [];
+  return spaced
     .split(/\s+/)
-    .filter((w) => w.length >= 2);
+    .filter((w) => w.length >= 2 || /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/u.test(w));
 }
 
 function normalizeBlockText(input: string): string {

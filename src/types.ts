@@ -94,6 +94,7 @@ export interface ExecutedChatAction {
   status: 'done' | 'warning' | 'error';
   undoSnapshot?: ScannedDocument;
   undoDocsSnapshot?: ScannedDocument[];
+  undoExpiresAt?: number;
   retakeRequest?: ChatRetakeRequest;
   openDocId?: string;
 }

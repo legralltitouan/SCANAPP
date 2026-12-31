@@ -92,8 +92,12 @@ test('detectMobilePlatform and buildGmailMobileAppUrl route iOS/Android to nativ
 
   assert.equal(buildGmailMobileAppUrl('ios'), 'googlegmail://');
   assert.equal(
-    buildGmailMobileAppUrl('android'),
-    'intent://#Intent;scheme=googlegmail;package=com.google.android.gm;end'
+    buildGmailMobileAppUrl('android', 'https://mail.google.com/mail/u/0/#inbox?compose=abc'),
+    'intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=com.google.android.gm;S.browser_fallback_url=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F%23inbox%3Fcompose%3Dabc;end'
+  );
+  assert.equal(
+    buildGmailMobileAppUrl('android').includes('scheme=googlegmail'),
+    false
   );
   assert.equal(
     buildGmailMobileAppUrl('desktop', 'https://mail.google.com/mail/u/0/#inbox?compose=abc'),

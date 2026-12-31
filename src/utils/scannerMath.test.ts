@@ -17,6 +17,7 @@ import {
   estimateSkewAngle,
   formatBytes,
   hasInlineBoldMarkers,
+  isBroadCatchAllCategory,
   isSafeHttpUrl,
   mimeToShortLabel,
   multiplyHomographies3x3,
@@ -179,10 +180,16 @@ test('clampOcrAngle, computeBlockRectPercent, and computeCalibratedOcrMetrics ca
   assert.equal(metrics.rotateDeg, 3.5);
 });
 
-test('normalizeCategoryTag and deriveDynamicCategories generate dynamic tags with Autre last', () => {
+test('normalizeCategoryTag, isBroadCatchAllCategory and deriveDynamicCategories prevent generic catch-all collapse', () => {
   assert.equal(normalizeCategoryTag(''), 'Autre');
   assert.equal(normalizeCategoryTag('divers'), 'Autre');
+  assert.equal(normalizeCategoryTag('documents'), 'Autre');
+  assert.equal(normalizeCategoryTag('scans'), 'Autre');
   assert.equal(normalizeCategoryTag('formulaires'), 'Formulaires');
+  assert.equal(isBroadCatchAllCategory('Formulaires'), true);
+  assert.equal(isBroadCatchAllCategory('Autre'), true);
+  assert.equal(isBroadCatchAllCategory('Administratif'), true);
+  assert.equal(isBroadCatchAllCategory('Factures'), false);
   const cats = deriveDynamicCategories([
     { category: 'Santé' },
     { category: 'Factures' },

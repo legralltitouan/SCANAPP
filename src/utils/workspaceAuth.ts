@@ -177,6 +177,122 @@ export function initWorkspaceAuth(
   });
 }
 
+let gisLoadPromise: Promise<boolean> | null = null;
+let silentRefreshPromise: Promise<string | null> | null = null;
+
+function loadGoogleIdentityScript(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve(false);
+  }
+  const win = window as unknown as {
+    google?: { accounts?: { oauth2?: { initTokenClient?: unknown } } };
+  };
+  if (win.google?.accounts?.oauth2?.initTokenClient) {
+    return Promise.resolve(true);
+  }
+  if (gisLoadPromise) return gisLoadPromise;
+  gisLoadPromise = new Promise<boolean>((resolve) => {
+    const existing = document.querySelector<HTMLScriptElement>('script[data-folioscan-gis="1"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(true), { once: true });
+      existing.addEventListener('error', () => resolve(false), { once: true });
+      window.setTimeout(() => resolve(Boolean(win.google?.accounts?.oauth2?.initTokenClient)), 3500);
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.dataset.folioscanGis = '1';
+    script.onload = () => resolve(Boolean(win.google?.accounts?.oauth2?.initTokenClient));
+    script.onerror = () => resolve(false);
+    document.head.appendChild(script);
+    window.setTimeout(() => resolve(Boolean(win.google?.accounts?.oauth2?.initTokenClient)), 4500);
+  });
+  return gisLoadPromise;
+}
+
+/**
+ * Attempts a silent background Google OAuth access token renewal (prompt: 'none')
+ * for an already authenticated Firebase Google user when the 50-min token expires.
+ */
+export async function trySilentWorkspaceTokenRefresh(
+  uid: string,
+  loginHint?: string | null
+): Promise<string | null> {
+  const clientId = (firebaseConfig as { oAuthClientId?: string }).oAuthClientId;
+  if (!uid || !clientId || typeof window === 'undefined') return null;
+
+  const cached = readValidTokenForUid(uid);
+  if (cached) return cached;
+
+  if (silentRefreshPromise) return silentRefreshPromise;
+
+  silentRefreshPromise = (async () => {
+    try {
+      const loaded = await loadGoogleIdentityScript();
+      if (!loaded) return null;
+      const win = window as unknown as {
+        google?: {
+          accounts?: {
+            oauth2?: {
+              initTokenClient?: (cfg: {
+                client_id: string;
+                scope: string;
+                hint?: string;
+                prompt?: string;
+                callback: (resp: { access_token?: string; error?: string }) => void;
+                error_callback?: () => void;
+              }) => { requestAccessToken: (overrideConfig?: { prompt?: string }) => void };
+            };
+          };
+        };
+      };
+      const initTokenClient = win.google?.accounts?.oauth2?.initTokenClient;
+      if (!initTokenClient) return null;
+
+      return await new Promise<string | null>((resolve) => {
+        let settled = false;
+        const finish = (token: string | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(token);
+        };
+        const timer = window.setTimeout(() => finish(null), 5000);
+        try {
+          const client = initTokenClient({
+            client_id: clientId,
+            scope: WORKSPACE_SCOPES.join(' '),
+            ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
+            prompt: 'none',
+            callback: (resp) => {
+              window.clearTimeout(timer);
+              if (resp?.access_token && !resp.error) {
+                writeSessionToken(uid, resp.access_token);
+                finish(resp.access_token);
+              } else {
+                finish(null);
+              }
+            },
+            error_callback: () => {
+              window.clearTimeout(timer);
+              finish(null);
+            },
+          });
+          client.requestAccessToken({ prompt: 'none' });
+        } catch {
+          window.clearTimeout(timer);
+          finish(null);
+        }
+      });
+    } finally {
+      silentRefreshPromise = null;
+    }
+  })();
+
+  return silentRefreshPromise;
+}
+
 export async function signInWithGoogleWorkspace(options?: {
   loginHint?: string | null;
 }): Promise<{

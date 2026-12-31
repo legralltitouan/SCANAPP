@@ -225,4 +225,18 @@ test('findUncoveredInkRegions detects thin blue ballpoint pen strokes while igno
   assert.ok(box[0] >= 500 && box[2] <= 900, `Expected bottom region, got ${JSON.stringify(box)}`);
 });
 
+test('assessOcrCoverage accurately measures CJK character coverage without spaces', () => {
+  const cjkFull = [
+    '臺大醫院病歷摘要及複製本申請書',
+    '領件時請備妥相關證件及身分證明正本',
+    '作業程序及領件時間週一至週五下午五點半',
+  ].join('\n');
+  const partialCjkBlocks = [makeBlock('臺大醫院病歷摘要及複製本申請書', [40, 180, 80, 820])];
+  const rep = assessOcrCoverage(partialCjkBlocks, cjkFull);
+  assert.equal(rep.isComplete, false);
+  assert.equal(rep.shouldRetryStronger, true);
+  assert.ok(rep.ocrWordCount > 25);
+});
+
+
 

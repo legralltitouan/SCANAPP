@@ -966,8 +966,8 @@ function expandEraseBoundsToInk(
   const boxH = Math.max(8, y1 - y0);
   const boxW = Math.max(12, x1 - x0);
   const maxGrowY = Math.min(Math.round(boxH * 0.8), 38);
-  const maxGrowX = Math.min(Math.round(Math.max(boxW * 0.35, boxH * 2.2)), 90);
-  const gapTolX = Math.min(11, Math.max(6, Math.round(boxH * 0.42)));
+  const maxGrowX = Math.min(Math.round(Math.max(boxW * 0.38, boxH * 2.6)), 96);
+  const gapTolX = Math.min(18, Math.max(10, Math.round(boxH * 0.65)));
 
   let ey0 = Math.max(0, Math.floor(y0));
   let ey1 = Math.min(h - 1, Math.ceil(y1));
@@ -1007,9 +1007,9 @@ function expandEraseBoundsToInk(
   const minX = Math.max(0, Math.floor(Math.max(x0 - maxGrowX, neighborLeftLimit)));
   gap = 0;
   for (let px = ex0 - 1; px >= minX; px--) {
-    const { ratio, dark } = colInkRatio(px, Math.max(0, ey0 - 1), Math.min(h - 1, ey1 + 1));
+    const { ratio, dark } = colInkRatio(px, Math.max(0, ey0 - 2), Math.min(h - 1, ey1 + 2));
     if (ratio > 0.58) break; // vertical table rule — do NOT erase border!
-    if (dark >= 2) {
+    if (dark >= 1) {
       ex0 = px;
       gap = 0;
     } else {
@@ -1021,9 +1021,9 @@ function expandEraseBoundsToInk(
   const maxX = Math.min(w - 1, Math.ceil(Math.min(x1 + maxGrowX, neighborRightLimit)));
   gap = 0;
   for (let px = ex1 + 1; px <= maxX; px++) {
-    const { ratio, dark } = colInkRatio(px, Math.max(0, ey0 - 1), Math.min(h - 1, ey1 + 1));
+    const { ratio, dark } = colInkRatio(px, Math.max(0, ey0 - 2), Math.min(h - 1, ey1 + 2));
     if (ratio > 0.58) break;
-    if (dark >= 2) {
+    if (dark >= 1) {
       ex1 = px;
       gap = 0;
     } else {
@@ -1275,8 +1275,8 @@ export async function renderTranslatedPageImage(options: {
       const safeX1 = Math.min(corridor.rightLimit, exp.x1);
       const safeY0 = Math.max(corridor.topLimit, exp.y0);
       const safeY1 = Math.min(corridor.botLimit, exp.y1);
-      const padX = Math.max(0, Math.min(2, (safeX0 - corridor.leftLimit) * 0.45, (corridor.rightLimit - safeX1) * 0.45));
-      const padY = Math.max(0, Math.min(2, (safeY0 - corridor.topLimit) * 0.45, (corridor.botLimit - safeY1) * 0.45));
+      const padX = Math.max(0, Math.min(5, (safeX0 - corridor.leftLimit) * 0.55, (corridor.rightLimit - safeX1) * 0.55));
+      const padY = Math.max(0, Math.min(3, (safeY0 - corridor.topLimit) * 0.5, (corridor.botLimit - safeY1) * 0.5));
       const drawX0 = Math.max(safeX0, Math.min(item.x0, exp.inkX0));
       const drawX1 = Math.min(safeX1, Math.max(item.x1, exp.inkX1));
       const drawY0 = Math.max(safeY0, exp.inkY0);
