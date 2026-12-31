@@ -1245,7 +1245,19 @@ export async function executeAssistantToolAction(
         } else {
           throw new Error('Aucun contenu exportable.');
         }
-        await uploadFileToDrive(token, { filename, mimeType, base64 });
+        const driveRes = await uploadFileToDrive({
+          accessToken: token,
+          filename,
+          mimeType,
+          base64,
+        });
+        if (driveRes.status === 401) {
+          rt.onUnauthorized?.();
+          return { id: makeActionId(), name, label: 'Session Google expirée', status: 'warning' };
+        }
+        if (driveRes.error || !driveRes.data) {
+          throw new Error(driveRes.error || 'Échec d’enregistrement Drive.');
+        }
         onToast(`« ${filename} » enregistré dans Mon Drive.`);
         return {
           id: makeActionId(),
@@ -1290,7 +1302,7 @@ export async function executeAssistantToolAction(
           const pdf = await generateDocumentPdf(targetDoc, useTrans, 1650);
           const safePdfBase64 =
             pdf.base64.length > 10_000_000
-              ? (await toJpegDataUrl(targetDoc.pages[0].processedDataUrl, 0.84)).split(',')[1] || ''
+              ? (await toJpegDataUrl(targetDoc.pages[0].processedDataUrl, 1400, 0.84)).base64
               : pdf.base64;
           const isFallbackJpg = pdf.base64.length > 10_000_000;
           attachments = [
@@ -1309,17 +1321,33 @@ export async function executeAssistantToolAction(
             },
           ];
         }
-        const draft = await createGmailDraftWithAttachment(token, {
-          to: typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined,
+        const draft = await createGmailDraftWithAttachment({
+          accessToken: token,
+          to: typeof args.to === 'string' && args.to.trim() ? args.to.trim() : '',
           subject,
           body,
+          userEmail: '',
           attachments,
         });
+        if (draft.status === 401) {
+          rt.onUnauthorized?.();
+          return { id: makeActionId(), name, label: 'Session Google expirée', status: 'warning' };
+        }
+        if (draft.error) {
+          throw new Error(draft.error);
+        }
         const platform = detectMobilePlatform();
         if (platform !== 'desktop') {
           window.location.href = buildGmailMobileAppUrl(platform);
         } else {
-          window.open(draft.draftUrl, '_blank', 'noopener,noreferrer');
+          const composeId = draft.messageId || '';
+          const webDraftUrl =
+            typeof draft.openUrl === 'string' && draft.openUrl.startsWith('https://mail.google.com/')
+              ? draft.openUrl
+              : composeId
+              ? `https://mail.google.com/mail/u/0/#inbox?compose=${encodeURIComponent(composeId)}`
+              : 'https://mail.google.com/';
+          window.open(webDraftUrl, '_blank', 'noopener,noreferrer');
         }
         onToast('Brouillon Gmail créé avec le document joint.');
         return {

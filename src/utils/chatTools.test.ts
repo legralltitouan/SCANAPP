@@ -53,9 +53,9 @@ function makeDoc(id: string, title: string, starred = false): ScannedDocument {
   };
 }
 
-test('CHAT_ACTION_TOOLS exposes all 36 tools including full deletion, restore, favorites, and gallery actions', () => {
+test('CHAT_ACTION_TOOLS exposes all 37 tools including full deletion, restore, favorites, and gallery actions', () => {
   const names = CHAT_ACTION_TOOLS.map((t) => t.name);
-  assert.equal(CHAT_ACTION_TOOLS.length, 36);
+  assert.equal(CHAT_ACTION_TOOLS.length, 37);
 
   const requiredTools = [
     'delete_document',
