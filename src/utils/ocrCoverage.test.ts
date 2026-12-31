@@ -195,3 +195,34 @@ test('mergeAndDedupeOcrBlocks replaces merged multi-line blob with separate sing
   assert.equal(out[3].text, 'Col droite 1');
 });
 
+test('findUncoveredInkRegions detects thin blue ballpoint pen strokes while ignoring blank paper', () => {
+  const w = 240;
+  const h = 320;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(252);
+  for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+
+  // Draw slanted blue ballpoint handwriting strokes only in bottom region (y: 190..260, x: 40..190)
+  for (let row = 0; row < 4; row++) {
+    const baseY = 195 + row * 16;
+    for (let x = 44; x < 185; x++) {
+      // Pen wave creating thin strokes (blue ink ~128, 146, 204 — bright luma but clear ink stroke!)
+      const py = Math.round(baseY + Math.sin(x * 0.45) * 3.2);
+      for (let dy = 0; dy <= 1; dy++) {
+        const y = Math.min(h - 1, Math.max(0, py + dy));
+        const idx = (y * w + x) * 4;
+        rgba[idx] = 128;
+        rgba[idx + 1] = 146;
+        rgba[idx + 2] = 204;
+      }
+    }
+  }
+
+  // Suppose printed header at top is covered, handwriting at bottom was missed
+  const topBlocks: OcrBlock[] = [makeBlock('En-tête imprimé', [40, 80, 120, 880])];
+  const report = findUncoveredInkRegions(rgba, w, h, topBlocks);
+  assert.ok(report.regions.length >= 1, 'Expected blue ballpoint handwriting region to be flagged');
+  const box = report.regions[0].box;
+  assert.ok(box[0] >= 500 && box[2] <= 900, `Expected bottom region, got ${JSON.stringify(box)}`);
+});
+
+

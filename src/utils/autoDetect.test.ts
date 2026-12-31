@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_QUAD, detectDocumentQuad, FULL_FRAME_QUAD } from './autoDetect';
+import {
+  DEFAULT_QUAD,
+  detectDocumentQuad,
+  FULL_FRAME_QUAD,
+  resolvePostCaptureQuad,
+} from './autoDetect';
 
 function createDeskWithTiltedPage(width: number, height: number): Uint8ClampedArray {
   const rgba = new Uint8ClampedArray(width * height * 4);
@@ -149,4 +154,105 @@ test('detectDocumentQuad rejects huge white glare blob hugging viewport border',
   const res = detectDocumentQuad(rgba, w, h);
   assert.ok(res.confidence < 0.44, `expected low confidence for border-hugging white glare, got ${res.confidence}`);
 });
+
+test('detectDocumentQuad does not fracture white form sheet with dense dark table borders', () => {
+  const w = 240;
+  const h = 320;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    rgba[i * 4] = 95;
+    rgba[i * 4 + 1] = 74;
+    rgba[i * 4 + 2] = 56;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  const x0 = Math.round(w * 0.16);
+  const x1 = Math.round(w * 0.84);
+  const y0 = Math.round(h * 0.12);
+  const y1 = Math.round(h * 0.88);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const idx = (y * w + x) * 4;
+      rgba[idx] = 250;
+      rgba[idx + 1] = 250;
+      rgba[idx + 2] = 248;
+    }
+  }
+  // Draw dense horizontal and vertical table grid bars across the entire interior
+  for (let y = y0 + 22; y <= y1 - 22; y += 28) {
+    for (let x = x0 + 8; x <= x1 - 8; x++) {
+      for (let t = 0; t <= 1; t++) {
+        const idx = ((y + t) * w + x) * 4;
+        rgba[idx] = 24;
+        rgba[idx + 1] = 24;
+        rgba[idx + 2] = 26;
+      }
+    }
+  }
+  for (const vx of [Math.round(w * 0.36), Math.round(w * 0.62)]) {
+    for (let y = y0 + 22; y <= y1 - 22; y++) {
+      const idx = (y * w + vx) * 4;
+      rgba[idx] = 24;
+      rgba[idx + 1] = 24;
+      rgba[idx + 2] = 26;
+    }
+  }
+
+  const res = detectDocumentQuad(rgba, w, h);
+  assert.ok(res.confidence >= 0.48, `expected strong confidence on ruled form, got ${res.confidence}`);
+  assert.ok(res.areaRatio >= 0.44, `expected whole sheet areaRatio >= 0.44 instead of half-sheet fracture, got ${res.areaRatio}`);
+  assert.ok(Math.abs(res.quad[0].y - 0.12) < 0.06 && Math.abs(res.quad[2].y - 0.88) < 0.06);
+});
+
+test('resolvePostCaptureQuad prefers fresh detection, guards aspect drift, and falls back to full frame', () => {
+  const freshQuad = [
+    { x: 0.12, y: 0.1 },
+    { x: 0.88, y: 0.1 },
+    { x: 0.89, y: 0.9 },
+    { x: 0.11, y: 0.9 },
+  ] as const;
+  const previewQuad = [
+    { x: 0.25, y: 0.25 },
+    { x: 0.75, y: 0.25 },
+    { x: 0.75, y: 0.75 },
+    { x: 0.25, y: 0.75 },
+  ] as const;
+
+  // Fresh detection wins when confident
+  assert.deepEqual(
+    resolvePostCaptureQuad({
+      detected: { quad: [...freshQuad], confidence: 0.62, areaRatio: 0.6 },
+      previewQuad: [...previewQuad],
+      previewConfidence: 0.8,
+      previewAspect: 0.75,
+      captureAspect: 0.75,
+    }),
+    [...freshQuad]
+  );
+
+  // Weak detection falls back to preview ONLY if aspect matches closely and preview was strong
+  assert.deepEqual(
+    resolvePostCaptureQuad({
+      detected: { quad: [...freshQuad], confidence: 0.22, areaRatio: 0.05 },
+      previewQuad: [...previewQuad],
+      previewConfidence: 0.64,
+      previewAspect: 0.75,
+      captureAspect: 0.75,
+    }),
+    [...previewQuad]
+  );
+
+  // Rejects preview fallback when camera photo FOV/aspect differs (>8% delta), preserving full frame
+  assert.deepEqual(
+    resolvePostCaptureQuad({
+      detected: { quad: [...freshQuad], confidence: 0.22, areaRatio: 0.05 },
+      previewQuad: [...previewQuad],
+      previewConfidence: 0.72,
+      previewAspect: 0.56,
+      captureAspect: 0.75,
+    }),
+    FULL_FRAME_QUAD
+  );
+});
+
 

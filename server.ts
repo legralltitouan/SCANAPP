@@ -23,7 +23,13 @@ import {
   pickRicherOcrResult,
   sanitizeOcrBlocks,
 } from './src/utils/ocrCoverage.js';
-import { FOLIOSCAN_DRIVE_FOLDER_NAME, FOLIOSCAN_SYNC_FILENAME } from './src/utils/driveSync.js';
+import {
+  FOLIOSCAN_DRIVE_FOLDER_NAME,
+  FOLIOSCAN_SYNC_FILENAME,
+  fitPayloadWithinSyncLimit,
+  mergeCloudPayloads,
+  type CloudSyncPayload,
+} from './src/utils/driveSync.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -346,7 +352,7 @@ function normalizeBox(raw: unknown): [number, number, number, number] | null {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '50mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, hasServerKey: Boolean(process.env.GEMINI_API_KEY) });
@@ -422,6 +428,7 @@ async function startServer() {
       existingCategories = [],
       galleryContext = [],
       focusRegionOnly = false,
+      handwritingMode = false,
     } = req.body ?? {};
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       res.status(400).json({ error: 'Image manquante pour l’OCR.' });
@@ -527,7 +534,7 @@ async function startServer() {
 
     const buildOcrCreateParams = (recoveryHint?: string) => ({
       system_instruction:
-        'Tu es un moteur OCR géométrique, manuscrit et typographique EXHAUSTIF de classe mondiale. RÈGLES ABSOLUES : (1) Ne saute AUCUNE ligne visible — imprimée OU manuscrite (même écriture cursive, rapide, difficile, penchée, pâle, au crayon, annotée en marge, barrée partiellement, en bas de page, dans un en-tête, un badge, un tampon, un logo, un tableau, ou sur une page voisine / deuxième colonne). (2) Pour l’écriture manuscrite difficile, déchiffre chaque mot avec précision en t’appuyant sur la forme des lettres et le contexte de la phrase (sans inventer de lignes absentes). (3) STRICTEMENT 1 ligne visuelle = 1 objet dans "blocks" : ne fusionne JAMAIS deux lignes empilées dans la même boîte ! (4) Chaque ligne présente dans "blocks" doit aussi apparaître dans "ocrText" (correspondance 1 pour 1), dans l’ordre naturel (colonne de gauche de haut en bas, puis colonne de droite de haut en bas si double page). (5) Les coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 doivent épouser AU PIXEL PRÈS les majuscules, accents, jambages et le premier/dernier caractère de chaque ligne. (6) Si certains mots d’une ligne sont en gras, entoure UNIQUEMENT ces mots avec **...** dans text. (7) Ne traduis rien : transcris dans la langue d’origine.',
+        'Tu es un moteur OCR géométrique, manuscrit et typographique EXHAUSTIF de classe mondiale. RÈGLES ABSOLUES : (1) Ne saute AUCUNE ligne visible — imprimée OU manuscrite au stylo/crayon (même écriture cursive, rapide, difficile, penchée, pâle, annotée en marge ou dans une case de formulaire, en bas de page, dans un en-tête, un badge, un tampon, un tableau, ou sur une deuxième colonne). (2) Pour l’écriture manuscrite difficile, déchiffre chaque mot lettre par lettre en t’appuyant sur les traits du stylo et le contexte sans inventer de texte absent. (3) STRICTEMENT 1 ligne ou cellule visuelle = 1 objet dans "blocks" : ne fusionne JAMAIS deux lignes empilées ni deux colonnes adjacentes ! Dans un tableau ou formulaire à cases, chaque "box" [ymin,xmin,ymax,xmax] doit rester STRICTEMENT à l’intérieur des bordures de sa case (sans jamais traverser une ligne verticale | ou horizontale —). (4) Chaque ligne présente dans "blocks" doit aussi apparaître dans "ocrText" dans l’ordre naturel (colonne de gauche de haut en bas, puis droite). (5) Les coordonnées [ymin, xmin, ymax, xmax] sur 0..1000 doivent épouser AU PIXEL PRÈS les majuscules, accents, jambages et le premier/dernier caractère de chaque segment. (6) Si certains mots sont en gras, entoure UNIQUEMENT ces mots avec **...** dans text. (7) Ne traduis rien : transcris dans la langue d’origine.',
       input: [
         {
           type: 'image',
@@ -538,10 +545,13 @@ async function startServer() {
           type: 'text',
           text: [
             focusRegionOnly
-              ? 'Cette image est un zoom haute netteté sur une zone précise d’un document. Extrais ABSOLUMENT TOUTES les lignes lisibles (imprimées ET manuscrites, même cursives/difficiles, petites, badges, tampons, signatures légendées, pieds de page ou lignes partielles) avec STRICTEMENT 1 boîte [ymin,xmin,ymax,xmax] serrée sur 0..1000 par ligne visuelle.'
-              : 'Analyse intégralement cette image du haut jusqu’en bas ET de gauche à droite (TOUTES les colonnes et pages visibles, texte imprimé ET manuscrit / écriture cursive) sans oublier aucune ligne.',
+              ? 'Cette image est un zoom haute netteté sur une zone précise d’un document. Extrais ABSOLUMENT TOUTES les lignes lisibles (imprimées ET manuscrites au stylo/crayon, même cursives/difficiles, petites, badges, tampons, annotations) avec STRICTEMENT 1 boîte [ymin,xmin,ymax,xmax] serrée à l’intérieur de chaque case sur 0..1000.'
+              : 'Analyse intégralement cette image du haut jusqu’en bas ET de gauche à droite (TOUTES les colonnes, cases de tableau et lignes manuscrites au stylo/crayon) sans oublier aucune ligne.',
+            handwritingMode
+              ? 'MODE MANUSCRIT ACTIF : inspecte soigneusement chaque trait de stylo (bleu, noir, gris, crayon), même fin ou cursif, dans les champs vides, sur les lignes soulignées, dans les cases de formulaire et dans les marges.'
+              : '',
             recoveryHint || '',
-            `Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper, ou []), language (ex: Français, Anglais, Arabe), summary (résumé clair en 2 phrases max), ocrText (TOUT le texte visible ligne par ligne, dans l’ordre de lecture par colonne), blocks (liste EXHAUSTIVE ordonnée avec STRICTEMENT 1 ligne visuelle par entrée — même nombre de lignes que ocrText ! — avec text fidèle dans la langue d’origine — mots partiellement en gras entourés de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux majuscules/jambages et au premier/dernier caractère entre 0 et 1000, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
+            `Retourne un JSON contenant: title (titre concis en français), category (${categoryHint}), promotedDocIds (liste des id de documents "Autre" à regrouper, ou []), language (ex: Français, Anglais, Arabe), summary (résumé clair en 2 phrases max), ocrText (TOUT le texte visible ligne par ligne, dans l’ordre de lecture par colonne), blocks (liste EXHAUSTIVE ordonnée avec STRICTEMENT 1 ligne visuelle ou cellule par entrée — même nombre de lignes que ocrText ! — avec text fidèle dans la langue d’origine — mots partiellement en gras entourés de **mot** —, box [ymin,xmin,ymax,xmax] TRÈS serrée collant aux caractères entre 0 et 1000 sans chevaucher les lignes de tableau, bold boolean si la ligne entière est en gras, italic boolean si italique, underline boolean si souligné, fontStyle "sans"|"serif"|"mono", weight "normal"|"medium"|"semibold"|"bold", align "left"|"center"|"right", angleDeg nombre précis entre -45 et 45 mesurant la pente de la ligne de base : négatif si la ligne MONTE vers la droite, positif si elle DESCEND vers la droite, 0 si strictement horizontale), keyFields (max 5 champs clés label/value), actionItems (max 3 actions utiles), tags (max 4 mots-clés courts).`,
           ]
             .filter(Boolean)
             .join('\n\n'),
@@ -580,9 +590,9 @@ async function startServer() {
         primaryModel: model,
         mode,
         hasPersonalKey,
-        desiredThinking: 'low',
+        desiredThinking: handwritingMode ? 'medium' : 'low',
         requireJson: true,
-        timeoutMs: 32_000,
+        timeoutMs: handwritingMode ? 45_000 : 32_000,
         createParams: buildOcrCreateParams(),
       });
 
@@ -670,7 +680,7 @@ async function startServer() {
     }
 
     const safeBlocks = blocks
-      .slice(0, 80)
+      .slice(0, 240)
       .map(
         (
           b: {
@@ -722,59 +732,69 @@ async function startServer() {
 
     const { client: activeAi, model, mode, hasKey, hasPersonalKey, scope } = getAiClientAndModel(req, 'gemini-3.5-flash-lite');
     try {
-      const { model: usedModel, parsedJson } = await callAiInteractionWithFallback<any>({
-        client: activeAi,
-        scope,
-        task: 'translate',
-        primaryModel: model,
-        mode,
-        hasPersonalKey,
-        desiredThinking: 'minimal',
-        requireJson: true,
-        timeoutMs: 40_000,
-        createParams: {
-          system_instruction: `Tu es un traducteur éditorial de précision. Traduis chaque élément vers "${String(targetLanguage).slice(0, 40)}" en gardant une longueur compacte qui tient visuellement à la place du texte d’origine. RÈGLE CRITIQUE : traduis STRICTEMENT le texte de l’élément "index" correspondant sans JAMAIS recopier ou mélanger le texte d’un autre index ! Si un élément est déjà dans la langue cible "${String(targetLanguage).slice(0, 40)}", conserve-le proprement tel quel. Conserve exactement les nombres, devises, dates, noms propres et sigles. IMPORTANT POUR LE GRAS : si un élément contient des mots entourés de **...** dans son texte source, entoure EXACTEMENT les mots ou expressions correspondants en gras dans la traduction avec **...**. Retourne exactement le même nombre d’éléments dans le même ordre avec les mêmes valeurs de "index".`,
-          input: JSON.stringify(
-            safeBlocks.map((b) => ({
-              index: b.index,
-              text: b.formattedText,
-              ...(b.bold ? { bold: true } : {}),
-            }))
-          ),
-          generation_config: {
-            temperature: 0.1,
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                items: {
-                  type: 'array',
+      const CHUNK_SIZE = 55;
+      const chunks: typeof safeBlocks[] = [];
+      for (let start = 0; start < safeBlocks.length; start += CHUNK_SIZE) {
+        chunks.push(safeBlocks.slice(start, start + CHUNK_SIZE));
+      }
+
+      let usedModel = model;
+      const translatedByIndex = new Map<number, string>();
+
+      for (const chunk of chunks) {
+        const callRes = await callAiInteractionWithFallback<any>({
+          client: activeAi,
+          scope,
+          task: 'translate',
+          primaryModel: model,
+          mode,
+          hasPersonalKey,
+          desiredThinking: 'minimal',
+          requireJson: true,
+          timeoutMs: 42_000,
+          createParams: {
+            system_instruction: `Tu es un traducteur éditorial de précision. Traduis chaque élément vers "${String(targetLanguage).slice(0, 40)}" en gardant une longueur compacte qui tient visuellement à la place du texte d’origine. RÈGLE CRITIQUE : traduis STRICTEMENT le texte de l’élément "index" correspondant sans JAMAIS recopier ou mélanger le texte d’un autre index ! Si un élément est déjà dans la langue cible "${String(targetLanguage).slice(0, 40)}", conserve-le proprement tel quel. Conserve exactement les nombres, devises, dates, noms propres et sigles. IMPORTANT POUR LE GRAS : si un élément contient des mots entourés de **...** dans son texte source, entoure EXACTEMENT les mots ou expressions correspondants en gras dans la traduction avec **...**. Retourne exactement le même nombre d’éléments dans le même ordre avec les mêmes valeurs de "index".`,
+            input: JSON.stringify(
+              chunk.map((b) => ({
+                index: b.index,
+                text: b.formattedText,
+                ...(b.bold ? { bold: true } : {}),
+              }))
+            ),
+            generation_config: {
+              temperature: 0.1,
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
                   items: {
-                    type: 'object',
-                    properties: {
-                      index: { type: 'number' },
-                      text: { type: 'string' },
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        index: { type: 'number' },
+                        text: { type: 'string' },
+                      },
+                      required: ['index', 'text'],
                     },
-                    required: ['index', 'text'],
                   },
                 },
+                required: ['items'],
               },
-              required: ['items'],
             },
+            store: false,
           },
-          store: false,
-        },
-      });
-
-      const parsed = parsedJson ?? {};
-      const items = Array.isArray(parsed.items) ? parsed.items : [];
-      const translatedByIndex = new Map<number, string>();
-      for (const item of items) {
-        if (typeof item?.index === 'number' && typeof item?.text === 'string') {
-          translatedByIndex.set(item.index, item.text.trim());
+        });
+        usedModel = callRes.model || usedModel;
+        const parsed = callRes.parsedJson ?? {};
+        const items = Array.isArray(parsed.items) ? parsed.items : [];
+        for (const item of items) {
+          if (typeof item?.index === 'number' && typeof item?.text === 'string') {
+            translatedByIndex.set(item.index, item.text.trim());
+          }
         }
       }
 
@@ -2019,20 +2039,20 @@ async function startServer() {
   // 6b. Per-account FolioScan Google Drive Sync Folder (FolioScan/folioscan-sync.json)
   async function findFolioScanFolders(token: string): Promise<{ status: number; folders: Array<{ id: string; name: string }> }> {
     const q = `mimeType='application/vnd.google-apps.folder' and name='${FOLIOSCAN_DRIVE_FOLDER_NAME}' and trashed=false`;
-    const url = `https://www.googleapis.com/drive/v3/files?pageSize=20&fields=files(id,name)&q=${encodeURIComponent(q)}`;
+    const url = `https://www.googleapis.com/drive/v3/files?pageSize=20&orderBy=modifiedTime desc&fields=files(id,name)&q=${encodeURIComponent(q)}`;
     const upstream = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     if (!upstream.ok) return { status: upstream.status, folders: [] };
     const data = (await upstream.json()) as { files?: Array<{ id: string; name: string }> };
     return { status: upstream.status, folders: Array.isArray(data.files) ? data.files : [] };
   }
 
-  async function findSyncFileInFolder(token: string, folderId: string): Promise<string | null> {
+  async function findSyncFilesInFolder(token: string, folderId: string): Promise<string[]> {
     const q = `'${folderId}' in parents and name='${FOLIOSCAN_SYNC_FILENAME}' and trashed=false`;
-    const url = `https://www.googleapis.com/drive/v3/files?pageSize=5&fields=files(id,name)&q=${encodeURIComponent(q)}`;
+    const url = `https://www.googleapis.com/drive/v3/files?pageSize=10&orderBy=modifiedTime desc&fields=files(id,name)&q=${encodeURIComponent(q)}`;
     const upstream = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    if (!upstream.ok) return null;
+    if (!upstream.ok) return [];
     const data = (await upstream.json()) as { files?: Array<{ id: string }> };
-    return data.files?.[0]?.id ?? null;
+    return Array.isArray(data.files) ? data.files.map((f) => f.id).filter(Boolean) : [];
   }
 
   app.get('/api/workspace/drive/sync', async (req: Request, res: Response) => {
@@ -2051,23 +2071,25 @@ async function startServer() {
         res.json({ payload: null });
         return;
       }
-      const fileId = await findSyncFileInFolder(token, folders[0].id);
-      if (!fileId) {
-        res.json({ payload: null });
-        return;
+      const collected: CloudSyncPayload[] = [];
+      for (const folder of folders.slice(0, 5)) {
+        const fileIds = await findSyncFilesInFolder(token, folder.id);
+        for (const fileId of fileIds.slice(0, 3)) {
+          const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (dl.status === 401) {
+            res.status(401).json({ error: 'Session Google expirée.' });
+            return;
+          }
+          if (!dl.ok) continue;
+          const parsed = (await dl.json().catch(() => null)) as CloudSyncPayload | null;
+          if (parsed && Array.isArray(parsed.documents)) {
+            collected.push(parsed);
+          }
+        }
       }
-      const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (dl.status === 401) {
-        res.status(401).json({ error: 'Session Google expirée.' });
-        return;
-      }
-      if (!dl.ok) {
-        res.json({ payload: null });
-        return;
-      }
-      const payload = await dl.json();
+      const payload = mergeCloudPayloads(collected);
       res.json({ payload });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur de lecture Drive Sync' });
@@ -2115,14 +2137,16 @@ async function startServer() {
         folderId = created.id;
       }
 
-      const existingFileId = await findSyncFileInFolder(token, folderId);
+      const existingFileIds = await findSyncFilesInFolder(token, folderId);
+      const existingFileId = existingFileIds[0] ?? null;
+      const safeBody = fitPayloadWithinSyncLimit(req.body as CloudSyncPayload);
       const boundary = `fs_sync_${Date.now().toString(16)}`;
       const metadata = JSON.stringify(
         existingFileId
           ? { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json' }
           : { name: FOLIOSCAN_SYNC_FILENAME, mimeType: 'application/json', parents: [folderId] }
       );
-      const jsonStr = JSON.stringify(req.body);
+      const jsonStr = JSON.stringify(safeBody);
       const preamble = Buffer.from(
         `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
         'utf8'

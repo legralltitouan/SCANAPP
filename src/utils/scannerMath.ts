@@ -588,15 +588,15 @@ export function normalizeFlatbedPixel(
   const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
 
   let whiteSnap = 0;
-  if (sat < 0.16 && luma > 214) {
-    // Bleach true off-white paper folds/creases to pure white by luma 226 without erasing faint gray text (180..214)
-    whiteSnap = clamp((luma - 214) / 12, 0, 1);
-  } else if (luma > 230) {
-    whiteSnap = clamp((luma - 230) / 20, 0, 1);
+  if (sat < 0.12 && luma > 219) {
+    // Snap off-white paper folds/creases smoothly to #FFFFFF without bleaching faint grey/pencil handwriting (180..219)
+    whiteSnap = clamp((luma - 219) / 7.5, 0, 1);
+  } else if (luma > 236) {
+    whiteSnap = clamp((luma - 236) / 15, 0, 1);
   }
 
-  const inkDeepen = luma < 214 ? 0.62 + (luma / 214) * 0.38 : 1;
-  const satBoost = luma < 216 ? 1.14 : 0.65;
+  const inkDeepen = luma < 224 ? 0.56 + (luma / 224) * 0.44 : 1;
+  const satBoost = luma < 226 ? 1.18 : 0.72;
 
   const mapCh = (ch: number) => {
     const chroma = (ch - luma) * satBoost + luma;
@@ -1585,5 +1585,184 @@ export function parseInlineBoldRuns(input: string, defaultBold = false): InlineT
     runs.push({ text: input.slice(lastIdx), bold: defaultBold });
   }
   return runs.length > 0 ? runs : [{ text: input, bold: defaultBold }];
+}
+
+export interface Rect2D {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface CellCorridor {
+  leftLimit: number;
+  rightLimit: number;
+  topLimit: number;
+  botLimit: number;
+}
+
+/**
+ * Compute 4-way collision-free corridor limits around an OCR block against all neighboring
+ * blocks (both vertical & horizontal), preventing whiteout or translated text from bleeding
+ * across columns or into adjacent form rows.
+ */
+export function computeCellSafeCorridor(
+  rect: Rect2D,
+  allRects: readonly Rect2D[],
+  pageWidth: number,
+  pageHeight: number
+): CellCorridor {
+  let leftLimit = 0;
+  let rightLimit = Math.max(1, pageWidth - 1);
+  let topLimit = 0;
+  let botLimit = Math.max(1, pageHeight - 1);
+
+  const cx = (rect.x0 + rect.x1) * 0.5;
+  const cy = (rect.y0 + rect.y1) * 0.5;
+
+  for (const other of allRects) {
+    const ocx = (other.x0 + other.x1) * 0.5;
+    const ocy = (other.y0 + other.y1) * 0.5;
+    if (
+      Math.abs(ocy - cy) < 2 &&
+      Math.abs(other.x0 - rect.x0) < 4 &&
+      Math.abs(other.x1 - rect.x1) < 4
+    ) {
+      continue;
+    }
+
+    const xOverlap = Math.min(rect.x1, other.x1) - Math.max(rect.x0, other.x0);
+    const yOverlap = Math.min(rect.y1, other.y1) - Math.max(rect.y0, other.y0);
+
+    // Vertical neighbors (same column / horizontal overlap)
+    if (xOverlap > 6) {
+      if (ocy < cy) {
+        const mid = other.y1 <= rect.y0 ? (other.y1 + rect.y0) * 0.5 : other.y1;
+        topLimit = Math.max(topLimit, mid + 1);
+      } else {
+        const mid = rect.y1 <= other.y0 ? (rect.y1 + other.y0) * 0.5 : other.y0;
+        botLimit = Math.min(botLimit, mid - 1);
+      }
+    }
+
+    // Horizontal neighbors (same row / vertical overlap)
+    if (yOverlap > 4) {
+      if (ocx < cx) {
+        const mid = other.x1 <= rect.x0 ? (other.x1 + rect.x0) * 0.5 : other.x1;
+        leftLimit = Math.max(leftLimit, mid + 1.5);
+      } else {
+        const mid = rect.x1 <= other.x0 ? (rect.x1 + other.x0) * 0.5 : other.x0;
+        rightLimit = Math.min(rightLimit, mid - 1.5);
+      }
+    }
+  }
+
+  return {
+    leftLimit: Math.min(leftLimit, rect.x0),
+    rightLimit: Math.max(rightLimit, rect.x1),
+    topLimit: Math.min(topLimit, rect.y0),
+    botLimit: Math.max(botLimit, rect.y1),
+  };
+}
+
+export interface PdfPageLayout {
+  pageW: number;
+  pageH: number;
+  orientation: 'portrait' | 'landscape';
+  ox: number;
+  oy: number;
+  drawW: number;
+  drawH: number;
+}
+
+/**
+ * Compute orientation- and aspect-matched PDF page dimensions (in mm) so landscape forms,
+ * narrow receipts, square cards, and A4 sheets all fit edge-to-edge without giant letterbox offsets.
+ */
+export function computePdfPageLayout(imgWidthPx: number, imgHeightPx: number): PdfPageLayout {
+  const safeW = Math.max(1, imgWidthPx);
+  const safeH = Math.max(1, imgHeightPx);
+  const ratio = safeW / safeH;
+  const margin = 3;
+
+  if (ratio > 1.05) {
+    // Landscape page
+    const drawW = 297 - margin * 2;
+    const drawH = clamp(Math.round((drawW / ratio) * 10) / 10, 80, 297 - margin * 2);
+    const pageW = 297;
+    const pageH = Math.round((drawH + margin * 2) * 10) / 10;
+    return {
+      pageW,
+      pageH,
+      orientation: pageW >= pageH ? 'landscape' : 'portrait',
+      ox: margin,
+      oy: margin,
+      drawW,
+      drawH,
+    };
+  }
+
+  // Portrait or near-square page
+  const drawW = 210 - margin * 2;
+  const drawH = clamp(Math.round((drawW / ratio) * 10) / 10, 80, 420);
+  const pageW = 210;
+  const pageH = Math.round((drawH + margin * 2) * 10) / 10;
+  return {
+    pageW,
+    pageH,
+    orientation: pageH >= pageW ? 'portrait' : 'landscape',
+    ox: margin,
+    oy: margin,
+    drawW,
+    drawH,
+  };
+}
+
+export interface PdfTextPlacement {
+  bx: number;
+  cy: number;
+  bw: number;
+  bh: number;
+  fontPt: number;
+  horizontalScale: number;
+  angleDeg: number;
+}
+
+const MM_TO_PT = 72 / 25.4;
+
+/**
+ * Calibrate invisible PDF text coordinates, physical font size (pt), horizontal scale,
+ * and vertical middle anchor so selectable PDF text overlaps scanned glyphs accurately.
+ */
+export function computePdfTextBlockPlacement(
+  box: [number, number, number, number],
+  layout: PdfPageLayout,
+  measuredWidthMmAtComputedPt: number,
+  angleDegInput = 0
+): PdfTextPlacement {
+  const [ymin, xmin, ymax, xmax] = box;
+  const bx = layout.ox + (clamp(xmin, 0, 1000) / 1000) * layout.drawW;
+  const by = layout.oy + (clamp(ymin, 0, 1000) / 1000) * layout.drawH;
+  const bw = Math.max(2.5, ((clamp(xmax, 0, 1000) - clamp(xmin, 0, 1000)) / 1000) * layout.drawW);
+  const bh = Math.max(1.8, ((clamp(ymax, 0, 1000) - clamp(ymin, 0, 1000)) / 1000) * layout.drawH);
+
+  const fontPt = clamp(Math.round(bh * MM_TO_PT * 0.82 * 10) / 10, 4.5, 42);
+  const safeMeasured =
+    Number.isFinite(measuredWidthMmAtComputedPt) && measuredWidthMmAtComputedPt > 0.2
+      ? measuredWidthMmAtComputedPt
+      : bw;
+  const horizontalScale = clamp(Math.round((bw / safeMeasured) * 1000) / 1000, 0.35, 2.15);
+  const rawAngle = clampOcrAngle(angleDegInput);
+  const angleDeg = Math.abs(rawAngle) >= 2.2 ? rawAngle : 0;
+
+  return {
+    bx: Math.round(bx * 1000) / 1000,
+    cy: Math.round((by + bh * 0.5) * 1000) / 1000,
+    bw: Math.round(bw * 1000) / 1000,
+    bh: Math.round(bh * 1000) / 1000,
+    fontPt,
+    horizontalScale,
+    angleDeg,
+  };
 }
 

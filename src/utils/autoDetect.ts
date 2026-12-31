@@ -68,48 +68,54 @@ export function lerpQuad(current: Quad, target: Quad, alpha = 0.28): Quad {
 }
 
 /**
- * 3x3 morphological binary dilation + erosion (closing) so dark text headers,
- * photos, or table bars inside a white page never dent or fracture the page mask.
+ * 2-pass morphological binary dilation + erosion (5x5 closing) so dark text headers,
+ * photos, or thick table bars inside a white page never dent or fracture the page mask.
  */
 function closeBinaryMask(src: Uint8Array, width: number, height: number): Uint8Array {
   const total = width * height;
-  const dilated = new Uint8Array(total);
-  for (let y = 1; y < height - 1; y++) {
-    const row = y * width;
-    for (let x = 1; x < width - 1; x++) {
-      const idx = row + x;
-      if (
-        src[idx] ||
-        src[idx - 1] ||
-        src[idx + 1] ||
-        src[idx - width] ||
-        src[idx + width] ||
-        src[idx - width - 1] ||
-        src[idx - width + 1] ||
-        src[idx + width - 1] ||
-        src[idx + width + 1]
-      ) {
-        dilated[idx] = 1;
+  const dilateOnce = (input: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(total);
+    for (let y = 1; y < height - 1; y++) {
+      const row = y * width;
+      for (let x = 1; x < width - 1; x++) {
+        const idx = row + x;
+        if (
+          input[idx] ||
+          input[idx - 1] ||
+          input[idx + 1] ||
+          input[idx - width] ||
+          input[idx + width] ||
+          input[idx - width - 1] ||
+          input[idx - width + 1] ||
+          input[idx + width - 1] ||
+          input[idx + width + 1]
+        ) {
+          out[idx] = 1;
+        }
       }
     }
-  }
-  const closed = new Uint8Array(total);
-  for (let y = 1; y < height - 1; y++) {
-    const row = y * width;
-    for (let x = 1; x < width - 1; x++) {
-      const idx = row + x;
-      if (
-        dilated[idx] &&
-        dilated[idx - 1] &&
-        dilated[idx + 1] &&
-        dilated[idx - width] &&
-        dilated[idx + width]
-      ) {
-        closed[idx] = 1;
+    return out;
+  };
+  const erodeOnce = (input: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(total);
+    for (let y = 1; y < height - 1; y++) {
+      const row = y * width;
+      for (let x = 1; x < width - 1; x++) {
+        const idx = row + x;
+        if (
+          input[idx] &&
+          input[idx - 1] &&
+          input[idx + 1] &&
+          input[idx - width] &&
+          input[idx + width]
+        ) {
+          out[idx] = 1;
+        }
       }
     }
-  }
-  return closed;
+    return out;
+  };
+  return erodeOnce(erodeOnce(dilateOnce(dilateOnce(src))));
 }
 
 /**
@@ -366,7 +372,7 @@ function evaluatePaperComponent(
   strongEdgeThresh: number
 ): DetectionResult | null {
   const areaRatio = comp.length / total;
-  if (areaRatio < 0.08 || areaRatio > 0.92) return null;
+  if (areaRatio < 0.08 || areaRatio > 0.94) return null;
 
   const inComp = new Uint8Array(total);
   for (let i = 0; i < comp.length; i++) {
@@ -458,12 +464,12 @@ function evaluatePaperComponent(
 
   const refined = refineQuadByEdgeLines(edgePoints, [tl, tr, br, bl]);
 
-  // Slight inset toward centroid (1.4%) guarantees crisp paper borders with zero desk slivers
+  // Slight inset toward centroid (1.0%) keeps crisp paper borders without clipping outer text margins
   const cx = (refined[0].x + refined[1].x + refined[2].x + refined[3].x) / 4;
   const cy = (refined[0].y + refined[1].y + refined[2].y + refined[3].y) / 4;
   const inset = (p: Point2D): Point2D => ({
-    x: Math.max(0.01, Math.min(0.99, p.x + (cx - p.x) * 0.014)),
-    y: Math.max(0.01, Math.min(0.99, p.y + (cy - p.y) * 0.014)),
+    x: Math.max(0.01, Math.min(0.99, p.x + (cx - p.x) * 0.01)),
+    y: Math.max(0.01, Math.min(0.99, p.y + (cy - p.y) * 0.01)),
   });
   const quad: Quad = [inset(refined[0]), inset(refined[1]), inset(refined[2]), inset(refined[3])];
 
@@ -513,10 +519,10 @@ function evaluatePaperComponent(
   // Modest bonus for subtle printed/written ink edges inside the page (rejects flat blank wall glare)
   const interiorEdgeDensity = interiorEdges / Math.max(1, comp.length);
   const detailBonus =
-    interiorEdgeDensity >= 0.015 && interiorEdgeDensity <= 0.32 ? 0.08 : interiorEdgeDensity < 0.004 ? -0.14 : 0;
+    interiorEdgeDensity >= 0.012 && interiorEdgeDensity <= 0.38 ? 0.08 : interiorEdgeDensity < 0.004 ? -0.14 : 0;
 
   const contrastScore = Math.max(0, Math.min(1, (localContrast - 8) / 48));
-  const areaBonus = areaRatio >= 0.16 && areaRatio <= 0.82 ? 0.1 : 0;
+  const areaBonus = areaRatio >= 0.18 && areaRatio <= 0.86 ? 0.1 : 0;
   const sideBonus = strongSides === 4 ? 0.12 : strongSides === 3 ? 0.04 : -0.18;
 
   const confidence = Math.max(
@@ -536,68 +542,11 @@ function evaluatePaperComponent(
   return { quad, confidence, areaRatio };
 }
 
-/**
- * Detect the dominant paper document quadrilateral from raw RGBA pixel buffer.
- * Combines brightness + low-saturation paperness with a multi-channel Sobel edge barrier,
- * multi-component candidate scoring, perimeter edge alignment, and trimmed straight-edge
- * line intersection so bright surrounding desks/walls never expand the crop frame.
- */
-export function detectDocumentQuad(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number
-): DetectionResult {
+function extractMaskComponents(mask: Uint8Array, width: number, height: number, minCompSize: number): number[][] {
   const total = width * height;
-  if (total < 100 || rgba.length < total * 4) {
-    return { quad: DEFAULT_QUAD, confidence: 0, areaRatio: 0 };
-  }
-
-  // 1. Build "paperness" score: bright and low saturation pixels score high
-  const paperScore = new Uint8Array(total);
-  for (let i = 0; i < total; i++) {
-    const r = rgba[i * 4];
-    const g = rgba[i * 4 + 1];
-    const b = rgba[i * 4 + 2];
-    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
-    const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
-    const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
-    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-    // Penalize strongly colored backgrounds (wood desks, fabrics, colored tabletops)
-    const penalized = luma * (1 - sat * 0.7);
-    paperScore[i] = Math.max(0, Math.min(255, Math.round(penalized)));
-  }
-
-  // 2. Multi-channel edge map stops bright sheet masks from bleeding into light desks/walls
-  const { edgeMag, strongThresh } = computeColorEdgeMap(rgba, width, height);
-  const threshold = computeOtsuThreshold(paperScore);
-
-  const rawMask = new Uint8Array(total);
-  for (let i = 0; i < total; i++) {
-    rawMask[i] = paperScore[i] >= threshold ? 1 : 0;
-  }
-
-  // Closing bridges dark printed headers / signatures / figures inside paper cleanly
-  const closed = closeBinaryMask(rawMask, width, height);
-
-  // Carve a 1px edge barrier out of closed mask ONLY on genuinely crisp perimeter edges
-  // so white sheets resting on white/cream desks separate cleanly instead of merging!
-  const mask = new Uint8Array(total);
-  const barrierThresh = Math.max(26, Math.round(strongThresh * 1.15));
-  for (let y = 1; y < height - 1; y++) {
-    const row = y * width;
-    for (let x = 1; x < width - 1; x++) {
-      const idx = row + x;
-      if (!closed[idx]) continue;
-      // Only break connectivity on strong edge pixels flanked by slight brightness change
-      mask[idx] = edgeMag[idx] >= barrierThresh ? 0 : 1;
-    }
-  }
-
-  // Find connected components (keep top 6 largest to score by document likelihood, not just raw size)
   const visited = new Uint8Array(total);
   const queue = new Int32Array(total);
   const components: number[][] = [];
-  const minCompSize = Math.max(80, Math.floor(total * 0.06));
 
   for (let y = 1; y < height - 1; y++) {
     for (let x = 1; x < width - 1; x++) {
@@ -640,53 +589,90 @@ export function detectDocumentQuad(
     }
   }
 
-  // Also fallback to un-barriered closed mask if the edge barrier shattered a busy printed page
-  // into tiny pieces (e.g. heavily ruled form/grid paper)
-  if (components.length === 0) {
-    visited.fill(0);
-    for (let y = 1; y < height - 1; y++) {
-      for (let x = 1; x < width - 1; x++) {
-        const start = y * width + x;
-        if (!closed[start] || visited[start]) continue;
-        let head = 0;
-        let tail = 0;
-        queue[tail++] = start;
-        visited[start] = 1;
-        const comp: number[] = [];
-        while (head < tail) {
-          const idx = queue[head++];
-          comp.push(idx);
-          const cx = idx % width;
-          const cy = (idx - cx) / width;
-          if (cx > 0 && closed[idx - 1] && !visited[idx - 1]) {
-            visited[idx - 1] = 1;
-            queue[tail++] = idx - 1;
-          }
-          if (cx < width - 1 && closed[idx + 1] && !visited[idx + 1]) {
-            visited[idx + 1] = 1;
-            queue[tail++] = idx + 1;
-          }
-          if (cy > 0 && closed[idx - width] && !visited[idx - width]) {
-            visited[idx - width] = 1;
-            queue[tail++] = idx - width;
-          }
-          if (cy < height - 1 && closed[idx + width] && !visited[idx + width]) {
-            visited[idx + width] = 1;
-            queue[tail++] = idx + width;
-          }
-        }
-        if (comp.length >= minCompSize) {
-          components.push(comp);
-        }
+  components.sort((a, b) => b.length - a.length);
+  return components;
+}
+
+/**
+ * Detect the dominant paper document quadrilateral from raw RGBA pixel buffer.
+ * Combines brightness + low-saturation paperness with smart perimeter-only edge barriers
+ * (never slicing internal table rules), 5x5 closing, multi-component candidate scoring,
+ * perimeter edge alignment, and trimmed straight-edge line intersection.
+ */
+export function detectDocumentQuad(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): DetectionResult {
+  const total = width * height;
+  if (total < 100 || rgba.length < total * 4) {
+    return { quad: DEFAULT_QUAD, confidence: 0, areaRatio: 0 };
+  }
+
+  // 1. Build "paperness" score: bright and low saturation pixels score high
+  const paperScore = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    const r = rgba[i * 4];
+    const g = rgba[i * 4 + 1];
+    const b = rgba[i * 4 + 2];
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+    const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    // Penalize strongly colored backgrounds (wood desks, fabrics, colored tabletops)
+    const penalized = luma * (1 - sat * 0.7);
+    paperScore[i] = Math.max(0, Math.min(255, Math.round(penalized)));
+  }
+
+  // 2. Multi-channel edge map stops bright sheet masks from bleeding into light desks/walls
+  const { edgeMag, strongThresh } = computeColorEdgeMap(rgba, width, height);
+  const threshold = computeOtsuThreshold(paperScore);
+
+  const rawMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    rawMask[i] = paperScore[i] >= threshold ? 1 : 0;
+  }
+
+  // 5x5 closing bridges dark printed headers / signatures / thick table bars inside paper cleanly
+  const closed = closeBinaryMask(rawMask, width, height);
+
+  // Carve a 1px edge barrier out of closed mask ONLY on perimeter edges where one side drops
+  // in paperness relative to the other (separates white sheets on white desks WITHOUT slicing
+  // black printed table lines sandwiched between white paper on both sides!).
+  const mask = new Uint8Array(total);
+  const barrierThresh = Math.max(26, Math.round(strongThresh * 1.15));
+  const checkSpan = Math.max(4, Math.round(Math.min(width, height) * 0.018));
+
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const idx = row + x;
+      if (!closed[idx]) continue;
+      if (edgeMag[idx] < barrierThresh) {
+        mask[idx] = 1;
+        continue;
       }
+      // Check if opposite sides across span both remain paper-bright (interior printed table line)
+      const lx = Math.max(0, x - checkSpan);
+      const rx = Math.min(width - 1, x + checkSpan);
+      const ty = Math.max(0, y - checkSpan);
+      const by = Math.min(height - 1, y + checkSpan);
+      const pL = paperScore[row + lx];
+      const pR = paperScore[row + rx];
+      const pT = paperScore[ty * width + x];
+      const pB = paperScore[by * width + x];
+      const paperBothH = pL >= threshold && pR >= threshold && Math.abs(pL - pR) < 22;
+      const paperBothV = pT >= threshold && pB >= threshold && Math.abs(pT - pB) < 22;
+      mask[idx] = paperBothH && paperBothV ? 1 : 0;
     }
   }
 
-  components.sort((a, b) => b.length - a.length);
-  const topCandidates = components.slice(0, 6);
+  const minCompSize = Math.max(80, Math.floor(total * 0.06));
+  const barrieredComps = extractMaskComponents(mask, width, height, minCompSize).slice(0, 5);
+  const closedComps = extractMaskComponents(closed, width, height, minCompSize).slice(0, 4);
 
   let best: DetectionResult | null = null;
-  for (const comp of topCandidates) {
+  for (const comp of [...barrieredComps, ...closedComps]) {
     const res = evaluatePaperComponent(comp, total, width, height, paperScore, edgeMag, strongThresh);
     if (!res) continue;
     if (!best || res.confidence > best.confidence) {
@@ -703,4 +689,43 @@ export function detectDocumentQuad(
   }
 
   return best;
+}
+
+export interface PostCaptureQuadOptions {
+  detected: DetectionResult;
+  previewQuad?: Quad;
+  previewConfidence?: number;
+  previewAspect?: number;
+  captureAspect?: number;
+}
+
+/**
+ * Resolve final crop quad after taking a camera photo:
+ * Always trust fresh edge detection on the actual captured photo first (different FOV/aspect
+ * than live preview); only fall back to preview quad when photo aspect matches and preview
+ * lock was strong; otherwise use FULL_FRAME_QUAD so edges are never accidentally sliced.
+ */
+export function resolvePostCaptureQuad(opts: PostCaptureQuadOptions): Quad {
+  const {
+    detected,
+    previewQuad,
+    previewConfidence = 0,
+    previewAspect = 0,
+    captureAspect = 0,
+  } = opts;
+
+  if (detected.confidence >= 0.38 && detected.areaRatio >= 0.12) {
+    return detected.quad;
+  }
+
+  const aspectKnown = previewAspect > 0.1 && captureAspect > 0.1;
+  const aspectDelta = aspectKnown
+    ? Math.abs(previewAspect - captureAspect) / Math.max(0.01, captureAspect)
+    : 0;
+
+  if (previewQuad && previewConfidence >= 0.46 && aspectDelta < 0.08) {
+    return previewQuad;
+  }
+
+  return FULL_FRAME_QUAD;
 }

@@ -134,3 +134,83 @@ test('buildCloudSyncPayload and resolveSyncedAiPreferences round-trip encrypted 
   assert.equal(resolved.modelMode, 'manual');
   assert.equal(resolved.selectedModel, 'gemini-helium');
 });
+
+import {
+  fitPayloadWithinSyncLimit,
+  mergeCloudPayloads,
+  type CloudSyncPayload,
+} from './driveSync';
+
+test('mergeCloudPayloads unifies split Drive folders without dropping mobile or desktop scans', () => {
+  const mobilePayload: CloudSyncPayload = {
+    version: 1,
+    updatedAt: '2026-06-10T10:00:00.000Z',
+    theme: 'dark',
+    documents: [makeDoc('doc-mobile-1', 'Scan Mobile 1', '2026-06-10T10:00:00.000Z')],
+    aiConfig: { modelMode: 'auto', selectedModel: '', updatedAt: '2026-06-09T09:00:00.000Z' },
+  };
+  const pcPayload: CloudSyncPayload = {
+    version: 1,
+    updatedAt: '2026-06-10T12:00:00.000Z',
+    theme: 'light',
+    documents: [
+      makeDoc('doc-pc-1', 'Scan PC 1', '2026-06-10T12:00:00.000Z'),
+      makeDoc('doc-invoice-luna', 'Starter Demo Should Be Stripped', '2026-01-01T00:00:00.000Z'),
+    ],
+    aiConfig: {
+      modelMode: 'manual',
+      selectedModel: 'gemini-4-hydrogen',
+      encryptedApiKey: 'enc-key-blob',
+      updatedAt: '2026-06-10T12:00:00.000Z',
+    },
+  };
+
+  const merged = mergeCloudPayloads([mobilePayload, pcPayload]);
+  assert.ok(merged !== null);
+  assert.equal(merged.documents.length, 2);
+  assert.ok(merged.documents.some((d) => d.id === 'doc-mobile-1'));
+  assert.ok(merged.documents.some((d) => d.id === 'doc-pc-1'));
+  assert.equal(merged.documents.some((d) => d.id === 'doc-invoice-luna'), false);
+  assert.equal(merged.aiConfig.encryptedApiKey, 'enc-key-blob');
+  assert.equal(merged.theme, 'light');
+});
+
+test('fitPayloadWithinSyncLimit strips redundant rawDataUrl only when JSON exceeds limit', () => {
+  const payload: CloudSyncPayload = {
+    version: 1,
+    updatedAt: '2026-06-10T12:00:00.000Z',
+    theme: 'light',
+    aiConfig: { modelMode: 'auto', selectedModel: '', updatedAt: '2026-06-10T12:00:00.000Z' },
+    documents: [
+      {
+        ...makeDoc('doc-big', 'Gros scan', '2026-06-10T12:00:00.000Z'),
+        pages: [
+          {
+            id: 'p1',
+            rawDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(2000),
+            processedDataUrl: 'data:image/jpeg;base64,PROCESSED',
+            quad: [
+              { x: 0, y: 0 },
+              { x: 1, y: 0 },
+              { x: 1, y: 1 },
+              { x: 0, y: 1 },
+            ],
+            ocrBlocks: [],
+            look: 'auto',
+            rotation: 0,
+            width: 800,
+            height: 1100,
+          },
+        ],
+      },
+    ],
+  };
+
+  const kept = fitPayloadWithinSyncLimit(payload, 100_000);
+  assert.ok(kept.documents[0].pages[0].rawDataUrl.includes('AAAA'));
+
+  const compacted = fitPayloadWithinSyncLimit(payload, 500);
+  assert.equal(compacted.documents[0].pages[0].rawDataUrl, 'data:image/jpeg;base64,PROCESSED');
+  assert.equal(compacted.documents[0].pages[0].processedDataUrl, 'data:image/jpeg;base64,PROCESSED');
+});
+

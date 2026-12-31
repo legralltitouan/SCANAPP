@@ -138,11 +138,11 @@ export async function runRobustPageOcr(options: {
         }
       }
 
-      // If Pass 1 returned almost nothing despite visible text ink cells (e.g. messy handwriting
-      // or busy background), run top/bottom zoomed halves with contrast boost!
+      // If Pass 1 returned sparse blocks despite substantial ink cells (e.g. printed headers captured
+      // while handwritten ballpoint/pencil answers in cells were missed), run top/bottom zoomed halves!
       if (
-        blocks.length <= 3 &&
-        gapReport.totalTextCells >= 12 &&
+        blocks.length <= 5 &&
+        gapReport.totalTextCells >= 8 &&
         cropTasks.length === 0
       ) {
         cropTasks.push([0, 0, 540, 1000], [460, 0, 1000, 1000]);
@@ -160,6 +160,7 @@ export async function runRobustPageOcr(options: {
               existingCategories: [],
               galleryContext: [],
               focusRegionOnly: true,
+              handwritingMode: true,
             },
             signal
           );

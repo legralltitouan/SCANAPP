@@ -708,10 +708,17 @@ export function findUncoveredInkRegions(
         let rowMax = 0;
         for (let x = x0; x < x1; x += stepX) {
           const pi = (y * width + x) * 4;
-          const luma = 0.299 * rgba[pi] + 0.587 * rgba[pi + 1] + 0.114 * rgba[pi + 2];
-          if (luma < rowMin) rowMin = luma;
-          if (luma > rowMax) rowMax = luma;
-          const isDark = luma < inkThresh;
+          const r = rgba[pi];
+          const g = rgba[pi + 1];
+          const b = rgba[pi + 2];
+          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+          const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+          const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+          // Boost blue/purple/red pen strokes cleanly even when stroke luma is fairly light
+          const penSignal = Math.max(0, luma - (maxC - minC) * 0.38);
+          if (penSignal < rowMin) rowMin = penSignal;
+          if (penSignal > rowMax) rowMax = penSignal;
+          const isDark = penSignal < inkThresh;
           total++;
           if (isDark) dark++;
           if (isDark !== prevDark) {
@@ -729,14 +736,14 @@ export function findUncoveredInkRegions(
       const avgTrans = transitions / Math.max(1, rowCount);
       const avgContrast = colorVar / Math.max(1, rowCount);
 
-      // Text-like cell: printed OR handwritten strokes (moderate dark ratio, multiple crossings, real contrast)
-      // Excludes pure blank paper (<0.6% dark) and solid black bars/shadows (>62% dark with few edges)
+      // Text-like cell: printed OR fine pen handwriting strokes (moderate dark ratio, crossings, real contrast)
+      // Excludes pure blank paper (<0.35% dark) and flat solid borders (>68% dark with few crossings)
       if (
-        darkRatio >= 0.006 &&
-        darkRatio <= 0.65 &&
+        darkRatio >= 0.0035 &&
+        darkRatio <= 0.68 &&
         activeEdgeRows >= 2 &&
-        avgTrans >= 1.8 &&
-        avgContrast >= 38
+        avgTrans >= 1.4 &&
+        avgContrast >= 24
       ) {
         hasInk[idx] = 1;
         cellScore[idx] = Math.min(1, avgTrans / 9);

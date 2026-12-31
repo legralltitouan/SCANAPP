@@ -14,8 +14,11 @@ import {
   buildCenterRotationInverseHomography,
   clamp,
   clampOcrAngle,
+  computeCellSafeCorridor,
   computeDeskewFitScale,
   computeHomography,
+  computePdfPageLayout,
+  computePdfTextBlockPlacement,
   detectBorderWedgesMask,
   estimateKeystoneQuad,
   estimateOutputDimensions,
@@ -63,12 +66,12 @@ export async function decodeAndPreloadImage(src: string): Promise<HTMLImageEleme
 }
 
 /**
- * Run automatic paper edge detection on any image URL/dataUrl at 320px analysis width.
+ * Run automatic paper edge detection on any image URL/dataUrl at 480px analysis width.
  */
 export async function detectQuadFromImage(sourceUrl: string): Promise<DetectionResult> {
   const img = await loadImage(sourceUrl);
-  const w = 320;
-  const h = Math.max(120, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * w));
+  const w = 480;
+  const h = Math.max(160, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * w));
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -649,16 +652,16 @@ export async function renderPerspectiveScan(options: {
         const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
 
         let whiteSnap = 0;
-        if (sat < 0.16 && luma > 214) {
-          const wRaw = (luma - 214) / 12;
+        if (sat < 0.12 && luma > 219) {
+          const wRaw = (luma - 219) / 7.5;
           whiteSnap = wRaw > 1 ? 1 : wRaw;
-        } else if (luma > 230) {
-          const wRaw = (luma - 230) / 20;
+        } else if (luma > 236) {
+          const wRaw = (luma - 236) / 15;
           whiteSnap = wRaw > 1 ? 1 : wRaw;
         }
 
-        const inkDeepen = luma < 214 ? 0.62 + (luma / 214) * 0.38 : 1;
-        const satBoost = luma < 216 ? 1.14 : 0.65;
+        const inkDeepen = luma < 224 ? 0.56 + (luma / 224) * 0.44 : 1;
+        const satBoost = luma < 226 ? 1.18 : 0.72;
 
         const dr = ((nr - luma) * satBoost + luma) * inkDeepen;
         const dg = ((ng - luma) * satBoost + luma) * inkDeepen;
@@ -675,8 +678,8 @@ export async function renderPerspectiveScan(options: {
 
       if (isHd) {
         const lum = 0.299 * er + 0.587 * eg + 0.114 * eb;
-        if (lum < 216) {
-          const factor = 0.68 + (lum / 216) * 0.32;
+        if (lum < 224) {
+          const factor = 0.64 + (lum / 224) * 0.36;
           dstData[outIdx] = Math.round(er * factor);
           dstData[outIdx + 1] = Math.round(eg * factor);
           dstData[outIdx + 2] = Math.round(eb * factor);
@@ -906,9 +909,9 @@ function fillFeatheredRect(
 }
 
 /**
- * Expand a rotated/axis-aligned OCR box slightly in Y/X to swallow any leftover ink
- * strokes clipped by imprecise LLM coordinates, while stopping at clean white gaps
- * and protecting long horizontal form divider lines.
+ * Expand an axis-aligned OCR box inside its 4-way neighbor corridor to swallow all
+ * original characters (including wider CJK character spacing), while stopping strictly
+ * before vertical or horizontal table grid rules so borders remain intact.
  */
 function expandEraseBoundsToInk(
   srcPixels: Uint8ClampedArray,
@@ -918,16 +921,23 @@ function expandEraseBoundsToInk(
   y0: number,
   x1: number,
   y1: number,
+  neighborLeftLimit: number,
+  neighborRightLimit: number,
   neighborTopLimit: number,
   neighborBotLimit: number,
   bgLuma: number
-): { x0: number; y0: number; x1: number; y1: number } {
-  const inkThresh = Math.max(142, bgLuma - 34);
+): { x0: number; y0: number; x1: number; y1: number; inkX0: number; inkY0: number; inkX1: number; inkY1: number } {
+  const inkThresh = Math.max(142, bgLuma - 32);
 
   const isInk = (px: number, py: number) => {
     if (px < 0 || px >= w || py < 0 || py >= h) return false;
     const i = (py * w + px) * 4;
-    return 0.299 * srcPixels[i] + 0.587 * srcPixels[i + 1] + 0.114 * srcPixels[i + 2] < inkThresh;
+    const r = srcPixels[i];
+    const g = srcPixels[i + 1];
+    const b = srcPixels[i + 2];
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    return luma - chroma * 0.25 < inkThresh;
   };
 
   const rowInkRatio = (py: number, lx: number, rx: number) => {
@@ -941,33 +951,35 @@ function expandEraseBoundsToInk(
     return total > 0 ? dark / total : 0;
   };
 
-  const colHasInk = (px: number, ty: number, by: number) => {
+  const colInkRatio = (px: number, ty: number, by: number) => {
     let dark = 0;
-    for (let py = Math.max(0, Math.floor(ty)); py < Math.min(h, Math.ceil(by)); py++) {
-      if (isInk(px, py)) {
-        dark++;
-        if (dark >= 2) return true;
-      }
+    let total = 0;
+    const startY = Math.max(0, Math.floor(ty));
+    const endY = Math.min(h, Math.ceil(by));
+    for (let py = startY; py < endY; py++) {
+      total++;
+      if (isInk(px, py)) dark++;
     }
-    return false;
+    return { ratio: total > 0 ? dark / total : 0, dark };
   };
 
   const boxH = Math.max(8, y1 - y0);
   const boxW = Math.max(12, x1 - x0);
-  const maxGrowY = Math.min(Math.round(boxH * 0.72), 36);
-  const maxGrowX = Math.min(Math.round(boxW * 0.22), 72);
+  const maxGrowY = Math.min(Math.round(boxH * 0.8), 38);
+  const maxGrowX = Math.min(Math.round(Math.max(boxW * 0.35, boxH * 2.2)), 90);
+  const gapTolX = Math.min(11, Math.max(6, Math.round(boxH * 0.42)));
 
   let ey0 = Math.max(0, Math.floor(y0));
   let ey1 = Math.min(h - 1, Math.ceil(y1));
   let ex0 = Math.max(0, Math.floor(x0));
   let ex1 = Math.min(w - 1, Math.ceil(x1));
 
-  // Expand top/bottom stopping at clean white gaps OR solid horizontal table divider lines
+  // Trim inside edges slightly off any vertical/horizontal table borders first
   const minY = Math.max(0, Math.floor(Math.max(y0 - maxGrowY, neighborTopLimit)));
   let gap = 0;
   for (let py = ey0 - 1; py >= minY; py--) {
     const ratio = rowInkRatio(py, ex0, ex1);
-    if (ratio > 0.6) break; // horizontal divider rule — protect it!
+    if (ratio > 0.56) break; // horizontal table line — preserve it!
     if (ratio > 0.008) {
       ey0 = py;
       gap = 0;
@@ -981,7 +993,7 @@ function expandEraseBoundsToInk(
   gap = 0;
   for (let py = ey1 + 1; py <= maxY; py++) {
     const ratio = rowInkRatio(py, ex0, ex1);
-    if (ratio > 0.6) break;
+    if (ratio > 0.56) break;
     if (ratio > 0.008) {
       ey1 = py;
       gap = 0;
@@ -991,32 +1003,63 @@ function expandEraseBoundsToInk(
     }
   }
 
-  // Expand left/right slightly to capture clipped opening/closing characters
-  const minX = Math.max(0, Math.floor(x0 - maxGrowX));
+  // Expand left/right stopping cleanly BEFORE vertical table grid lines & horizontal neighbor limits
+  const minX = Math.max(0, Math.floor(Math.max(x0 - maxGrowX, neighborLeftLimit)));
   gap = 0;
   for (let px = ex0 - 1; px >= minX; px--) {
-    if (colHasInk(px, ey0, ey1)) {
+    const { ratio, dark } = colInkRatio(px, Math.max(0, ey0 - 1), Math.min(h - 1, ey1 + 1));
+    if (ratio > 0.58) break; // vertical table rule — do NOT erase border!
+    if (dark >= 2) {
       ex0 = px;
       gap = 0;
     } else {
       gap++;
-      if (gap >= 5) break;
+      if (gap >= gapTolX) break;
     }
   }
 
-  const maxX = Math.min(w - 1, Math.ceil(x1 + maxGrowX));
+  const maxX = Math.min(w - 1, Math.ceil(Math.min(x1 + maxGrowX, neighborRightLimit)));
   gap = 0;
   for (let px = ex1 + 1; px <= maxX; px++) {
-    if (colHasInk(px, ey0, ey1)) {
+    const { ratio, dark } = colInkRatio(px, Math.max(0, ey0 - 1), Math.min(h - 1, ey1 + 1));
+    if (ratio > 0.58) break;
+    if (dark >= 2) {
       ex1 = px;
       gap = 0;
     } else {
       gap++;
-      if (gap >= 5) break;
+      if (gap >= gapTolX) break;
     }
   }
 
-  return { x0: ex0, y0: ey0, x1: ex1, y1: ey1 };
+  // Locate true interior text ink bounds inside the safe cell (ignoring long outer border rules)
+  let inkX0 = ex1;
+  let inkX1 = ex0;
+  let inkY0 = ey1;
+  let inkY1 = ey0;
+  for (let py = ey0; py <= ey1; py++) {
+    if (rowInkRatio(py, ex0, ex1) > 0.58) continue;
+    for (let px = ex0; px <= ex1; px++) {
+      if (isInk(px, py)) {
+        if (px < inkX0) inkX0 = px;
+        if (px > inkX1) inkX1 = px;
+        if (py < inkY0) inkY0 = py;
+        if (py > inkY1) inkY1 = py;
+      }
+    }
+  }
+
+  const hasTightInk = inkX1 > inkX0 + 4 && inkY1 > inkY0 + 3;
+  return {
+    x0: ex0,
+    y0: ey0,
+    x1: ex1,
+    y1: ey1,
+    inkX0: hasTightInk ? inkX0 : ex0,
+    inkY0: hasTightInk ? inkY0 : ey0,
+    inkX1: hasTightInk ? inkX1 : ex1,
+    inkY1: hasTightInk ? inkY1 : ey1,
+  };
 }
 
 export interface RenderedTranslationResult {
@@ -1136,6 +1179,7 @@ export async function renderTranslatedPageImage(options: {
     bgLuma: number;
     fg: string;
     block: OcrBlock;
+    blockIndex: number;
   }> = [];
 
   for (let i = 0; i < count; i++) {
@@ -1173,13 +1217,14 @@ export async function renderTranslatedPageImage(options: {
       bgLuma: colors.bgLuma,
       fg: trans.textColor || colors.fg,
       block: trans,
+      blockIndex: i,
     });
   }
 
-  // Build full vertical collision map from ALL original blocks (including unchanged/skipped lines!)
-  // so erasing a translated line NEVER clips an adjacent unchanged line like a street address.
+  // Build full 4-way collision map from ALL original blocks (including unchanged/skipped lines!)
+  // so erasing a translated line NEVER clips an adjacent column or unchanged line.
   const allBlockRects = originalBlocks
-    .map((orig, i) => {
+    .map((orig) => {
       if (!orig?.box) return null;
       const [ymin, xmin, ymax, xmax] = orig.box;
       const ox = clamp((xmin / 1000) * w, 0, w - 4);
@@ -1191,48 +1236,27 @@ export async function renderTranslatedPageImage(options: {
         oy + ((ymax - ymin) / 2000) * h
       );
       return {
-        origIdx: i,
         x0: centerMapped.x - bw / 2,
         y0: centerMapped.y - bh / 2,
         x1: centerMapped.x + bw / 2,
         y1: centerMapped.y + bh / 2,
-        cy: centerMapped.y,
       };
     })
     .filter((r): r is NonNullable<typeof r> => r !== null);
 
-  // Sort top-to-bottom so neighbor vertical clearance prevents erasing adjacent lines
+  // Sort top-to-bottom so neighbor clearance keeps rows aligned strictly inside their own cells
   const ordered = [...rawItems].sort((a, b) => a.cy - b.cy);
 
-  // Pass 1: expand each erase patch to capture 100% of clipped/skewed ink glyphs without invading neighbors
+  // Pass 1: expand each erase patch within 4-way cell corridor without eating table rules
   const eraseRects = ordered.map((item) => {
-    let topLimit = 0;
-    let botLimit = h - 1;
-    for (const other of allBlockRects) {
-      // Skip self (same center & bounds)
-      if (
-        Math.abs(other.cy - item.cy) < 2 &&
-        Math.abs(other.x0 - item.x0) < 4 &&
-        Math.abs(other.x1 - item.x1) < 4
-      ) {
-        continue;
-      }
-      const xOverlap = Math.min(item.x1, other.x1) - Math.max(item.x0, other.x0);
-      if (xOverlap <= 8) continue;
-      if (other.cy < item.cy) {
-        const safeMid = other.y1 <= item.y0 ? (other.y1 + item.y0) / 2 : other.y1;
-        topLimit = Math.max(topLimit, safeMid + 1);
-      } else {
-        const safeMid = item.y1 <= other.y0 ? (item.y1 + other.y0) / 2 : other.y0;
-        botLimit = Math.min(botLimit, safeMid - 1);
-      }
-    }
-    // Keep a valid interval even for tightly packed lines
-    const clampedTopLimit = Math.min(topLimit, item.y0);
-    const clampedBotLimit = Math.max(botLimit, item.y1);
+    const corridor = computeCellSafeCorridor(
+      { x0: item.x0, y0: item.y0, x1: item.x1, y1: item.y1 },
+      allBlockRects,
+      w,
+      h
+    );
 
     if (Math.abs(item.angleRad) < 0.08) {
-      // Axis-aligned ink expansion catches slightly clipped letters cleanly while protecting divider lines & neighbors
       const exp = expandEraseBoundsToInk(
         srcPixels,
         w,
@@ -1241,30 +1265,53 @@ export async function renderTranslatedPageImage(options: {
         item.y0,
         item.x1,
         item.y1,
-        clampedTopLimit,
-        clampedBotLimit,
+        corridor.leftLimit,
+        corridor.rightLimit,
+        corridor.topLimit,
+        corridor.botLimit,
         item.bgLuma
       );
-      const safeY0 = Math.max(clampedTopLimit, exp.y0);
-      const safeY1 = Math.min(clampedBotLimit, exp.y1);
+      const safeX0 = Math.max(corridor.leftLimit, exp.x0);
+      const safeX1 = Math.min(corridor.rightLimit, exp.x1);
+      const safeY0 = Math.max(corridor.topLimit, exp.y0);
+      const safeY1 = Math.min(corridor.botLimit, exp.y1);
+      const padX = Math.max(0, Math.min(2, (safeX0 - corridor.leftLimit) * 0.45, (corridor.rightLimit - safeX1) * 0.45));
+      const padY = Math.max(0, Math.min(2, (safeY0 - corridor.topLimit) * 0.45, (corridor.botLimit - safeY1) * 0.45));
+      const drawX0 = Math.max(safeX0, Math.min(item.x0, exp.inkX0));
+      const drawX1 = Math.min(safeX1, Math.max(item.x1, exp.inkX1));
+      const drawY0 = Math.max(safeY0, exp.inkY0);
+      const drawY1 = Math.min(safeY1, exp.inkY1);
       return {
         item,
-        cx: (exp.x0 + exp.x1) / 2,
+        cx: (safeX0 + safeX1) / 2,
         cy: (safeY0 + safeY1) / 2,
-        bw: exp.x1 - exp.x0,
-        bh: Math.max(item.bh * 0.85, safeY1 - safeY0),
-        padY: Math.max(0, Math.min(2, (safeY0 - clampedTopLimit) * 0.5, (clampedBotLimit - safeY1) * 0.5)),
+        bw: Math.max(8, safeX1 - safeX0),
+        bh: Math.max(8, safeY1 - safeY0),
+        drawX0,
+        drawY0,
+        drawBw: Math.max(12, drawX1 - drawX0),
+        drawBh: Math.max(8, drawY1 - drawY0),
+        padX,
+        padY,
+        topLimit: corridor.topLimit,
+        botLimit: corridor.botLimit,
       };
     }
 
-    // For genuinely angled stamps/lines, add generous oriented clearance so no ghost glyphs peek out
     return {
       item,
       cx: item.cx,
       cy: item.cy,
-      bw: item.bw + 12,
-      bh: item.bh + 6,
+      bw: item.bw + 8,
+      bh: item.bh + 4,
+      drawX0: item.x0,
+      drawY0: item.y0,
+      drawBw: item.bw,
+      drawBh: item.bh,
+      padX: 1,
       padY: 1,
+      topLimit: corridor.topLimit,
+      botLimit: corridor.botLimit,
     };
   });
 
@@ -1274,9 +1321,9 @@ export async function renderTranslatedPageImage(options: {
     ctx.rotate(r.item.angleRad);
     fillFeatheredRect(
       ctx,
-      -r.bw / 2 - 4,
+      -r.bw / 2 - r.padX,
       -r.bh / 2 - r.padY,
-      r.bw + 8,
+      r.bw + r.padX * 2,
       r.bh + r.padY * 2,
       r.item.bgR,
       r.item.bgG,
@@ -1334,8 +1381,13 @@ export async function renderTranslatedPageImage(options: {
 
   for (const r of eraseRects) {
     const item = r.item;
-    const text = item.block.text.trim();
-    const inkMetrics = measureBoxInkMetrics(item.x0, item.y0, item.bw, item.bh, item.bgLuma);
+    const rawDx = r.drawX0;
+    const rawDx2 = r.drawX0 + r.drawBw;
+    const boxCenterX = r.drawX0 + r.drawBw / 2;
+    const naturalTop = r.drawY0;
+    const naturalBot = Math.min(r.botLimit, r.drawY0 + r.drawBh);
+
+    const inkMetrics = measureBoxInkMetrics(r.drawX0, r.drawY0, r.drawBw, r.drawBh, item.bgLuma);
     const typo = resolveBlockTypography({
       fontStyle: item.block.fontStyle,
       weight: item.block.weight,
@@ -1382,7 +1434,6 @@ export async function renderTranslatedPageImage(options: {
         ctx.font = fontForWeight(sz, tok.bold);
         const tw = ctx.measureText(tok.text).width;
         if (currentLine.length > 0 && !isSpace && currentW + tw > maxW) {
-          // Trim trailing whitespace on finished line
           while (currentLine.length > 0 && /^\s+$/.test(currentLine[currentLine.length - 1].text)) {
             currentLine.pop();
           }
@@ -1403,67 +1454,80 @@ export async function renderTranslatedPageImage(options: {
         currentLine.pop();
       }
       if (currentLine.length > 0) wrapped.push(currentLine);
-      return wrapped.length > 0 ? wrapped : [[{ text, bold: blockDefaultBold }]];
+      return wrapped.length > 0 ? wrapped : [[{ text: item.block.text, bold: blockDefaultBold }]];
     };
 
-    const isNarrowBox = r.bh / Math.max(1, r.bw) > 0.25 || text.length > 68;
-    const x1 = item.x0;
-    const x2 = item.x1;
-    let safeTop = item.y0;
+    let safeTop = naturalTop;
     for (const prev of placedSlots) {
-      const xOverlap = Math.min(x2, prev.x2) - Math.max(x1, prev.x1);
-      if (xOverlap > Math.min(item.bw, prev.x2 - prev.x1) * 0.22 && safeTop < prev.y2 + 2 && item.cy > prev.y1) {
-        safeTop = prev.y2 + 2;
+      const xOverlap = Math.min(rawDx2, prev.x2) - Math.max(rawDx, prev.x1);
+      if (xOverlap > Math.min(r.drawBw, prev.x2 - prev.x1) * 0.25 && safeTop < prev.y2 + 1 && naturalTop >= prev.y1 - 2) {
+        // Only nudge inside THIS cell's vertical corridor — never overflow below botLimit!
+        safeTop = Math.min(prev.y2 + 1, Math.max(naturalTop, r.botLimit - 9));
       }
     }
-    const maxAvailH = Math.max(10, Math.min(item.bh, item.y1 - safeTop));
-    const drawCy = safeTop + maxAvailH / 2 + inkMetrics.inkBaselineOffset;
+    const maxAvailH = Math.max(8, Math.min(r.drawBh * 1.15, Math.max(naturalBot, r.botLimit) - safeTop));
+    const drawCy = clamp(
+      safeTop + maxAvailH / 2 + inkMetrics.inkBaselineOffset * 0.5,
+      safeTop + 4,
+      Math.max(safeTop + 4, r.botLimit - 4)
+    );
+    const isNarrowBox = r.drawBh / Math.max(1, r.drawBw) > 0.34 || item.block.text.length > 72;
 
-    // Calibrate target fontSize directly against measured printed cap-height (tighter visual match!)
     const targetFromInk = isNarrowBox
-      ? maxAvailH * 0.64
-      : Math.min(maxAvailH * 0.86, inkMetrics.capHeightPx * 1.04);
-    const maxFont = Math.max(9, Math.min(34, Math.round(targetFromInk * 2) / 2));
-    const minFont = Math.max(7.5, Math.round(Math.min(9.5, maxAvailH * 0.36)));
+      ? maxAvailH * 0.66
+      : Math.min(maxAvailH * 0.88, inkMetrics.capHeightPx * 1.02);
+    const maxFont = Math.max(8.5, Math.min(34, Math.round(targetFromInk * 2) / 2));
+    const minFont = Math.max(6.5, Math.round(Math.min(8.5, maxAvailH * 0.38)));
 
     let fontSize = maxFont;
     let richLines: InlineTextRun[][] = [richRuns];
 
     if (isNarrowBox) {
       while (fontSize >= minFont) {
-        richLines = wrapRichRuns(fontSize, item.bw * 0.99);
-        const lh = fontSize * 1.14;
-        if (richLines.length * lh <= maxAvailH * 1.1 || fontSize === minFont) break;
+        richLines = wrapRichRuns(fontSize, r.drawBw * 0.96);
+        const lh = fontSize * 1.12;
+        if (richLines.length * lh <= maxAvailH * 1.05 || fontSize === minFont) break;
         fontSize -= 0.5;
       }
     } else {
       while (fontSize >= minFont) {
-        if (measureRichLineWidth(fontSize, richRuns) <= item.bw * 0.99 || fontSize === minFont) break;
+        if (measureRichLineWidth(fontSize, richRuns) <= r.drawBw * 0.96 || fontSize === minFont) break;
         fontSize -= 0.5;
       }
       richLines = [richRuns];
     }
 
-    const lineHeight = fontSize * 1.14;
+    const lineHeight = fontSize * 1.12;
     const totalH = richLines.length * lineHeight;
     placedSlots.push({
-      x1,
-      x2,
-      y1: drawCy - totalH / 2,
-      y2: drawCy + totalH / 2,
+      x1: rawDx,
+      x2: rawDx2,
+      y1: Math.max(r.topLimit, drawCy - totalH / 2),
+      y2: Math.min(r.botLimit, drawCy + totalH / 2),
     });
 
+    // Keep synced block box aligned cleanly with exact drawn translation coordinates
+    syncedTranslatedBlocks[item.blockIndex] = {
+      ...syncedTranslatedBlocks[item.blockIndex],
+      box: [
+        Math.round(clamp(((drawCy - totalH / 2) / h) * 1000, 0, 996) * 10) / 10,
+        Math.round(clamp((rawDx / w) * 1000, 0, 996) * 10) / 10,
+        Math.round(clamp(((drawCy + totalH / 2) / h) * 1000, 4, 1000) * 10) / 10,
+        Math.round(clamp((rawDx2 / w) * 1000, 4, 1000) * 10) / 10,
+      ],
+    };
+
     ctx.save();
-    ctx.translate(item.cx, drawCy);
+    ctx.translate(boxCenterX, drawCy);
     ctx.rotate(item.angleRad);
     ctx.fillStyle = item.fg;
     ctx.strokeStyle = item.fg;
     const align = item.block.align || 'left';
-    const anchorX = align === 'center' ? 0 : align === 'right' ? item.bw / 2 : -item.bw / 2;
+    const anchorX = align === 'center' ? 0 : align === 'right' ? r.drawBw / 2 : -r.drawBw / 2;
 
     let cursorY = -totalH / 2 + lineHeight / 2;
     for (const lineRuns of richLines) {
-      const drawMaxW = item.bw * 0.99;
+      const drawMaxW = r.drawBw * 0.96;
       if (!hasMixedRuns) {
         const plainLine = lineRuns.map((s) => s.text).join('');
         ctx.font = fontForWeight(fontSize, Boolean(lineRuns[0]?.bold));
@@ -1623,24 +1687,36 @@ export async function cropRegionToJpegDataUrl(
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
 
   if (boostContrast) {
-    // Gentle percentile contrast stretch so pale cursive pen / pencil handwriting pops cleanly
+    // Pen & handwriting contrast stretch: pulls pale ballpoint/gel/pencil strokes crisply dark
+    // while anchoring white paper cleanly so OCR sees every cursive letter clearly.
     const imgData = ctx.getImageData(0, 0, dw, dh);
     const d = imgData.data;
     const sampleStep = Math.max(4, Math.floor(d.length / 4 / 2000) * 4);
     const lums: number[] = [];
     for (let i = 0; i < d.length; i += sampleStep) {
-      lums.push(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      lums.push(Math.max(0, lum - chroma * 0.35));
     }
     lums.sort((a, b) => a - b);
-    const low = Math.max(0, Math.min(110, lums[Math.floor(lums.length * 0.03)] ?? 20));
-    const high = Math.max(low + 55, Math.min(255, lums[Math.floor(lums.length * 0.92)] ?? 245));
+    const low = Math.max(0, Math.min(120, lums[Math.floor(lums.length * 0.03)] ?? 20));
+    const high = Math.max(low + 48, Math.min(255, lums[Math.floor(lums.length * 0.90)] ?? 242));
     const invSpan = 255 / (high - low);
     for (let i = 0; i < d.length; i += 4) {
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      // Extra darkening when pixel carries pen color chroma or medium-grey pencil stroke
+      const penPull = lum < 236 && chroma > 14 ? 0.72 : 1;
       for (let c = 0; c < 3; c++) {
-        const v = (d[i + c] - low) * invSpan;
-        // Slight gamma darken on mid-tones (helps thin pen ink without hurting white background)
+        const v = (d[i + c] * penPull - low) * invSpan;
         const n = Math.max(0, Math.min(1, v / 255));
-        d[i + c] = Math.round(Math.pow(n, 1.18) * 255);
+        d[i + c] = Math.round(Math.pow(n, 1.32) * 255);
       }
     }
     ctx.putImageData(imgData, 0, 0);
@@ -1652,8 +1728,8 @@ export async function cropRegionToJpegDataUrl(
 }
 
 /**
- * Generate a genuinely SEARCHABLE A4 PDF with an invisible OCR text layer
- * overlaid precisely on each scanned page image.
+ * Generate a genuinely SEARCHABLE PDF whose page size/orientation adapts cleanly to each page's
+ * aspect ratio, with pixel-calibrated invisible selectable text anchored over every OCR box.
  */
 export async function generateDocumentPdf(
   doc: ScannedDocument,
@@ -1664,70 +1740,78 @@ export async function generateDocumentPdf(
   base64: string;
   filename: string;
 }> {
-  const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const pageW = 210;
-  const pageH = 297;
-  const margin = 8;
+  let pdf: jsPDF | null = null;
 
   if (doc.pages.length > 0) {
     for (let i = 0; i < doc.pages.length; i++) {
-      if (i > 0) pdf.addPage();
       const page = doc.pages[i];
       const showTranslated = Boolean(useTranslated && page.translatedDataUrl);
       const imageUrl = showTranslated
         ? page.translatedDataUrl!
         : page.processedDataUrl || page.rawDataUrl;
       const imgInfo = await toJpegDataUrl(imageUrl, maxEdge);
+      const layout = computePdfPageLayout(imgInfo.width, imgInfo.height);
 
-      const maxW = pageW - margin * 2;
-      const maxH = pageH - margin * 2;
-      const ratio = imgInfo.width / imgInfo.height;
-      let drawW = maxW;
-      let drawH = drawW / ratio;
-      if (drawH > maxH) {
-        drawH = maxH;
-        drawW = drawH * ratio;
+      if (!pdf) {
+        pdf = new jsPDF({
+          orientation: layout.orientation,
+          unit: 'mm',
+          format: [layout.pageW, layout.pageH],
+        });
+      } else {
+        pdf.addPage([layout.pageW, layout.pageH], layout.orientation);
       }
-      const ox = (pageW - drawW) / 2;
-      const oy = (pageH - drawH) / 2;
 
-      pdf.addImage(imgInfo.dataUrl, 'JPEG', ox, oy, drawW, drawH, undefined, 'FAST');
+      pdf.addImage(
+        imgInfo.dataUrl,
+        'JPEG',
+        layout.ox,
+        layout.oy,
+        layout.drawW,
+        layout.drawH,
+        undefined,
+        'FAST'
+      );
 
-      // Embed invisible selectable text layer positioned over exact OCR boxes
+      // Embed invisible selectable text layer positioned pixel-accurately over exact OCR boxes
       const blocks = showTranslated && page.translatedBlocks?.length ? page.translatedBlocks : page.ocrBlocks;
       if (blocks && blocks.length > 0) {
         pdf.setFont('helvetica', 'normal');
         for (const block of blocks) {
-          const text = block.text?.trim();
-          if (!text || !block.box) continue;
-          const [ymin, xmin, ymax, xmax] = block.box;
-          const bx = ox + (clamp(xmin, 0, 1000) / 1000) * drawW;
-          const by = oy + (clamp(ymin, 0, 1000) / 1000) * drawH;
-          const bw = Math.max(4, ((clamp(xmax, 0, 1000) - clamp(xmin, 0, 1000)) / 1000) * drawW);
-          const bh = Math.max(2.5, ((clamp(ymax, 0, 1000) - clamp(ymin, 0, 1000)) / 1000) * drawH);
-          let fontPt = clamp(bh * 2.05, 5, 22);
-          pdf.setFontSize(fontPt);
-          const measuredW = pdf.getTextWidth(text);
-          if (measuredW > bw * 1.02 && measuredW > 0) {
-            fontPt = clamp(fontPt * (bw / measuredW), 4.5, 22);
-            pdf.setFontSize(fontPt);
-          }
-          const rawAngle = clampOcrAngle(block.angleDeg ?? 0);
-          const angleDeg = Math.abs(rawAngle) >= 2.2 ? rawAngle : 0;
-          // jsPDF renderingMode 'invisible' embeds real selectable & searchable text without altering the scan image
-          pdf.text(text, bx, by + bh * 0.8, {
+          const singleLine = block.text?.replace(/\s+/g, ' ').trim();
+          if (!singleLine || !block.box) continue;
+          const prelim = computePdfTextBlockPlacement(block.box, layout, 0, block.angleDeg ?? 0);
+          pdf.setFontSize(prelim.fontPt);
+          // For non-Latin scripts where Helvetica getTextWidth misreports width, guard against bogus 0/inflated metrics
+          const hasNonLatin = /[^\u0000-\u024f]/.test(singleLine);
+          const rawMeasuredMm = pdf.getTextWidth(singleLine);
+          const safeMeasuredMm = hasNonLatin
+            ? Math.max(prelim.bw * 0.72, Array.from(singleLine).length * prelim.fontPt * 0.24)
+            : rawMeasuredMm;
+          const placed = computePdfTextBlockPlacement(
+            block.box,
+            layout,
+            safeMeasuredMm,
+            block.angleDeg ?? 0
+          );
+
+          pdf.text(singleLine, placed.bx, placed.cy, {
+            baseline: 'middle',
+            align: 'left',
+            horizontalScale: placed.horizontalScale,
             renderingMode: 'invisible',
-            angle: angleDeg !== 0 ? -angleDeg : undefined,
+            angle: placed.angleDeg !== 0 ? -placed.angleDeg : undefined,
           });
         }
       } else if (i === 0 && doc.ocrText.trim()) {
         // Fallback invisible full text when coordinates weren't available
         pdf.setFontSize(9);
-        const lines = pdf.splitTextToSize(doc.ocrText.slice(0, 4500), drawW);
-        pdf.text(lines, ox + 2, oy + 6, { renderingMode: 'invisible' });
+        const lines = pdf.splitTextToSize(doc.ocrText.slice(0, 4500), layout.drawW);
+        pdf.text(lines, layout.ox + 2, layout.oy + 6, { renderingMode: 'invisible' });
       }
     }
   } else {
+    pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
     pdf.setFont('helvetica', 'bold');
     pdf.setFontSize(18);
     pdf.text(doc.title, 18, 24);
@@ -1738,10 +1822,11 @@ export async function generateDocumentPdf(
     pdf.text(lines, 18, 38);
   }
 
+  const finalPdf = pdf ?? new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const suffix = useTranslated ? 'traduit' : 'scan';
   const filename = sanitizeFilename(`${doc.title}-${suffix}`, 'pdf');
-  const blob = pdf.output('blob');
-  const dataUri = pdf.output('datauristring');
+  const blob = finalPdf.output('blob');
+  const dataUri = finalPdf.output('datauristring');
   const base64 = dataUri.split(',')[1] || '';
   return { blob, base64, filename };
 }

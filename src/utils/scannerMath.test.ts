@@ -551,5 +551,55 @@ test('applyVectorCrispScanFilter sharpens blurred strokes, keeps paper white, an
   assert.ok(maxStep <= 6, `expected smooth anti-aliased bw ramp without cliff, maxStep=${maxStep}`);
 });
 
+import {
+  computeCellSafeCorridor,
+  computePdfPageLayout,
+  computePdfTextBlockPlacement,
+} from './scannerMath';
+
+test('normalizeFlatbedPixel preserves thin blue ballpoint pen & faint pencil on white paper', () => {
+  // Light blue ballpoint stroke on off-white paper
+  const [br, bg, bb] = normalizeFlatbedPixel(152, 168, 212, 236, 236, 234, 'auto');
+  assert.ok(bb > br + 35, `expected preserved blue pen stroke, got ${br},${bg},${bb}`);
+  assert.ok(br < 190 && bg < 195, `expected legible ballpoint ink darkness, got ${br},${bg},${bb}`);
+
+  // Light graphite pencil stroke (neutral ~202 over 242 paper) stays visible rather than snapping white
+  const [pr, pg, pb] = normalizeFlatbedPixel(202, 202, 202, 242, 242, 240, 'auto');
+  assert.ok(pr < 215 && pg < 215 && pb < 215, `expected retained graphite pencil, got ${pr},${pg},${pb}`);
+});
+
+test('computeCellSafeCorridor bounds horizontal and vertical neighbors cleanly without crossing cells', () => {
+  const target = { x0: 120, y0: 200, x1: 280, y1: 240 };
+  const all = [
+    target,
+    { x0: 20, y0: 204, x1: 98, y1: 238 },   // left neighbor in same row
+    { x0: 300, y0: 202, x1: 420, y1: 238 }, // right neighbor in same row
+    { x0: 125, y0: 140, x1: 270, y1: 184 }, // above neighbor
+    { x0: 122, y0: 256, x1: 275, y1: 296 }, // below neighbor
+  ];
+  const corridor = computeCellSafeCorridor(target, all, 1000, 1400);
+  assert.ok(corridor.leftLimit > 98 && corridor.leftLimit < 120, `leftLimit=${corridor.leftLimit}`);
+  assert.ok(corridor.rightLimit > 280 && corridor.rightLimit < 300, `rightLimit=${corridor.rightLimit}`);
+  assert.ok(corridor.topLimit > 184 && corridor.topLimit < 200, `topLimit=${corridor.topLimit}`);
+  assert.ok(corridor.botLimit > 240 && corridor.botLimit < 256, `botLimit=${corridor.botLimit}`);
+});
+
+test('computePdfPageLayout & computePdfTextBlockPlacement match landscape/receipt aspect without baseline drift', () => {
+  const landscape = computePdfPageLayout(1600, 1000);
+  assert.equal(landscape.orientation, 'landscape');
+  assert.equal(landscape.pageW, 297);
+  assert.ok(landscape.pageH < 205 && landscape.pageH > 180, `pageH=${landscape.pageH}`);
+  assert.ok(Math.abs(landscape.drawW / landscape.drawH - 1.6) < 0.02);
+
+  const placement = computePdfTextBlockPlacement([500, 200, 540, 600], landscape, 92, 0.8);
+  // 50%..54% of vertical height sits centered around 52% of drawH + oy
+  const expectedCy = landscape.oy + 0.52 * landscape.drawH;
+  assert.ok(Math.abs(placement.cy - expectedCy) < 0.05, `cy=${placement.cy}, expected=${expectedCy}`);
+  assert.ok(placement.fontPt >= 14 && placement.fontPt <= 19, `fontPt=${placement.fontPt}`);
+  assert.ok(placement.horizontalScale > 1.0 && placement.horizontalScale < 1.5, `scale=${placement.horizontalScale}`);
+  assert.equal(placement.angleDeg, 0); // subtle 0.8 deg jitter snaps to 0
+});
+
+
 
 

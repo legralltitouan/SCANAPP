@@ -26,7 +26,13 @@ import type {
   ScanLook,
   ScanPage,
 } from '../types';
-import { DEFAULT_QUAD, FULL_FRAME_QUAD, detectDocumentQuad, lerpQuad } from '../utils/autoDetect';
+import {
+  DEFAULT_QUAD,
+  FULL_FRAME_QUAD,
+  detectDocumentQuad,
+  lerpQuad,
+  resolvePostCaptureQuad,
+} from '../utils/autoDetect';
 import {
   decodeAndPreloadImage,
   decodeImageFileToDataUrl,
@@ -127,6 +133,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   // Live auto-detection quad state
   const [liveQuad, setLiveQuad] = useState<Quad>(DEFAULT_QUAD);
   const [confidence, setConfidence] = useState(0);
+  const [videoSize, setVideoSize] = useState<{ w: number; h: number } | null>(null);
   const liveQuadRef = useRef<Quad>(DEFAULT_QUAD);
 
   // Captured / imported pages state
@@ -610,6 +617,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           window.setTimeout(finish, 2600);
         });
         await video.play().catch(() => {});
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          setVideoSize({ w: video.videoWidth, h: video.videoHeight });
+        }
       };
 
       await attachToVideo();
@@ -668,7 +678,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     const id = window.setInterval(() => {
       const video = videoRef.current;
       if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
-      const detectW = 240;
+      setVideoSize((prev) =>
+        prev && prev.w === video.videoWidth && prev.h === video.videoHeight
+          ? prev
+          : { w: video.videoWidth, h: video.videoHeight }
+      );
+      const detectW = 320;
       const detectH = Math.max(120, Math.round((video.videoHeight / video.videoWidth) * detectW));
       if (canvas.width !== detectW || canvas.height !== detectH) {
         canvas.width = detectW;
@@ -762,7 +777,25 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           setStatusError('Flux vidéo non prêt — essayez de réactiver la caméra ou utilisez « Photo ».');
           return;
         }
-        const quad = confidence >= 0.34 ? liveQuadRef.current : FULL_FRAME_QUAD;
+        let quad: Quad = FULL_FRAME_QUAD;
+        try {
+          const [capturedImg, detected] = await Promise.all([
+            decodeAndPreloadImage(dataUrl),
+            detectQuadFromImage(dataUrl),
+          ]);
+          const previewAspect = videoSize && videoSize.h > 0 ? videoSize.w / videoSize.h : 0;
+          const captureAspect =
+            capturedImg.naturalHeight > 0 ? capturedImg.naturalWidth / capturedImg.naturalHeight : 0;
+          quad = resolvePostCaptureQuad({
+            detected,
+            previewQuad: liveQuadRef.current,
+            previewConfidence: confidence,
+            previewAspect,
+            captureAspect,
+          });
+        } catch {
+          quad = confidence >= 0.46 ? liveQuadRef.current : FULL_FRAME_QUAD;
+        }
         await runAutoPipeline(dataUrl, quad, 'auto');
       } finally {
         setCapturingShot(false);
@@ -1094,7 +1127,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               transition={{ duration: 0.22 }}
               className="relative w-full h-full flex items-center justify-center"
             >
-              <div className="relative inline-flex items-center justify-center max-w-full max-h-[calc(100dvh-14.5rem)] rounded-3xl overflow-hidden bg-[#161618] border border-white/12 shadow-2xl">
+              <div
+                style={
+                  cameraState === 'live' && videoSize
+                    ? { aspectRatio: `${videoSize.w} / ${videoSize.h}` }
+                    : undefined
+                }
+                className="relative inline-flex items-center justify-center max-w-full max-h-[calc(100dvh-14.5rem)] rounded-3xl overflow-hidden bg-[#161618] border border-white/12 shadow-2xl"
+              >
                 {cameraState !== 'unavailable' ? (
                   <>
                     <video
@@ -1103,7 +1143,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       muted
                       autoPlay
                       data-testid="scanner-live-video"
-                      className={`block w-auto h-auto max-w-full max-h-[calc(100dvh-14.5rem)] object-contain transition-opacity duration-200 ${
+                      className={`block w-full h-full max-w-full max-h-[calc(100dvh-14.5rem)] object-contain transition-opacity duration-200 ${
                         cameraState === 'live' ? 'opacity-100' : 'opacity-0'
                       }`}
                     />

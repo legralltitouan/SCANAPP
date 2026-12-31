@@ -10,6 +10,8 @@ export const FOLIOSCAN_DRIVE_FOLDER_NAME = 'FolioScan';
 export const FOLIOSCAN_SYNC_FILENAME = 'folioscan-sync.json';
 const LOCAL_HAS_USER_EDITS_KEY = 'folioscan_user_modified_v1';
 const LAST_SYNCED_UID_KEY = 'folioscan_last_uid_v1';
+const PENDING_SYNC_UID_PREFIX = 'folioscan_pending_sync_v1_';
+const DEFAULT_MAX_SYNC_BYTES = 18_000_000;
 
 export const STARTER_DOC_IDS = new Set([
   'doc-invoice-luna',
@@ -55,6 +57,33 @@ export function clearLocalLibraryTouched(): void {
   }
 }
 
+export function setPendingDriveSync(uid: string | null): void {
+  if (!uid || !uid.trim()) return;
+  try {
+    localStorage.setItem(`${PENDING_SYNC_UID_PREFIX}${uid.trim()}`, '1');
+  } catch {
+    // Ignore
+  }
+}
+
+export function hasPendingDriveSync(uid: string | null): boolean {
+  if (!uid || !uid.trim()) return false;
+  try {
+    return localStorage.getItem(`${PENDING_SYNC_UID_PREFIX}${uid.trim()}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function clearPendingDriveSync(uid: string | null): void {
+  if (!uid || !uid.trim()) return;
+  try {
+    localStorage.removeItem(`${PENDING_SYNC_UID_PREFIX}${uid.trim()}`);
+  } catch {
+    // Ignore
+  }
+}
+
 export function getLastSyncedAccountUid(): string | null {
   try {
     const uid = localStorage.getItem(LAST_SYNCED_UID_KEY);
@@ -82,6 +111,30 @@ export function compactDocumentsForSync(docs: readonly ScannedDocument[]): Scann
     originalBase64: undefined,
     pages: Array.isArray(d.pages) ? d.pages : [],
   }));
+}
+
+export function fitPayloadWithinSyncLimit(
+  payload: CloudSyncPayload,
+  maxBytes = DEFAULT_MAX_SYNC_BYTES
+): CloudSyncPayload {
+  const serialized = JSON.stringify(payload);
+  if (serialized.length <= maxBytes) return payload;
+
+  // Strip redundant raw camera originals ONLY on pages that already have a rendered flatbed scan
+  const slimDocs: ScannedDocument[] = payload.documents.map((doc) => ({
+    ...doc,
+    originalBase64: undefined,
+    pages: (doc.pages || []).map((page) =>
+      page.processedDataUrl && page.processedDataUrl !== page.rawDataUrl
+        ? { ...page, rawDataUrl: page.processedDataUrl }
+        : page
+    ),
+  }));
+
+  return {
+    ...payload,
+    documents: slimDocs,
+  };
 }
 
 export function excludeStarterSampleDocs(docs: readonly ScannedDocument[]): ScannedDocument[] {
@@ -126,7 +179,7 @@ export function mergeDocumentsForAccount(
 
   const byId = new Map<string, ScannedDocument>();
   for (const doc of cloudDocs) {
-    if (doc && typeof doc.id === 'string') {
+    if (doc && typeof doc.id === 'string' && !STARTER_DOC_IDS.has(doc.id)) {
       byId.set(doc.id, doc);
     }
   }
@@ -144,7 +197,95 @@ export function mergeDocumentsForAccount(
     }
   }
 
-  return compactDocumentsForSync(Array.from(byId.values()));
+  return compactDocumentsForSync(
+    Array.from(byId.values()).sort((a, b) => {
+      const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+      return tb - ta;
+    })
+  );
+}
+
+/**
+ * Merges multiple CloudSyncPayloads found across duplicate `FolioScan` folders
+ * or sync files on Google Drive so mobile and PC never diverge on split folders.
+ */
+export function mergeCloudPayloads(
+  payloads: readonly (CloudSyncPayload | null | undefined)[]
+): CloudSyncPayload | null {
+  const valid = payloads.filter(
+    (p): p is CloudSyncPayload => Boolean(p && typeof p === 'object' && Array.isArray(p.documents))
+  );
+  if (valid.length === 0) return null;
+  if (valid.length === 1) {
+    return {
+      version: 1,
+      updatedAt: valid[0].updatedAt || new Date().toISOString(),
+      theme: valid[0].theme === 'dark' ? 'dark' : 'light',
+      documents: compactDocumentsForSync(excludeStarterSampleDocs(valid[0].documents)),
+      aiConfig: valid[0].aiConfig ?? { modelMode: 'auto', selectedModel: '', updatedAt: '' },
+    };
+  }
+
+  const sortedByAge = [...valid].sort((a, b) => {
+    const ta = Date.parse(a.updatedAt || '') || 0;
+    const tb = Date.parse(b.updatedAt || '') || 0;
+    return tb - ta;
+  });
+
+  const byId = new Map<string, ScannedDocument>();
+  for (const p of valid) {
+    for (const doc of p.documents) {
+      if (!doc || typeof doc.id !== 'string' || STARTER_DOC_IDS.has(doc.id)) continue;
+      const existing = byId.get(doc.id);
+      if (!existing) {
+        byId.set(doc.id, doc);
+        continue;
+      }
+      const docTime = Date.parse(doc.updatedAt || doc.createdAt || '') || 0;
+      const curTime = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
+      if (docTime > curTime) {
+        byId.set(doc.id, doc);
+      }
+    }
+  }
+
+  const mergedDocs = compactDocumentsForSync(
+    Array.from(byId.values()).sort((a, b) => {
+      const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+      return tb - ta;
+    })
+  );
+
+  // Pick newest aiConfig (retaining encryptedApiKey if newest omits it)
+  let bestAi: SyncedAiPreferences = { modelMode: 'auto', selectedModel: '', updatedAt: '' };
+  let bestAiTime = -1;
+  let fallbackEncryptedKey = '';
+  for (const p of sortedByAge) {
+    const cfg = p.aiConfig;
+    if (!cfg) continue;
+    if (!fallbackEncryptedKey && cfg.encryptedApiKey) {
+      fallbackEncryptedKey = cfg.encryptedApiKey;
+    }
+    const ts = Date.parse(cfg.updatedAt || p.updatedAt || '') || 0;
+    if (ts > bestAiTime) {
+      bestAiTime = ts;
+      bestAi = { ...cfg };
+    }
+  }
+  if (!bestAi.encryptedApiKey && fallbackEncryptedKey) {
+    bestAi.encryptedApiKey = fallbackEncryptedKey;
+  }
+
+  const newest = sortedByAge[0];
+  return {
+    version: 1,
+    updatedAt: newest.updatedAt || new Date().toISOString(),
+    theme: newest.theme === 'dark' ? 'dark' : 'light',
+    documents: mergedDocs,
+    aiConfig: bestAi,
+  };
 }
 
 export async function buildCloudSyncPayload(params: {
@@ -160,7 +301,7 @@ export async function buildCloudSyncPayload(params: {
     version: 1,
     updatedAt: new Date().toISOString(),
     theme: params.theme,
-    documents: compactDocumentsForSync(params.documents),
+    documents: compactDocumentsForSync(excludeStarterSampleDocs(params.documents)),
     aiConfig: {
       modelMode: params.aiPrefs.modelMode,
       selectedModel: params.aiPrefs.selectedModel,
@@ -199,7 +340,7 @@ export async function resolveSyncedAiPreferences(
 
 async function findFolioScanFoldersDirect(accessToken: string): Promise<Array<{ id: string; name: string }>> {
   const q = `mimeType='application/vnd.google-apps.folder' and name='${FOLIOSCAN_DRIVE_FOLDER_NAME}' and trashed=false`;
-  const url = `https://www.googleapis.com/drive/v3/files?pageSize=20&fields=files(id,name)&q=${encodeURIComponent(q)}`;
+  const url = `https://www.googleapis.com/drive/v3/files?pageSize=20&orderBy=modifiedTime desc&fields=files(id,name)&q=${encodeURIComponent(q)}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
@@ -229,19 +370,19 @@ async function ensureFolioScanFolderDirect(accessToken: string): Promise<string>
   return created.id;
 }
 
-async function findSyncFileInFolderDirect(
+async function findSyncFilesInFolderDirect(
   accessToken: string,
   folderId: string
-): Promise<string | null> {
+): Promise<string[]> {
   const q = `'${folderId}' in parents and name='${FOLIOSCAN_SYNC_FILENAME}' and trashed=false`;
-  const url = `https://www.googleapis.com/drive/v3/files?pageSize=5&fields=files(id,name)&q=${encodeURIComponent(q)}`;
+  const url = `https://www.googleapis.com/drive/v3/files?pageSize=10&orderBy=modifiedTime desc&fields=files(id,name)&q=${encodeURIComponent(q)}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (res.status === 401) throw new Error('AUTH_EXPIRED');
-  if (!res.ok) return null;
+  if (!res.ok) return [];
   const data = (await res.json()) as { files?: Array<{ id: string }> };
-  return data.files?.[0]?.id ?? null;
+  return Array.isArray(data.files) ? data.files.map((f) => f.id).filter(Boolean) : [];
 }
 
 export async function loadDriveSyncState(
@@ -268,21 +409,32 @@ export async function loadDriveSyncState(
 
   const folders = await findFolioScanFoldersDirect(accessToken);
   if (folders.length === 0) return null;
-  const fileId = await findSyncFileInFolderDirect(accessToken, folders[0].id);
-  if (!fileId) return null;
-  const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (dl.status === 401) throw new Error('AUTH_EXPIRED');
-  if (!dl.ok) return null;
-  return (await dl.json()) as CloudSyncPayload;
+
+  const collectedPayloads: CloudSyncPayload[] = [];
+  for (const folder of folders.slice(0, 5)) {
+    const fileIds = await findSyncFilesInFolderDirect(accessToken, folder.id);
+    for (const fileId of fileIds.slice(0, 3)) {
+      const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (dl.status === 401) throw new Error('AUTH_EXPIRED');
+      if (!dl.ok) continue;
+      const parsed = (await dl.json().catch(() => null)) as CloudSyncPayload | null;
+      if (parsed && Array.isArray(parsed.documents)) {
+        collectedPayloads.push(parsed);
+      }
+    }
+  }
+
+  return mergeCloudPayloads(collectedPayloads);
 }
 
 export async function saveDriveSyncState(
   accessToken: string,
   payload: CloudSyncPayload
 ): Promise<void> {
-  const jsonStr = JSON.stringify(payload);
+  const safePayload = fitPayloadWithinSyncLimit(payload);
+  const jsonStr = JSON.stringify(safePayload);
   try {
     const res = await fetch('/api/workspace/drive/sync', {
       method: 'PUT',
@@ -304,7 +456,8 @@ export async function saveDriveSyncState(
   }
 
   const folderId = await ensureFolioScanFolderDirect(accessToken);
-  const existingFileId = await findSyncFileInFolderDirect(accessToken, folderId);
+  const existingFileIds = await findSyncFilesInFolderDirect(accessToken, folderId);
+  const existingFileId = existingFileIds[0] ?? null;
 
   const boundary = `fs_sync_${Date.now().toString(16)}`;
   const metadata = JSON.stringify(

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Camera,
+  Cloud,
+  RefreshCw,
   Search,
   Star,
   Upload,
@@ -38,8 +40,10 @@ import {
 import {
   buildCloudSyncPayload,
   clearLocalLibraryTouched,
+  clearPendingDriveSync,
   getLastSyncedAccountUid,
   hasLocalLibraryEdits,
+  hasPendingDriveSync,
   loadDriveSyncState,
   markLocalLibraryTouched,
   mergeDocumentsForAccount,
@@ -48,6 +52,7 @@ import {
   resolveSyncedAiPreferences,
   saveDriveSyncState,
   setLastSyncedAccountUid,
+  setPendingDriveSync,
 } from './utils/driveSync';
 import { postAiJson } from './utils/aiClient';
 import {
@@ -122,6 +127,8 @@ function FolioScanApp() {
   const [syncStatus, setSyncStatus] = useState<DriveSyncStatus>('idle');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [cloudHydratedUid, setCloudHydratedUid] = useState<string | null>(null);
+  const [hasPendingSync, setHasPendingSync] = useState(false);
+  const lastRemoteCheckRef = useRef(0);
 
   const docsRef = useRef(docs);
   docsRef.current = docs;
@@ -165,8 +172,10 @@ function FolioScanApp() {
     lastReclusterSigRef.current = '';
     resetAllTasks();
     clearLocalLibraryTouched();
+    clearPendingDriveSync(getLastSyncedAccountUid());
     clearLocalAiPreferences();
     setLastSyncedAccountUid(null);
+    setHasPendingSync(false);
     try {
       localStorage.setItem('folioscan_docs_v3', JSON.stringify([]));
       localStorage.removeItem('folioscan_theme_v1');
@@ -261,9 +270,13 @@ function FolioScanApp() {
           aiPrefs: nextPrefs,
         });
         await saveDriveSyncState(token, payload);
+        clearPendingDriveSync(uid);
+        setHasPendingSync(false);
         setSyncStatus('synced');
         setLastSyncedAt(payload.updatedAt);
       } catch (err) {
+        setPendingDriveSync(uid);
+        setHasPendingSync(true);
         if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
           clearCachedWorkspaceToken();
           setAccessToken(null);
@@ -280,7 +293,7 @@ function FolioScanApp() {
     const prevUid = getLastSyncedAccountUid();
     if (prevUid && prevUid !== user.uid) {
       wipeLocalSessionState();
-    } else if (!hasLocalLibraryEdits()) {
+    } else if (!hasLocalLibraryEdits() && !hasPendingDriveSync(user.uid)) {
       const cleaned = prepareLocalDocsForAccount(docsRef.current, false);
       if (cleaned.length !== docsRef.current.length) {
         starterRectifiedRef.current = true;
@@ -288,6 +301,7 @@ function FolioScanApp() {
         setDocs(cleaned);
       }
     }
+    setHasPendingSync(hasPendingDriveSync(user.uid));
     setLastSyncedAccountUid(user.uid);
   }, [user, wipeLocalSessionState]);
 
@@ -305,15 +319,17 @@ function FolioScanApp() {
         if (cancelled) return;
 
         idbMutationSeqRef.current += 1;
-        let resolvedDocs = prepareLocalDocsForAccount(docsRef.current, hasLocalLibraryEdits());
+        const localEdited = hasLocalLibraryEdits() || hasPendingDriveSync(user.uid);
+        let resolvedDocs = prepareLocalDocsForAccount(docsRef.current, localEdited);
         let resolvedTheme = themeRef.current;
         let resolvedPrefs = aiPrefsRef.current;
 
         if (cloud) {
+          const cloudDocs = Array.isArray(cloud.documents) ? cloud.documents : [];
           resolvedDocs = mergeDocumentsForAccount(
             docsRef.current,
-            Array.isArray(cloud.documents) ? cloud.documents : [],
-            hasLocalLibraryEdits()
+            cloudDocs,
+            localEdited
           );
           if (cloud.theme === 'dark' || cloud.theme === 'light') {
             resolvedTheme = cloud.theme;
@@ -329,6 +345,30 @@ function FolioScanApp() {
           setTheme(resolvedTheme);
           setAiPrefs(resolvedPrefs);
           setLastSyncedAt(cloud.updatedAt || new Date().toISOString());
+
+          // Immediately flush back to Drive if local scans or multi-folder merge added/updated documents
+          const cloudSig = cloudDocs
+            .map((d) => `${d.id}:${d.updatedAt || d.createdAt}`)
+            .sort()
+            .join('|');
+          const resolvedSig = resolvedDocs
+            .map((d) => `${d.id}:${d.updatedAt || d.createdAt}`)
+            .sort()
+            .join('|');
+          if (localEdited || cloudSig !== resolvedSig) {
+            const mergedPayload = await buildCloudSyncPayload({
+              uid: user.uid,
+              theme: resolvedTheme,
+              documents: resolvedDocs,
+              aiPrefs: resolvedPrefs,
+            });
+            await saveDriveSyncState(accessToken, mergedPayload);
+            if (!cancelled) {
+              setLastSyncedAt(mergedPayload.updatedAt);
+            }
+          }
+          clearPendingDriveSync(user.uid);
+          setHasPendingSync(false);
         } else {
           // Initialize Drive FolioScan sync file on first connection (never uploading starter demo docs)
           setDocs(resolvedDocs);
@@ -340,11 +380,14 @@ function FolioScanApp() {
           });
           await saveDriveSyncState(accessToken, initialPayload);
           if (!cancelled) {
+            clearPendingDriveSync(user.uid);
+            setHasPendingSync(false);
             setLastSyncedAt(initialPayload.updatedAt);
           }
         }
 
         if (!cancelled) {
+          lastRemoteCheckRef.current = Date.now();
           setCloudHydratedUid(user.uid);
           setSyncStatus('synced');
         }
@@ -365,15 +408,69 @@ function FolioScanApp() {
 
   // Debounced background sync to Google Drive whenever docs, theme, or encrypted AI config changes
   useEffect(() => {
-    if (!user || !accessToken || !isOnline) return;
+    if (!user) return;
+    if (!accessToken || !isOnline) {
+      if (hasLocalLibraryEdits()) {
+        setPendingDriveSync(user.uid);
+        setHasPendingSync(true);
+      }
+      return;
+    }
     if (cloudHydratedUid !== user.uid) return;
 
     const timer = window.setTimeout(() => {
       void syncNowToDrive(user.uid, accessToken, theme, docs, aiPrefs);
-    }, 1500);
+    }, 1200);
 
     return () => window.clearTimeout(timer);
   }, [user, accessToken, isOnline, cloudHydratedUid, theme, docs, aiPrefs, syncNowToDrive]);
+
+  // Pull newer remote updates from another device when user switches back to this tab/device
+  useEffect(() => {
+    if (!user || !accessToken || !isOnline || cloudHydratedUid !== user.uid) return;
+
+    const pullRemoteUpdates = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastRemoteCheckRef.current < 20_000) return;
+      lastRemoteCheckRef.current = Date.now();
+      void (async () => {
+        try {
+          const cloud = await loadDriveSyncState(accessToken);
+          if (!cloud || !Array.isArray(cloud.documents)) return;
+          const merged = mergeDocumentsForAccount(
+            docsRef.current,
+            cloud.documents,
+            hasLocalLibraryEdits() || hasPendingDriveSync(user.uid)
+          );
+          const curSig = docsRef.current
+            .map((d) => `${d.id}:${d.updatedAt || d.createdAt}`)
+            .sort()
+            .join('|');
+          const nextSig = merged
+            .map((d) => `${d.id}:${d.updatedAt || d.createdAt}`)
+            .sort()
+            .join('|');
+          if (curSig !== nextSig) {
+            idbMutationSeqRef.current += 1;
+            setDocs(merged);
+            setLastSyncedAt(cloud.updatedAt || new Date().toISOString());
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+            clearCachedWorkspaceToken();
+            setAccessToken(null);
+          }
+        }
+      })();
+    };
+
+    window.addEventListener('focus', pullRemoteUpdates);
+    document.addEventListener('visibilitychange', pullRemoteUpdates);
+    return () => {
+      window.removeEventListener('focus', pullRemoteUpdates);
+      document.removeEventListener('visibilitychange', pullRemoteUpdates);
+    };
+  }, [user, accessToken, isOnline, cloudHydratedUid]);
 
   // Automatically rectify unrectified starter sample scans once so every card looks crisp & flatbed-straight
   useEffect(() => {
@@ -497,12 +594,40 @@ function FolioScanApp() {
     showToast('Compte Google déconnecté.');
   };
 
-  const handleManualSync = () => {
-    if (!user || !accessToken) {
+  const handleManualSync = async () => {
+    if (!user) {
       showToast('Connectez votre compte Google pour synchroniser.', 'error');
       return;
     }
-    void syncNowToDrive(user.uid, accessToken, theme, docs, aiPrefs);
+    if (!accessToken) {
+      const freshToken = await handleSignIn();
+      if (!freshToken) return;
+      await syncNowToDrive(user.uid, freshToken, theme, docs, aiPrefs);
+      return;
+    }
+    // Pull and merge remote changes before pushing local state
+    try {
+      setSyncStatus('syncing');
+      const cloud = await loadDriveSyncState(accessToken);
+      const merged = cloud && Array.isArray(cloud.documents)
+        ? mergeDocumentsForAccount(
+            docsRef.current,
+            cloud.documents,
+            hasLocalLibraryEdits() || hasPendingDriveSync(user.uid)
+          )
+        : docsRef.current;
+      if (merged !== docsRef.current) {
+        idbMutationSeqRef.current += 1;
+        setDocs(merged);
+      }
+      await syncNowToDrive(user.uid, accessToken, theme, merged, aiPrefs);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+        clearCachedWorkspaceToken();
+        setAccessToken(null);
+      }
+      setSyncStatus('error');
+    }
   };
 
   const handleConfirmPurgeAllData = async () => {
@@ -626,6 +751,10 @@ function FolioScanApp() {
   const handleSaveNewDoc = (doc: ScannedDocument) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
+    if (user?.uid && (!accessToken || !isOnline)) {
+      setPendingDriveSync(user.uid);
+      setHasPendingSync(true);
+    }
     // Mount DocumentEditorModal immediately underneath ScannerView so the crossfade never flashes the home screen
     setDocs((prev) => [doc, ...prev]);
     setEditorFromScanner(true);
@@ -649,18 +778,30 @@ function FolioScanApp() {
   const handleUpdateDoc = (updated: ScannedDocument) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
+    if (user?.uid && (!accessToken || !isOnline)) {
+      setPendingDriveSync(user.uid);
+      setHasPendingSync(true);
+    }
     setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
   };
 
   const handlePatchDoc = (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
+    if (user?.uid && (!accessToken || !isOnline)) {
+      setPendingDriveSync(user.uid);
+      setHasPendingSync(true);
+    }
     setDocs((prev) => prev.map((d) => (d.id === docId ? updater(d) : d)));
   };
 
   const handleDeleteDoc = (id: string) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
+    if (user?.uid && (!accessToken || !isOnline)) {
+      setPendingDriveSync(user.uid);
+      setHasPendingSync(true);
+    }
     setDocs((prev) => prev.filter((d) => d.id !== id));
     setActiveDocId(null);
     showToast('Document supprimé.');
@@ -924,6 +1065,40 @@ function FolioScanApp() {
             </motion.button>
           </div>
         </motion.section>
+
+        {/* Visible 1-click reconnect/retry prompt when signed-in Drive token expired or upload failed */}
+        {user && (!accessToken || syncStatus === 'error') && isOnline && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 rounded-2xl border border-[#FCD34D]/60 dark:border-[#F59E0B]/30 bg-[#FFFBEB] dark:bg-[#2B2212] text-xs text-[#92400E] dark:text-[#FCD34D]"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Cloud className="w-4 h-4 shrink-0 text-[#D97706] dark:text-[#FBBF24]" />
+              <span className="truncate font-medium">
+                {!accessToken
+                  ? hasPendingSync
+                    ? 'Session Drive expirée : des scans locaux attendent d’être synchronisés.'
+                    : 'Session Google Drive expirée — reconnectez-vous pour synchroniser vos appareils.'
+                  : 'La synchronisation Google Drive a rencontré une erreur temporaire.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isSigningIn || syncStatus === 'syncing'}
+              onClick={() => {
+                if (!accessToken) {
+                  void handleSignIn();
+                } else {
+                  void handleManualSync();
+                }
+              }}
+              className="h-8 px-3 rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSigningIn || syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+              <span>{!accessToken ? 'Synchroniser' : 'Réessayer'}</span>
+            </button>
+          </div>
+        )}
 
         {/* Compact Search + Category Strip */}
         <section className="space-y-3">
