@@ -236,13 +236,19 @@ export async function executeAssistantToolAction(
       : 0;
   const targetPage = targetDoc?.pages[resolvedPageIdx] ?? null;
 
+  const bumpIso = (doc?: ScannedDocument | null): string => {
+    const prevMs = Date.parse(doc?.updatedAt || '') || 0;
+    return new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+  };
+
   const commitDocUpdate = (docToSave: ScannedDocument) => {
+    const stamped = { ...docToSave, updatedAt: bumpIso(docToSave) };
     if (isTargetActive && rt.onUpdateActiveDoc) {
-      rt.onUpdateActiveDoc(docToSave);
+      rt.onUpdateActiveDoc(stamped);
     } else if (rt.onPatchDocument) {
-      rt.onPatchDocument(docToSave.id, () => docToSave);
+      rt.onPatchDocument(stamped.id, () => stamped);
     } else if (rt.onReplaceDocs) {
-      rt.onReplaceDocs((prev) => prev.map((d) => (d.id === docToSave.id ? docToSave : d)));
+      rt.onReplaceDocs((prev) => prev.map((d) => (d.id === stamped.id ? stamped : d)));
     }
   };
 
@@ -495,11 +501,10 @@ export async function executeAssistantToolAction(
         return { id: makeActionId(), name, label: 'Document introuvable', status: 'warning' };
       }
       const idSet = new Set(ids);
-      const now = new Date().toISOString();
 
       if (ids.length === 1 && activeDoc && ids[0] === activeDoc.id && rt.onUpdateActiveDoc) {
         const snapshot = activeDoc;
-        commitDocUpdate({ ...activeDoc, starred, updatedAt: now });
+        commitDocUpdate({ ...activeDoc, starred, updatedAt: bumpIso(activeDoc) });
         onToast(starred ? 'Ajouté aux favoris.' : 'Retiré des favoris.');
         return {
           id: makeActionId(),
@@ -517,7 +522,7 @@ export async function executeAssistantToolAction(
       const snapshotList = [...allDocs];
       const matches = allDocs.filter((d) => idSet.has(d.id));
       rt.onReplaceDocs((prev) =>
-        prev.map((d) => (idSet.has(d.id) ? { ...d, starred, updatedAt: now } : d))
+        prev.map((d) => (idSet.has(d.id) ? { ...d, starred, updatedAt: bumpIso(d) } : d))
       );
       onToast(
         matches.length > 1
@@ -550,7 +555,12 @@ export async function executeAssistantToolAction(
         return { id: makeActionId(), name, label: 'Titre invalide', status: 'warning' };
       }
       const snapshot = targetDoc;
-      commitDocUpdate({ ...targetDoc, title: nextTitle, updatedAt: new Date().toISOString() });
+      commitDocUpdate({
+        ...targetDoc,
+        title: nextTitle,
+        hasCustomTitle: true,
+        updatedAt: bumpIso(targetDoc),
+      });
       if (isTargetActive) rt.onSetTitle?.(nextTitle);
       onToast(`Renommé en « ${nextTitle} ».`);
       return {
@@ -1399,6 +1409,7 @@ export async function executeAssistantToolAction(
         detail: reason,
         status: 'warning',
         retakeRequest: {
+          mode: 'retake',
           docId: match.id,
           docTitle: match.title,
           pageIndex,
@@ -1406,6 +1417,41 @@ export async function executeAssistantToolAction(
           totalPages: total,
           reason,
           isSinglePage: total <= 1,
+        },
+      };
+    }
+
+    case 'propose_add_page': {
+      const reqDocId = typeof args.docId === 'string' ? args.docId.trim() : '';
+      const match =
+        (reqDocId ? allDocs.find((d) => d.id === reqDocId) : null) ||
+        activeDoc ||
+        allDocs[0];
+      if (!match) {
+        return { id: makeActionId(), name, label: 'Aucun document cible', status: 'warning' };
+      }
+      const total = match.pages.length;
+      const nextPageNumber = total + 1;
+      const reason = String(
+        args.reason ||
+          `Prenez une photo (ou importez une image) pour ajouter la page ${nextPageNumber} à « ${match.title} ».`
+      );
+      return {
+        id: makeActionId(),
+        name,
+        label: `Ajouter une page à « ${match.title} »`,
+        detail: `Prochaine page : ${nextPageNumber}`,
+        status: 'done',
+        retakeRequest: {
+          mode: 'append_page',
+          docId: match.id,
+          docTitle: match.title,
+          pageIndex: total,
+          pageNumber: nextPageNumber,
+          totalPages: total,
+          reason,
+          isSinglePage: false,
+          addedCount: 0,
         },
       };
     }

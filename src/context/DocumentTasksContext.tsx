@@ -66,6 +66,33 @@ interface StartTranslationParams {
   onRevealReady?: (docId: string, pageId: string) => void;
 }
 
+export interface BackgroundOcrOutcome {
+  blocks: OcrBlock[];
+  ocrText: string;
+  hasExtractedText: boolean;
+  title?: string;
+  category: string;
+  language?: string;
+  summary?: string;
+  keyFields?: ScannedDocument['keyFields'];
+  actionItems?: string[];
+  tags?: string[];
+  promotedDocIds?: string[];
+  error?: string;
+}
+
+export interface StartBackgroundPageOcrParams {
+  pageId: string;
+  imageUrl: string;
+  rawFallbackUrl?: string;
+  existingCategories: string[];
+  galleryContext?: GalleryDocSummary[];
+  initialDocId?: string | null;
+  onPatchDocument: (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => void;
+  onPromotedDocs?: (category: string, promotedDocIds: string[]) => void;
+  onResult?: (outcome: BackgroundOcrOutcome) => void;
+}
+
 interface DocumentTasksContextValue {
   getChatState: (docId: string) => DocChatState;
   sendChatQuestion: (params: StartChatParams) => Promise<void>;
@@ -73,6 +100,8 @@ interface DocumentTasksContextValue {
   isAnyChatRunning: (docId: string) => boolean;
   appendAssistantActionMessage: (docId: string, content: string, action: ExecutedChatAction) => void;
   markRetakeResolved: (docId: string, actionId: string, summaryDetail?: string) => void;
+  markAppendPageAdded: (docId: string, actionId: string, nextAddedCount: number) => void;
+  markAppendCardFinished: (docId: string, actionId: string) => void;
 
   getTranslationState: (docId: string, pageId?: string) => PageTranslationState;
   startPageTranslation: (params: StartTranslationParams) => Promise<void>;
@@ -80,6 +109,16 @@ interface DocumentTasksContextValue {
   finishTranslationReveal: (docId: string, pageId: string) => void;
   clearTranslationError: (docId: string, pageId: string) => void;
   isDocTranslating: (docId: string) => boolean;
+
+  startBackgroundPageOcr: (params: StartBackgroundPageOcrParams) => Promise<BackgroundOcrOutcome>;
+  bindPageOcrToDoc: (
+    pageId: string,
+    docId: string,
+    onPatchDocument: (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => void,
+    onPromotedDocs?: (category: string, promotedDocIds: string[]) => void
+  ) => void;
+  isPageOcrRunning: (pageId?: string) => boolean;
+  isDocOcrRunning: (doc: ScannedDocument | null | undefined) => boolean;
   resetAllTasks: () => void;
 }
 
@@ -88,11 +127,23 @@ const DocumentTasksContext = createContext<DocumentTasksContextValue | null>(nul
 export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [chats, setChats] = useState<Record<string, DocChatState>>({});
   const [translations, setTranslations] = useState<Record<string, PageTranslationState>>({});
+  const [runningOcrPageIds, setRunningOcrPageIds] = useState<Record<string, boolean>>({});
 
   const chatAbortRefs = useRef<Record<string, AbortController>>({});
   const chatWatchdogRefs = useRef<Record<string, number>>({});
   const chatMessagesRefs = useRef<Record<string, InlineChatMessage[]>>({});
   const transAbortRefs = useRef<Record<string, AbortController>>({});
+  const ocrTargetsRef = useRef<
+    Record<
+      string,
+      {
+        docId: string | null;
+        onPatchDocument: (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => void;
+        onPromotedDocs?: (category: string, promotedDocIds: string[]) => void;
+      }
+    >
+  >({});
+  const ocrRunSeqRef = useRef<Record<string, number>>({});
 
   const clearWatchdog = (docId: string) => {
     const id = chatWatchdogRefs.current[docId];
@@ -203,6 +254,73 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
     },
     []
   );
+
+  const markAppendPageAdded = useCallback(
+    (docId: string, actionId: string, nextAddedCount: number) => {
+      const existing = chatMessagesRefs.current[docId];
+      if (!existing) return;
+      const next = existing.map((m) =>
+        !m.actions?.some((a) => a.id === actionId)
+          ? m
+          : {
+              ...m,
+              actions: m.actions.map((a) =>
+                a.id === actionId && a.retakeRequest
+                  ? {
+                      ...a,
+                      detail: `${nextAddedCount} page${nextAddedCount > 1 ? 's' : ''} ajoutée${nextAddedCount > 1 ? 's' : ''}`,
+                      retakeRequest: {
+                        ...a.retakeRequest,
+                        addedCount: nextAddedCount,
+                      },
+                    }
+                  : a
+              ),
+            }
+      );
+      chatMessagesRefs.current[docId] = next;
+      setChats((prev) => ({
+        ...prev,
+        [docId]: {
+          ...(prev[docId] ?? EMPTY_CHAT),
+          messages: next,
+        },
+      }));
+    },
+    []
+  );
+
+  const markAppendCardFinished = useCallback((docId: string, actionId: string) => {
+    const existing = chatMessagesRefs.current[docId];
+    if (!existing) return;
+    const next = existing.map((m) =>
+      !m.actions?.some((a) => a.id === actionId)
+        ? m
+        : {
+            ...m,
+            actions: m.actions.map((a) =>
+              a.id === actionId && a.retakeRequest
+                ? {
+                    ...a,
+                    status: 'done' as const,
+                    retakeRequest: {
+                      ...a.retakeRequest,
+                      resolved: true,
+                    },
+                  }
+                : a
+            ),
+          }
+    );
+    chatMessagesRefs.current[docId] = next;
+    setChats((prev) => ({
+      ...prev,
+      [docId]: {
+        ...(prev[docId] ?? EMPTY_CHAT),
+        messages: next,
+      },
+    }));
+  }, []);
 
   const sendChatQuestion = useCallback(async ({
     doc,
@@ -361,7 +479,7 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
         let accumulated = '';
         let actionCount = 0;
         let streamError: string | null = null;
-        const pendingActionPromises: Array<Promise<void>> = [];
+        let actionChain: Promise<void> = Promise.resolve();
 
         while (true) {
           const { done, value } = await reader.read();
@@ -401,7 +519,9 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
                   actionCount++;
                   const actionName = payload.name;
                   const actionArgs = payload.args && typeof payload.args === 'object' ? payload.args : {};
-                  const p = Promise.resolve(onAction(actionName, actionArgs))
+                  // Execute tool actions strictly sequentially so multi-tool responses never race or revert each other
+                  actionChain = actionChain
+                    .then(() => Promise.resolve(onAction(actionName, actionArgs)))
                     .then((result) => {
                       if (!result) return;
                       updateAssistant((m) => ({
@@ -423,7 +543,6 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
                         ],
                       }));
                     });
-                  pendingActionPromises.push(p);
                 } else if (payload.type === 'error') {
                   streamError = payload.error || 'Erreur pendant l’analyse.';
                 }
@@ -434,9 +553,7 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
           }
         }
 
-        if (pendingActionPromises.length > 0) {
-          await Promise.allSettled(pendingActionPromises);
-        }
+        await actionChain;
 
         if (streamError) {
           finalizeChat(streamError);
@@ -722,6 +839,165 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
 
+  const isPageOcrRunning = useCallback(
+    (pageId?: string): boolean => (pageId ? Boolean(runningOcrPageIds[pageId]) : false),
+    [runningOcrPageIds]
+  );
+
+  const isDocOcrRunning = useCallback(
+    (doc: ScannedDocument | null | undefined): boolean =>
+      Boolean(doc && doc.pages.some((p) => runningOcrPageIds[p.id])),
+    [runningOcrPageIds]
+  );
+
+  const bindPageOcrToDoc = useCallback(
+    (
+      pageId: string,
+      docId: string,
+      onPatchDocument: (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => void,
+      onPromotedDocs?: (category: string, promotedDocIds: string[]) => void
+    ) => {
+      ocrTargetsRef.current[pageId] = {
+        docId,
+        onPatchDocument,
+        onPromotedDocs,
+      };
+    },
+    []
+  );
+
+  const startBackgroundPageOcr = useCallback(
+    async ({
+      pageId,
+      imageUrl,
+      rawFallbackUrl,
+      existingCategories,
+      galleryContext = [],
+      initialDocId = null,
+      onPatchDocument,
+      onPromotedDocs,
+      onResult,
+    }: StartBackgroundPageOcrParams): Promise<BackgroundOcrOutcome> => {
+      const seq = (ocrRunSeqRef.current[pageId] ?? 0) + 1;
+      ocrRunSeqRef.current[pageId] = seq;
+      ocrTargetsRef.current[pageId] = {
+        docId: initialDocId ?? ocrTargetsRef.current[pageId]?.docId ?? null,
+        onPatchDocument,
+        onPromotedDocs,
+      };
+
+      setRunningOcrPageIds((prev) => ({ ...prev, [pageId]: true }));
+
+      try {
+        const robust = await runRobustPageOcr({
+          imageUrl,
+          rawFallbackUrl,
+          existingCategories,
+          galleryContext,
+        });
+        const r = robust.result ?? {};
+        const detectedCat = normalizeCategoryTag(r.category);
+        const promotedIds: string[] = Array.isArray(r.promotedDocIds) ? r.promotedDocIds : [];
+
+        const outcome: BackgroundOcrOutcome = {
+          blocks: robust.blocks,
+          ocrText: robust.ocrText,
+          hasExtractedText: robust.hasExtractedText,
+          title: typeof r.title === 'string' && r.title.trim() ? r.title.trim() : undefined,
+          category: detectedCat,
+          language: typeof r.language === 'string' && r.language.trim() ? r.language.trim() : undefined,
+          summary: typeof r.summary === 'string' ? r.summary : undefined,
+          keyFields: Array.isArray(r.keyFields) ? r.keyFields : undefined,
+          actionItems: Array.isArray(r.actionItems) ? r.actionItems : undefined,
+          tags: Array.isArray(r.tags) ? r.tags : undefined,
+          promotedDocIds: promotedIds,
+          ...(!robust.result && !robust.hasExtractedText
+            ? { error: 'Texte non récupéré. Touchez pour réessayer.' }
+            : {}),
+        };
+
+        // Ignore stale OCR finishes if this page was re-cropped/rotated while OCR was in flight
+        if (ocrRunSeqRef.current[pageId] !== seq) {
+          return outcome;
+        }
+
+        const bound = ocrTargetsRef.current[pageId];
+        if (!outcome.error && promotedIds.length > 0 && detectedCat !== 'Autre') {
+          (bound?.onPromotedDocs ?? onPromotedDocs)?.(detectedCat, promotedIds);
+        }
+
+        if (bound?.docId && !outcome.error) {
+          const targetId = bound.docId;
+          bound.onPatchDocument(targetId, (prev) => {
+            const defaultFileNameTitle = prev.originalFileName
+              ? prev.originalFileName.replace(/\.[^.]+$/, '')
+              : '';
+            const isAutoTitle =
+              !prev.hasCustomTitle &&
+              (prev.title.startsWith('Scan du ') ||
+                (Boolean(defaultFileNameTitle) && prev.title === defaultFileNameTitle));
+            const prevMs = Date.parse(prev.updatedAt || '') || 0;
+            return {
+              ...prev,
+              title: isAutoTitle && outcome.title ? outcome.title : prev.title,
+              category:
+                prev.category === 'Autre' || prev.category === 'Documents'
+                  ? detectedCat
+                  : prev.category,
+              language: outcome.language || prev.language,
+              summary: prev.summary || outcome.summary || '',
+              ocrText: outcome.hasExtractedText
+                ? [prev.ocrText, outcome.ocrText].filter(Boolean).join('\n\n')
+                : prev.ocrText,
+              keyFields: prev.keyFields.length ? prev.keyFields : outcome.keyFields || [],
+              actionItems: prev.actionItems.length ? prev.actionItems : outcome.actionItems || [],
+              tags: prev.tags.length ? prev.tags : outcome.tags || [],
+              pages: prev.pages.map((p) =>
+                p.id === pageId
+                  ? {
+                      ...p,
+                      ocrBlocks: outcome.blocks,
+                      ...(outcome.hasExtractedText
+                        ? { ocrSource: 'ai' as const }
+                        : { ocrSource: undefined }),
+                    }
+                  : p
+              ),
+              updatedAt: new Date(Math.max(Date.now(), prevMs + 1)).toISOString(),
+            };
+          });
+        }
+
+        onResult?.(outcome);
+        return outcome;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Texte non récupéré. Touchez pour réessayer.';
+        const failOutcome: BackgroundOcrOutcome = {
+          blocks: [],
+          ocrText: '',
+          hasExtractedText: false,
+          category: 'Autre',
+          error: msg,
+        };
+        if (ocrRunSeqRef.current[pageId] === seq) {
+          onResult?.(failOutcome);
+        }
+        return failOutcome;
+      } finally {
+        if (ocrRunSeqRef.current[pageId] === seq) {
+          delete ocrTargetsRef.current[pageId];
+          setRunningOcrPageIds((prev) => {
+            if (!prev[pageId]) return prev;
+            const next = { ...prev };
+            delete next[pageId];
+            return next;
+          });
+        }
+      }
+    },
+    []
+  );
+
   const resetAllTasks = useCallback(() => {
     for (const id of Object.values(chatWatchdogRefs.current)) {
       window.clearTimeout(id);
@@ -736,8 +1012,11 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
     }
     transAbortRefs.current = {};
     chatMessagesRefs.current = {};
+    ocrTargetsRef.current = {};
+    ocrRunSeqRef.current = {};
     setChats({});
     setTranslations({});
+    setRunningOcrPageIds({});
   }, []);
 
   return (
@@ -749,12 +1028,18 @@ export const DocumentTasksProvider: React.FC<{ children: React.ReactNode }> = ({
         isAnyChatRunning,
         appendAssistantActionMessage,
         markRetakeResolved,
+        markAppendPageAdded,
+        markAppendCardFinished,
         getTranslationState,
         startPageTranslation,
         stopPageTranslation,
         finishTranslationReveal,
         clearTranslationError,
         isDocTranslating,
+        startBackgroundPageOcr,
+        bindPageOcrToDoc,
+        isPageOcrRunning,
+        isDocOcrRunning,
         resetAllTasks,
       }}
     >

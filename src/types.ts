@@ -67,6 +67,7 @@ export interface ScannedDocument {
   actionItems: string[];
   tags: string[];
   starred?: boolean;
+  hasCustomTitle?: boolean;
   driveFileId?: string;
 }
 
@@ -76,6 +77,7 @@ export interface CitationSource {
 }
 
 export interface ChatRetakeRequest {
+  mode?: 'retake' | 'append_page';
   docId: string;
   docTitle: string;
   pageIndex: number;
@@ -84,6 +86,7 @@ export interface ChatRetakeRequest {
   reason: string;
   isSinglePage: boolean;
   resolved?: boolean;
+  addedCount?: number;
 }
 
 export interface ExecutedChatAction {

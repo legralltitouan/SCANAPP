@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import type { ExecutedChatAction, ScannedDocument } from '../types';
 import {
+  appendPageToDocument,
   assessGalleryQuality,
   replacePageInDocument,
   type FlaggedPageSummary,
@@ -102,6 +103,8 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
     stopChat,
     appendAssistantActionMessage,
     markRetakeResolved,
+    markAppendPageAdded,
+    markAppendCardFinished,
     startPageTranslation,
   } = useDocumentTasks();
 
@@ -197,6 +200,20 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
       `Score ${payload.quality.score}/100 · ${payload.quality.wordCount} mots`
     );
     onToast('Page remplacée et réanalysée avec succès.');
+  };
+
+  const handleAppendChatPage = (
+    docId: string,
+    payload: RetakeReplacementPayload,
+    actionId: string,
+    currentAddedCount: number
+  ) => {
+    onReplaceDocs((prev) =>
+      prev.map((d) => (d.id === docId ? appendPageToDocument(d, payload) : d))
+    );
+    const nextAdded = currentAddedCount + 1;
+    markAppendPageAdded(GALLERY_CHAT_KEY, actionId, nextAdded);
+    onToast(`Page ajoutée (${nextAdded} nouvelle${nextAdded > 1 ? 's' : ''} page${nextAdded > 1 ? 's' : ''}).`);
   };
 
   const executeGalleryAction = async (
@@ -482,6 +499,19 @@ export const GalleryAssistantModal: React.FC<GalleryAssistantModalProps> = ({
                                   onApplyReplacement={(docId, pIdx, payload) =>
                                     handleApplyReplacement(docId, pIdx, payload, act.id)
                                   }
+                                  onAppendPage={(docId, payload) =>
+                                    handleAppendChatPage(
+                                      docId,
+                                      payload,
+                                      act.id,
+                                      act.retakeRequest?.addedCount ?? 0
+                                    )
+                                  }
+                                  onMarkResolved={() => {
+                                    if (act.retakeRequest?.mode === 'append_page') {
+                                      markAppendCardFinished(GALLERY_CHAT_KEY, act.id);
+                                    }
+                                  }}
                                 />
                               );
                             }

@@ -326,4 +326,80 @@ test('removeLocalDeletedTombstone clears tombstones cleanly upon restore', () =>
   }
 });
 
+test('mergeDocumentsForAccount honors protectedLocalIds against clock-skewed cloud docs and preserves preferredOrderIds', () => {
+  const localDocA = {
+    ...makeDoc('doc-a', 'Titre local renommé', '2026-12-01T10:00:00.000Z'),
+    starred: true,
+    hasCustomTitle: true,
+  };
+  const localDocB = makeDoc('doc-b', 'Doc B', '2026-12-01T10:05:00.000Z');
+  // Simulate cloud clock skewed ahead by +10 minutes
+  const cloudDocA = {
+    ...makeDoc('doc-a', 'Ancien titre cloud', '2026-12-01T10:10:00.000Z'),
+    starred: false,
+  };
+  const cloudDocB = makeDoc('doc-b', 'Doc B', '2026-12-01T10:05:00.000Z');
+  const cloudDocC = makeDoc('doc-c', 'Nouveau scan mobile', '2026-12-01T10:06:00.000Z');
+
+  const merged = mergeDocumentsForAccount(
+    [localDocB, localDocA],
+    [cloudDocA, cloudDocB, cloudDocC],
+    true,
+    [],
+    {
+      protectedLocalIds: new Set(['doc-a']),
+      preferredOrderIds: ['doc-b', 'doc-a'],
+    }
+  );
+  assert.equal(merged.find((d) => d.id === 'doc-a')?.title, 'Titre local renommé');
+  assert.equal(merged.find((d) => d.id === 'doc-a')?.starred, true);
+  // Brand-new cloud doc (not yet in preferredOrderIds) stays at top; existing docs keep custom order
+  assert.deepEqual(merged.map((d) => d.id), ['doc-c', 'doc-b', 'doc-a']);
+});
+
+test('computeDocsSyncSignature is order-sensitive and detects gallery reordering', () => {
+  const docA = makeDoc('doc-a', 'A', '2026-12-01T10:00:00.000Z');
+  const docB = makeDoc('doc-b', 'B', '2026-12-01T10:00:00.000Z');
+  assert.notEqual(
+    computeDocsSyncSignature([docA, docB]),
+    computeDocsSyncSignature([docB, docA])
+  );
+});
+
+test('mergeCloudPayloads picks theme by themeUpdatedAt and preserves newest galleryOrder', () => {
+  const olderPayload: CloudSyncPayload = {
+    version: 1,
+    updatedAt: '2026-12-01T12:00:00.000Z',
+    theme: 'light',
+    themeUpdatedAt: '2026-12-01T09:00:00.000Z',
+    galleryOrder: ['doc-1', 'doc-2'],
+    orderUpdatedAt: '2026-12-01T12:00:00.000Z',
+    documents: [
+      makeDoc('doc-1', 'Doc 1', '2026-12-01T10:00:00.000Z'),
+      makeDoc('doc-2', 'Doc 2', '2026-12-01T10:00:00.000Z'),
+    ],
+    aiConfig: { modelMode: 'auto', selectedModel: '', updatedAt: '2026-12-01T09:00:00.000Z' },
+  };
+  const newerThemePayload: CloudSyncPayload = {
+    version: 1,
+    updatedAt: '2026-12-01T11:00:00.000Z',
+    theme: 'dark',
+    themeUpdatedAt: '2026-12-01T11:00:00.000Z',
+    galleryOrder: ['doc-2', 'doc-1'],
+    orderUpdatedAt: '2026-12-01T10:30:00.000Z',
+    documents: [
+      makeDoc('doc-1', 'Doc 1', '2026-12-01T10:00:00.000Z'),
+      makeDoc('doc-2', 'Doc 2', '2026-12-01T10:00:00.000Z'),
+    ],
+    aiConfig: { modelMode: 'auto', selectedModel: '', updatedAt: '2026-12-01T09:00:00.000Z' },
+  };
+
+  const merged = mergeCloudPayloads([olderPayload, newerThemePayload]);
+  assert.ok(merged !== null);
+  assert.equal(merged.theme, 'dark');
+  assert.equal(merged.themeUpdatedAt, '2026-12-01T11:00:00.000Z');
+  assert.deepEqual(merged.galleryOrder, ['doc-1', 'doc-2']);
+  assert.equal(merged.orderUpdatedAt, '2026-12-01T12:00:00.000Z');
+});
+
 

@@ -53,9 +53,9 @@ function makeDoc(id: string, title: string, starred = false): ScannedDocument {
   };
 }
 
-test('CHAT_ACTION_TOOLS exposes all 37 tools including full deletion, restore, favorites, and gallery actions', () => {
+test('CHAT_ACTION_TOOLS exposes all 38 tools including full deletion, restore, favorites, add-page, and gallery actions', () => {
   const names = CHAT_ACTION_TOOLS.map((t) => t.name);
-  assert.equal(CHAT_ACTION_TOOLS.length, 37);
+  assert.equal(CHAT_ACTION_TOOLS.length, 38);
 
   const requiredTools = [
     'delete_document',
@@ -79,6 +79,7 @@ test('CHAT_ACTION_TOOLS exposes all 37 tools including full deletion, restore, f
     'open_gmail_draft',
     'audit_quality',
     'propose_retake',
+    'propose_add_page',
   ];
   for (const name of requiredTools) {
     assert.ok(names.includes(name), `Missing expected tool: ${name}`);
@@ -111,7 +112,7 @@ test('toGeminiRestFunctionDeclarations strips numeric enums incompatible with Ge
   assert.deepEqual(themeProps.theme.enum, ['light', 'dark']);
 });
 
-test('buildAssistantSystemPrompt enforces full permissions, doc links, deletion/restore, and recentDeletionContext', () => {
+test('buildAssistantSystemPrompt enforces full permissions, doc links, deletion/restore, add-page, and recentDeletionContext', () => {
   const prompt = buildAssistantSystemPrompt({
     isGalleryMode: true,
     galleryContext: '- [doc-1] Facture Eau',
@@ -123,6 +124,7 @@ test('buildAssistantSystemPrompt enforces full permissions, doc links, deletion/
   assert.match(prompt, /delete_document/);
   assert.match(prompt, /restore_deleted_documents/);
   assert.match(prompt, /toggle_star/);
+  assert.match(prompt, /propose_add_page/);
   assert.match(prompt, /Suppressions récentes restaurables/);
   assert.match(prompt, /expire dans ~45s/);
 });

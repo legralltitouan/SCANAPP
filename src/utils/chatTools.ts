@@ -482,6 +482,19 @@ export const CHAT_ACTION_TOOLS: readonly ChatToolDefinition[] = [
   },
   {
     type: 'function',
+    name: 'propose_add_page',
+    description:
+      'Ouvre directement dans la discussion une carte caméra interactive permettant de prendre une nouvelle photo (ou importer une image) et de l’ajouter en tant que page supplémentaire à la suite du document demandé.',
+    parameters: {
+      type: 'object',
+      properties: {
+        docId: { type: 'string', description: 'ID du document auquel ajouter une page (omis = document actif).' },
+        reason: { type: 'string', description: 'Court message d’invite pour la prochaine page à photographier.' },
+      },
+    },
+  },
+  {
+    type: 'function',
     name: 'audit_quality',
     description:
       'Inspecte la lisibilité de toutes les pages du document actif ou de toute la galerie pour détecter les scans flous, vides ou douteux.',
@@ -637,6 +650,7 @@ export function buildAssistantSystemPrompt(params: {
     'Liens cliquables vers les documents : dès que tu parles ou recommandes un document existant de la galerie dans ta réponse écrite, cite son titre exact accompagné de son marqueur [[doc:ID_EXACT]] (ex: **Facture Atelier Luna** [[doc:doc-123]]) pour afficher automatiquement une carte cliquable vers ce document.',
     'Suppression & restauration : si l’utilisateur demande de supprimer un, plusieurs ou tous les documents, appelle immédiatement `delete_document` (`docId`, `docIds` ou `all: true`) et précise que la restauration reste possible pendant 1 minute (via le bouton Restaurer ou en te le demandant). Si l’utilisateur demande d’annuler ou de restaurer une suppression récente, appelle immédiatement `restore_deleted_documents`.',
     'Lisibilité & reprise caméra : vérifie toujours le bloc "Diagnostic de lisibilité" ci-dessous. Si une page ou un document y est signalé illisible, vide, flou ou douteux (ou si l’utilisateur signale un problème de lisibilité/netteté), préviens clairement quel document / quelle page exacte pose problème ET appelle IMMÉDIATEMENT `propose_retake` pour ouvrir l’aperçu caméra de reprise directement dans la discussion !',
+    'Ajout de pages dans la discussion : si l’utilisateur demande d’ajouter, scanner ou photographier une ou plusieurs pages supplémentaires pour un document, appelle IMMÉDIATEMENT `propose_add_page` pour ouvrir directement la carte de prise de photo dans la discussion.',
     isGalleryMode
       ? 'Mode Galerie globale actif : l’utilisateur s’adresse à toute sa bibliothèque. Tous les outils acceptent `docId` (ou `docIds`/`all` le cas échéant). Pour trier la galerie selon un critère (montants, échéances, urgence, dates, taille, qualité, catégories…), passe TOUS les `docId` concernés dans `orderedDocIds`.'
       : 'Mode Document actif : par défaut les actions sur un document ciblent le document actif, mais tu peux aussi cibler n’importe quel autre document de la galerie en précisant son `docId`, ou agir sur toute la galerie.',

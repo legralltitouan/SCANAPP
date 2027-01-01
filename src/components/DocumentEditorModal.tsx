@@ -77,6 +77,7 @@ import {
 import { DEFAULT_QUAD } from '../utils/autoDetect';
 import { removePageAtIndex } from '../utils/touchGestures';
 import {
+  appendPageToDocument,
   applyOneBasedPageOrder,
   assessDocumentQuality,
   assessGalleryQuality,
@@ -197,12 +198,15 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
     stopChat,
     appendAssistantActionMessage,
     markRetakeResolved,
+    markAppendPageAdded,
+    markAppendCardFinished,
     getTranslationState,
     startPageTranslation,
     stopPageTranslation,
     finishTranslationReveal,
     clearTranslationError,
     isDocTranslating,
+    isPageOcrRunning,
   } = useDocumentTasks();
 
   const [pageIdx, setPageIdx] = useState(0);
@@ -389,10 +393,12 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       setTitle(doc.title);
       return;
     }
+    const prevMs = Date.parse(doc.updatedAt || '') || 0;
     onUpdate({
       ...doc,
       title: trimmed,
-      updatedAt: new Date().toISOString(),
+      hasCustomTitle: true,
+      updatedAt: new Date(Math.max(Date.now(), prevMs + 1)).toISOString(),
     });
   };
 
@@ -694,28 +700,35 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       if (Array.isArray(r.promotedDocIds) && r.promotedDocIds.length > 0 && detectedCat !== 'Autre') {
         onPromotedDocs?.(detectedCat, r.promotedDocIds);
       }
-      onPatchDocument(currentDoc.id, (prev) => ({
-        ...prev,
-        title:
-          (prev.title.startsWith('Scan du ') || prev.sourceType === 'upload') && r.title
-            ? String(r.title)
-            : prev.title,
-        category:
-          prev.category === 'Autre' || prev.category === 'Documents' ? detectedCat : prev.category,
-        language: r.language || prev.language,
-        summary: prev.summary || r.summary || '',
-        ocrText:
-          prev.pages.length === 1 || !prev.ocrText.trim()
-            ? extractedText
-            : [prev.ocrText, extractedText].filter(Boolean).join('\n\n'),
-        keyFields: prev.keyFields.length ? prev.keyFields : r.keyFields || [],
-        actionItems: prev.actionItems.length ? prev.actionItems : r.actionItems || [],
-        tags: prev.tags.length ? prev.tags : r.tags || [],
-        pages: prev.pages.map((p) =>
-          p.id === currentPage.id ? { ...p, ocrBlocks: blocks, ocrSource: 'ai' as const } : p
-        ),
-        updatedAt: new Date().toISOString(),
-      }));
+      onPatchDocument(currentDoc.id, (prev) => {
+        const defaultFileNameTitle = prev.originalFileName
+          ? prev.originalFileName.replace(/\.[^.]+$/, '')
+          : '';
+        const isAutoTitle =
+          !prev.hasCustomTitle &&
+          (prev.title.startsWith('Scan du ') ||
+            (Boolean(defaultFileNameTitle) && prev.title === defaultFileNameTitle));
+        const prevMs = Date.parse(prev.updatedAt || '') || 0;
+        return {
+          ...prev,
+          title: isAutoTitle && r.title ? String(r.title) : prev.title,
+          category:
+            prev.category === 'Autre' || prev.category === 'Documents' ? detectedCat : prev.category,
+          language: r.language || prev.language,
+          summary: prev.summary || r.summary || '',
+          ocrText:
+            prev.pages.length === 1 || !prev.ocrText.trim()
+              ? extractedText
+              : [prev.ocrText, extractedText].filter(Boolean).join('\n\n'),
+          keyFields: prev.keyFields.length ? prev.keyFields : r.keyFields || [],
+          actionItems: prev.actionItems.length ? prev.actionItems : r.actionItems || [],
+          tags: prev.tags.length ? prev.tags : r.tags || [],
+          pages: prev.pages.map((p) =>
+            p.id === currentPage.id ? { ...p, ocrBlocks: blocks, ocrSource: 'ai' as const } : p
+          ),
+          updatedAt: new Date(Math.max(Date.now(), prevMs + 1)).toISOString(),
+        };
+      });
       clearTranslationError(currentDoc.id, currentPage.id);
       onToast('Texte détecté et prêt à être copié ou traduit.');
     } catch (err) {
@@ -915,6 +928,27 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
       `Score ${payload.quality.score}/100 · ${payload.quality.wordCount} mots`
     );
     onToast('Page remplacée et réanalysée avec succès.');
+  };
+
+  const handleAppendChatPage = (
+    targetDocId: string,
+    payload: RetakeReplacementPayload,
+    actionId: string,
+    currentAddedCount: number
+  ) => {
+    if (targetDocId === docRef.current.id) {
+      const updated = appendPageToDocument(docRef.current, payload);
+      applyDocUpdate(updated);
+      setPageIdx(Math.max(0, updated.pages.length - 1));
+      setShowTranslated(false);
+    } else if (onReplaceDocs) {
+      onReplaceDocs((prev) =>
+        prev.map((d) => (d.id === targetDocId ? appendPageToDocument(d, payload) : d))
+      );
+    }
+    const nextAdded = currentAddedCount + 1;
+    markAppendPageAdded(doc.id, actionId, nextAdded);
+    onToast(`Page ajoutée (${nextAdded} nouvelle${nextAdded > 1 ? 's' : ''} page${nextAdded > 1 ? 's' : ''}).`);
   };
 
   const dispatchChatPrompt = (promptText: string) => {
@@ -1587,13 +1621,22 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
               </AnimatePresence>
             </ZoomablePageStage>
 
-            {/* Honest compact action strip when current page has no detected text */}
+            {/* Honest compact status strip: calm progress while background OCR finishes, retry prompt only when genuinely empty */}
             {activePage &&
               !translating &&
               !adjustingEdges &&
               !isShowingTranslated &&
               activeBlocks.length === 0 &&
-              !activeDisplayText.trim() && (
+              !activeDisplayText.trim() &&
+              (isPageOcrRunning(activePage.id) ? (
+                <div
+                  data-testid="running-ocr-strip"
+                  className="shrink-0 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/90 dark:bg-[#1D1D22]/90 border border-[#E5E2DB] dark:border-[#2C2C32] shadow-sm text-[11px] text-[#57534E] dark:text-[#D4D4D8]"
+                >
+                  <Loader2 className="w-3.5 h-3.5 text-[#D94126] animate-spin shrink-0" />
+                  <span>Analyse du texte en cours en arrière-plan…</span>
+                </div>
+              ) : (
                 <div
                   data-testid="empty-ocr-strip"
                   className="shrink-0 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-white/90 dark:bg-[#1D1D22]/90 border border-[#E5E2DB] dark:border-[#2C2C32] shadow-sm text-[11px]"
@@ -1618,7 +1661,7 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                     )}
                   </button>
                 </div>
-              )}
+              ))}
 
             {/* Tactile multi-page strip for tap switching, long-press drag reorder, and drag-to-trash */}
             {doc.pages.length > 1 && (
@@ -1810,26 +1853,35 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                           )}
                         </div>
 
-                        {(!activePage?.ocrBlocks || activePage.ocrBlocks.length === 0) && !translateError && (
-                          <div className="text-xs text-[#92400E] dark:text-[#FCD34D] bg-[#FFFBEB] dark:bg-[#2A2010] border border-[#FDE68A]/80 dark:border-[#5C4418] rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3">
-                            <span className="min-w-0 leading-snug">
-                              Aucun texte détecté sur cette page pour le moment.
-                            </span>
-                            <button
-                              type="button"
-                              disabled={ocrRetrying || !activePage}
-                              onClick={() => void handleRunPageOcr()}
-                              className="inline-flex items-center gap-1 font-semibold text-[#D94126] hover:underline shrink-0 cursor-pointer disabled:opacity-50"
-                            >
-                              {ocrRetrying ? (
-                                <Loader2 className="w-3 h-3 animate-spin" />
-                              ) : (
-                                <RotateCw className="w-3 h-3" />
-                              )}
-                              <span>{ocrRetrying ? 'Lecture…' : 'Lire le texte'}</span>
-                            </button>
-                          </div>
-                        )}
+                        {(!activePage?.ocrBlocks || activePage.ocrBlocks.length === 0) &&
+                          !translateError &&
+                          (isPageOcrRunning(activePage?.id) ? (
+                            <div className="text-xs text-[#57534E] dark:text-[#D4D4D8] bg-[#F5F4F0] dark:bg-[#232329] border border-[#E5E2DB] dark:border-[#2F2F38] rounded-xl px-3.5 py-2.5 flex items-center gap-2.5">
+                              <Loader2 className="w-3.5 h-3.5 text-[#D94126] animate-spin shrink-0" />
+                              <span className="min-w-0 leading-snug">
+                                Analyse du texte en cours en arrière-plan…
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="text-xs text-[#92400E] dark:text-[#FCD34D] bg-[#FFFBEB] dark:bg-[#2A2010] border border-[#FDE68A]/80 dark:border-[#5C4418] rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3">
+                              <span className="min-w-0 leading-snug">
+                                Aucun texte détecté sur cette page pour le moment.
+                              </span>
+                              <button
+                                type="button"
+                                disabled={ocrRetrying || !activePage}
+                                onClick={() => void handleRunPageOcr()}
+                                className="inline-flex items-center gap-1 font-semibold text-[#D94126] hover:underline shrink-0 cursor-pointer disabled:opacity-50"
+                              >
+                                {ocrRetrying ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RotateCw className="w-3 h-3" />
+                                )}
+                                <span>{ocrRetrying ? 'Lecture…' : 'Lire le texte'}</span>
+                              </button>
+                            </div>
+                          ))}
 
                         {translateError && (
                           <div className="text-xs text-[#B91C1C] bg-[#FEF2F2] dark:bg-[#2B1718] rounded-xl px-3.5 py-2.5 space-y-2">
@@ -2231,6 +2283,19 @@ export const DocumentEditorModal: React.FC<DocumentEditorModalProps> = ({
                                               act.id
                                             )
                                           }
+                                          onAppendPage={(targetDocId, payload) =>
+                                            handleAppendChatPage(
+                                              targetDocId,
+                                              payload,
+                                              act.id,
+                                              act.retakeRequest?.addedCount ?? 0
+                                            )
+                                          }
+                                          onMarkResolved={() => {
+                                            if (act.retakeRequest?.mode === 'append_page') {
+                                              markAppendCardFinished(doc.id, act.id);
+                                            }
+                                          }}
                                         />
                                       );
                                     }

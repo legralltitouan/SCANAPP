@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { ScannedDocument, ScanPage } from '../types';
 import {
+  appendPageToDocument,
   applyOneBasedPageOrder,
   assessDocumentQuality,
   assessGalleryQuality,
@@ -164,4 +165,37 @@ test('replacePageInDocument replaces target page and refreshes combined OCR text
   assert.equal(next.pages.length, 2);
   assert.equal(next.pages[1].width, 1200);
   assert.ok(next.ocrText.includes('Nouvelle page deux parfaitement nette'));
+});
+
+test('appendPageToDocument appends page, preserves custom title/starred/category, and bumps updatedAt', () => {
+  const doc = makeDoc('append-1', {
+    title: 'Contrat signé',
+    hasCustomTitle: true,
+    starred: true,
+    category: 'Contrats',
+    updatedAt: '2026-12-01T10:00:00.000Z',
+    pages: [makePage('p1', { ocrBlocks: [{ text: 'Page 1 initiale', box: [0, 0, 50, 500] }] })],
+    ocrText: 'Page 1 initiale',
+  });
+  const next = appendPageToDocument(doc, {
+    rawDataUrl: 'data:image/jpeg;base64,page2raw',
+    processedDataUrl: 'data:image/jpeg;base64,page2proc',
+    quad: [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 0, y: 1 },
+    ],
+    width: 1000,
+    height: 1400,
+    ocrBlocks: [{ text: 'Annexe page deux', box: [10, 10, 60, 800] }],
+  });
+  assert.equal(next.pages.length, 2);
+  assert.equal(next.title, 'Contrat signé');
+  assert.equal(next.hasCustomTitle, true);
+  assert.equal(next.starred, true);
+  assert.equal(next.category, 'Contrats');
+  assert.ok(next.ocrText.includes('Page 1 initiale'));
+  assert.ok(next.ocrText.includes('Annexe page deux'));
+  assert.ok(Date.parse(next.updatedAt) > Date.parse(doc.updatedAt));
 });

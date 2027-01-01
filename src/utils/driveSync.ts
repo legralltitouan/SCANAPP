@@ -36,9 +36,23 @@ export interface CloudSyncPayload {
   version: 1;
   updatedAt: string;
   theme: 'light' | 'dark';
+  themeUpdatedAt?: string;
+  galleryOrder?: string[];
+  orderUpdatedAt?: string;
   documents: ScannedDocument[];
   deletedDocIds?: DeletedDocTombstone[];
   aiConfig: SyncedAiPreferences;
+}
+
+export function getMonotonicIsoTimestamp(...existingIsoValues: Array<string | undefined | null>): string {
+  let maxMs = Date.now();
+  for (const val of existingIsoValues) {
+    const parsed = Date.parse(val || '');
+    if (Number.isFinite(parsed) && parsed >= maxMs) {
+      maxMs = parsed + 1;
+    }
+  }
+  return new Date(maxMs).toISOString();
 }
 
 export function normalizeDeletedTombstones(
@@ -214,14 +228,17 @@ export function computeDocsSyncSignature(docs: readonly ScannedDocument[]): stri
         d.id,
         d.updatedAt || d.createdAt || '',
         d.starred ? '1' : '0',
+        d.hasCustomTitle ? '1' : '0',
         d.title || '',
         d.category || 'Autre',
         (d.tags || []).join(';'),
+        (d.summary || '').length,
         (d.ocrText || '').length,
+        d.keyFields?.length || 0,
+        d.actionItems?.length || 0,
         pageSig,
       ].join(':');
     })
-    .sort()
     .join('|');
 }
 
@@ -297,11 +314,17 @@ function isDeletedByTombstone(
   return delTs >= docTs;
 }
 
+export interface MergeDocumentsOptions {
+  preferredOrderIds?: readonly string[];
+  protectedLocalIds?: ReadonlySet<string>;
+}
+
 export function mergeDocumentsForAccount(
   localDocs: readonly ScannedDocument[],
   cloudDocs: readonly ScannedDocument[],
   localEditedByUser: boolean,
-  tombstones?: readonly DeletedDocTombstone[]
+  tombstones?: readonly DeletedDocTombstone[],
+  options?: MergeDocumentsOptions
 ): ScannedDocument[] {
   const tombstoneMap = new Map<string, number>();
   for (const t of normalizeDeletedTombstones(tombstones)) {
@@ -313,16 +336,47 @@ export function mergeDocumentsForAccount(
 
   const nonStarterLocalDocs = filterAlive(localDocs);
   const aliveCloudDocs = filterAlive(cloudDocs);
+  const protectedLocalIds = options?.protectedLocalIds;
+
+  const sortMerged = (docsList: ScannedDocument[]): ScannedDocument[] => {
+    const orderIds = options?.preferredOrderIds;
+    if (orderIds && orderIds.length > 0) {
+      const rank = new Map<string, number>();
+      orderIds.forEach((id, idx) => {
+        if (!rank.has(id)) rank.set(id, idx);
+      });
+      return docsList.sort((a, b) => {
+        const ra = rank.get(a.id);
+        const rb = rank.get(b.id);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined && rb === undefined) {
+          // Brand-new docs added after the saved order stay visible at the very top
+          return 1;
+        }
+        if (ra === undefined && rb !== undefined) {
+          return -1;
+        }
+        const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+        const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+        return tb - ta;
+      });
+    }
+    return docsList.sort((a, b) => {
+      const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+      return tb - ta;
+    });
+  };
 
   if (aliveCloudDocs.length === 0) {
-    return localEditedByUser ? compactDocumentsForSync(nonStarterLocalDocs) : [];
+    return localEditedByUser ? compactDocumentsForSync(sortMerged([...nonStarterLocalDocs])) : [];
   }
   if (nonStarterLocalDocs.length === 0) {
-    return compactDocumentsForSync(aliveCloudDocs);
+    return compactDocumentsForSync(sortMerged([...aliveCloudDocs]));
   }
   // Fresh device with untouched local docs -> load the signed-in account's real cloud documents cleanly
   if (!localEditedByUser && isStarterSampleOnly(localDocs)) {
-    return compactDocumentsForSync(aliveCloudDocs);
+    return compactDocumentsForSync(sortMerged([...aliveCloudDocs]));
   }
 
   const byId = new Map<string, ScannedDocument>();
@@ -335,6 +389,11 @@ export function mergeDocumentsForAccount(
       byId.set(doc.id, doc);
       continue;
     }
+    // Always protect docs modified locally and not yet acknowledged by Drive (immune to clock skew)
+    if (protectedLocalIds && protectedLocalIds.has(doc.id)) {
+      byId.set(doc.id, doc);
+      continue;
+    }
     const localTime = Date.parse(doc.updatedAt || doc.createdAt || '') || 0;
     const cloudTime = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
     if (localTime >= cloudTime) {
@@ -342,13 +401,7 @@ export function mergeDocumentsForAccount(
     }
   }
 
-  return compactDocumentsForSync(
-    Array.from(byId.values()).sort((a, b) => {
-      const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
-      const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
-      return tb - ta;
-    })
-  );
+  return compactDocumentsForSync(sortMerged(Array.from(byId.values())));
 }
 
 /**
@@ -372,17 +425,21 @@ export function mergeCloudPayloads(
   }
 
   if (valid.length === 1) {
+    const single = valid[0];
     return {
       version: 1,
-      updatedAt: valid[0].updatedAt || new Date().toISOString(),
-      theme: valid[0].theme === 'dark' ? 'dark' : 'light',
+      updatedAt: single.updatedAt || new Date().toISOString(),
+      theme: single.theme === 'dark' ? 'dark' : 'light',
+      ...(single.themeUpdatedAt ? { themeUpdatedAt: single.themeUpdatedAt } : {}),
+      ...(Array.isArray(single.galleryOrder) ? { galleryOrder: single.galleryOrder } : {}),
+      ...(single.orderUpdatedAt ? { orderUpdatedAt: single.orderUpdatedAt } : {}),
       documents: compactDocumentsForSync(
-        excludeStarterSampleDocs(valid[0].documents).filter(
+        excludeStarterSampleDocs(single.documents).filter(
           (d) => !isDeletedByTombstone(d, tombstoneMap)
         )
       ),
       ...(mergedTombstones.length > 0 ? { deletedDocIds: mergedTombstones } : {}),
-      aiConfig: valid[0].aiConfig ?? { modelMode: 'auto', selectedModel: '', updatedAt: '' },
+      aiConfig: single.aiConfig ?? { modelMode: 'auto', selectedModel: '', updatedAt: '' },
     };
   }
 
@@ -410,13 +467,47 @@ export function mergeCloudPayloads(
     }
   }
 
+  // Pick newest explicit galleryOrder if any payload specifies one
+  let bestOrder: string[] | undefined;
+  let bestOrderTime = -1;
+  for (const p of sortedByAge) {
+    if (!Array.isArray(p.galleryOrder) || p.galleryOrder.length === 0) continue;
+    const ts = Date.parse(p.orderUpdatedAt || p.updatedAt || '') || 0;
+    if (ts > bestOrderTime) {
+      bestOrderTime = ts;
+      bestOrder = p.galleryOrder;
+    }
+  }
+
   const mergedDocs = compactDocumentsForSync(
     Array.from(byId.values()).sort((a, b) => {
+      if (bestOrder && bestOrder.length > 0) {
+        const ra = bestOrder.indexOf(a.id);
+        const rb = bestOrder.indexOf(b.id);
+        if (ra !== -1 && rb !== -1) return ra - rb;
+        if (ra !== -1) return 1;
+        if (rb !== -1) return -1;
+      }
       const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
       const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
       return tb - ta;
     })
   );
+
+  // Pick newest theme based on themeUpdatedAt (falling back to updatedAt)
+  let bestTheme: 'light' | 'dark' = sortedByAge[0].theme === 'dark' ? 'dark' : 'light';
+  let bestThemeUpdatedAt = sortedByAge[0].themeUpdatedAt || sortedByAge[0].updatedAt || '';
+  let bestThemeTime = Date.parse(bestThemeUpdatedAt) || -1;
+  for (const p of sortedByAge) {
+    const candidateIso = p.themeUpdatedAt || '';
+    if (!candidateIso) continue;
+    const ts = Date.parse(candidateIso) || 0;
+    if (ts > bestThemeTime) {
+      bestThemeTime = ts;
+      bestTheme = p.theme === 'dark' ? 'dark' : 'light';
+      bestThemeUpdatedAt = candidateIso;
+    }
+  }
 
   // Pick newest aiConfig (retaining encryptedApiKey if newest omits it)
   let bestAi: SyncedAiPreferences = { modelMode: 'auto', selectedModel: '', updatedAt: '' };
@@ -442,7 +533,9 @@ export function mergeCloudPayloads(
   return {
     version: 1,
     updatedAt: newest.updatedAt || new Date().toISOString(),
-    theme: newest.theme === 'dark' ? 'dark' : 'light',
+    theme: bestTheme,
+    ...(bestThemeUpdatedAt ? { themeUpdatedAt: bestThemeUpdatedAt } : {}),
+    ...(bestOrder ? { galleryOrder: bestOrder, orderUpdatedAt: new Date(Math.max(0, bestOrderTime)).toISOString() } : {}),
     documents: mergedDocs,
     ...(mergedTombstones.length > 0 ? { deletedDocIds: mergedTombstones } : {}),
     aiConfig: bestAi,
@@ -452,6 +545,9 @@ export function mergeCloudPayloads(
 export async function buildCloudSyncPayload(params: {
   uid: string;
   theme: 'light' | 'dark';
+  themeUpdatedAt?: string;
+  galleryOrder?: string[];
+  orderUpdatedAt?: string;
   documents: readonly ScannedDocument[];
   deletedDocIds?: readonly DeletedDocTombstone[];
   aiPrefs: LocalAiPreferences;
@@ -460,11 +556,15 @@ export async function buildCloudSyncPayload(params: {
     ? await encryptApiKeyForAccount(params.aiPrefs.apiKey, params.uid)
     : '';
   const tombstones = normalizeDeletedTombstones(params.deletedDocIds);
+  const docs = compactDocumentsForSync(excludeStarterSampleDocs(params.documents));
   return {
     version: 1,
     updatedAt: new Date().toISOString(),
     theme: params.theme,
-    documents: compactDocumentsForSync(excludeStarterSampleDocs(params.documents)),
+    ...(params.themeUpdatedAt ? { themeUpdatedAt: params.themeUpdatedAt } : {}),
+    galleryOrder: params.galleryOrder ?? docs.map((d) => d.id),
+    ...(params.orderUpdatedAt ? { orderUpdatedAt: params.orderUpdatedAt } : {}),
+    documents: docs,
     ...(tombstones.length > 0 ? { deletedDocIds: tombstones } : {}),
     aiConfig: {
       modelMode: params.aiPrefs.modelMode,
@@ -649,13 +749,16 @@ async function uploadSyncFileMultipartDirect(params: {
 
 export async function saveDriveSyncState(
   accessToken: string,
-  payload: CloudSyncPayload
+  payload: CloudSyncPayload,
+  options?: { keepalive?: boolean }
 ): Promise<void> {
   const safePayload = fitPayloadWithinSyncLimit(payload);
   const jsonStr = JSON.stringify(safePayload);
+  const canKeepalive = Boolean(options?.keepalive && jsonStr.length < 60_000);
   try {
     const res = await fetch('/api/workspace/drive/sync', {
       method: 'PUT',
+      keepalive: canKeepalive,
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',

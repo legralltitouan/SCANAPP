@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   Loader2,
+  Plus,
   RefreshCw,
   Upload,
   X,
@@ -47,6 +48,10 @@ interface ChatCameraRetakeCardProps {
     pageIndex: number,
     payload: RetakeReplacementPayload
   ) => void;
+  onAppendPage?: (
+    docId: string,
+    payload: RetakeReplacementPayload
+  ) => void;
   onMarkResolved?: () => void;
 }
 
@@ -57,8 +62,10 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
   existingCategories = [],
   galleryContext = [],
   onApplyReplacement,
+  onAppendPage,
   onMarkResolved,
 }) => {
+  const isAppendMode = request.mode === 'append_page';
   const [stage, setStage] = useState<RetakeStage>('idle');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
@@ -300,6 +307,12 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
 
   const handleConfirmReplacement = () => {
     if (!candidate) return;
+    if (isAppendMode && onAppendPage) {
+      onAppendPage(request.docId, candidate);
+      setStage('idle');
+      setCandidate(null);
+      return;
+    }
     onApplyReplacement(request.docId, request.pageIndex, candidate);
     onMarkResolved?.();
     setStage('idle');
@@ -307,34 +320,45 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
   };
 
   if (request.resolved) {
+    const addedCount = request.addedCount ?? 0;
     return (
       <div className="rounded-xl bg-white/95 dark:bg-[#19191E] border border-[#10B981]/35 px-3 py-2.5 flex items-center gap-2.5 text-xs text-[#141413] dark:text-[#F5F4F0]">
         <CheckCircle2 className="w-4 h-4 text-[#10B981] shrink-0" />
         <div className="min-w-0">
           <p className="font-semibold truncate">
-            {request.totalPages > 1
+            {isAppendMode
+              ? addedCount > 1
+                ? `${addedCount} pages ajoutées à « ${request.docTitle} »`
+                : `Nouvelle page ajoutée à « ${request.docTitle} »`
+              : request.totalPages > 1
               ? `Page ${request.pageNumber} remplacée et réanalysée`
               : `Document « ${request.docTitle} » remplacé et réanalysé`}
           </p>
           <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA] truncate">
-            Nouvelle capture validée et enregistrée
+            {isAppendMode ? 'Document mis à jour et enregistré' : 'Nouvelle capture validée et enregistrée'}
           </p>
         </div>
       </div>
     );
   }
 
-  const targetTitle =
-    request.totalPages > 1
-      ? `Page ${request.pageNumber}/${request.totalPages} à refaire`
-      : `Document à refaire · ${request.docTitle}`;
+  const nextPageNumber = request.pageNumber + (request.addedCount ?? 0);
+  const targetTitle = isAppendMode
+    ? `Ajouter la page ${nextPageNumber} · ${request.docTitle}`
+    : request.totalPages > 1
+    ? `Page ${request.pageNumber}/${request.totalPages} à refaire`
+    : `Document à refaire · ${request.docTitle}`;
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 6, scale: 0.98 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-      className="rounded-2xl bg-white dark:bg-[#18181D] border border-[#F59E0B]/40 dark:border-[#F59E0B]/35 p-3 space-y-2.5 shadow-sm text-xs"
+      className={`rounded-2xl bg-white dark:bg-[#18181D] border p-3 space-y-2.5 shadow-sm text-xs ${
+        isAppendMode
+          ? 'border-[#D94126]/35 dark:border-[#D94126]/40'
+          : 'border-[#F59E0B]/40 dark:border-[#F59E0B]/35'
+      }`}
     >
       <input
         ref={fileInputRef}
@@ -346,15 +370,23 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
       />
 
       <div className="flex items-start gap-2">
-        <span className="w-7 h-7 rounded-xl bg-[#FEF3C7] dark:bg-[#3A280A] text-[#D97706] flex items-center justify-center shrink-0">
-          <AlertTriangle className="w-3.5 h-3.5" />
+        <span
+          className={`w-7 h-7 rounded-xl flex items-center justify-center shrink-0 ${
+            isAppendMode
+              ? 'bg-[#FCEBE7] dark:bg-[#3A1E1A] text-[#D94126]'
+              : 'bg-[#FEF3C7] dark:bg-[#3A280A] text-[#D97706]'
+          }`}
+        >
+          {isAppendMode ? <Plus className="w-4 h-4" /> : <AlertTriangle className="w-3.5 h-3.5" />}
         </span>
         <div className="min-w-0 flex-1">
           <p className="font-semibold text-[#141413] dark:text-[#F5F4F0] truncate">
             {targetTitle}
           </p>
           <p className="text-[11px] text-[#78716C] dark:text-[#A1A1AA] leading-snug">
-            {request.reason}
+            {isAppendMode && (request.addedCount ?? 0) > 0
+              ? `${request.addedCount} page${(request.addedCount ?? 0) > 1 ? 's' : ''} déjà ajoutée${(request.addedCount ?? 0) > 1 ? 's' : ''} — capturez la suite ou terminez.`
+              : request.reason}
           </p>
         </div>
       </div>
@@ -373,7 +405,13 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
             className="flex-1 min-w-[140px] h-10 px-3 rounded-xl bg-[#D94126] hover:bg-[#BE351D] text-white font-semibold inline-flex items-center justify-center gap-2 transition cursor-pointer"
           >
             <Camera className="w-3.5 h-3.5" />
-            <span>Aperçu caméra</span>
+            <span>
+              {isAppendMode
+                ? (request.addedCount ?? 0) > 0
+                  ? 'Ajouter une autre page'
+                  : 'Prendre la photo'
+                : 'Aperçu caméra'}
+            </span>
           </button>
           <button
             type="button"
@@ -383,6 +421,16 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
             <Upload className="w-3.5 h-3.5" />
             <span>Importer</span>
           </button>
+          {isAppendMode && (request.addedCount ?? 0) > 0 && onMarkResolved && (
+            <button
+              type="button"
+              onClick={onMarkResolved}
+              className="h-10 px-3 rounded-xl bg-[#10B981] hover:bg-[#059669] text-white font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Terminer</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -437,7 +485,9 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
                       />
                     </svg>
                     <span className="absolute top-2 left-2 rounded-lg bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
-                      Cadrez bien {request.totalPages > 1 ? `la page ${request.pageNumber}` : 'le document'}
+                      {isAppendMode
+                        ? `Cadrez la page ${nextPageNumber}`
+                        : `Cadrez bien ${request.totalPages > 1 ? `la page ${request.pageNumber}` : 'le document'}`}
                     </span>
                   </>
                 )}
@@ -533,7 +583,9 @@ export const ChatCameraRetakeCard: React.FC<ChatCameraRetakeCardProps> = ({
             >
               <Check className="w-3.5 h-3.5" />
               <span>
-                {candidate.quality.status === 'good'
+                {isAppendMode
+                  ? `Ajouter page ${nextPageNumber}`
+                  : candidate.quality.status === 'good'
                   ? 'Valider et remplacer'
                   : 'Remplacer quand même'}
               </span>

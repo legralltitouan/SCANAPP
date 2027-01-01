@@ -428,3 +428,72 @@ export function replacePageInDocument(
     updatedAt: new Date().toISOString(),
   };
 }
+
+/**
+ * Appends a newly captured/imported page to an existing document while keeping
+ * its custom title, starred flag, category, and prior pages intact.
+ */
+export function appendPageToDocument(
+  doc: ScannedDocument,
+  newPageInput: {
+    rawDataUrl: string;
+    processedDataUrl: string;
+    quad: Quad;
+    width: number;
+    height: number;
+    ocrBlocks: OcrBlock[];
+    summary?: string;
+    keyFields?: ScannedDocument['keyFields'];
+    actionItems?: string[];
+  }
+): ScannedDocument {
+  const pageId = `p-add-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const newPage: ScanPage = {
+    id: pageId,
+    rawDataUrl: newPageInput.rawDataUrl,
+    processedDataUrl: newPageInput.processedDataUrl,
+    quad: newPageInput.quad,
+    look: 'auto',
+    hd: true,
+    rotation: 0,
+    width: newPageInput.width,
+    height: newPageInput.height,
+    ocrBlocks: newPageInput.ocrBlocks,
+    ocrSource: newPageInput.ocrBlocks.length > 0 ? 'ai' : undefined,
+  };
+
+  const updatedPages = [...doc.pages, newPage];
+  const addedText = (newPageInput.ocrBlocks || [])
+    .map((b) => b.text)
+    .join('\n')
+    .trim();
+  const nextOcrText = [doc.ocrText?.trim(), addedText].filter(Boolean).join('\n\n');
+  const totalSize = updatedPages.reduce(
+    (sum, p) => sum + Math.round(((p.processedDataUrl || '').length * 3) / 4),
+    0
+  );
+  const prevMs = Date.parse(doc.updatedAt || '') || 0;
+  const nextUpdatedAt = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+
+  return {
+    ...doc,
+    pages: updatedPages,
+    ocrText: nextOcrText,
+    summary: doc.summary || newPageInput.summary || '',
+    keyFields:
+      doc.keyFields.length > 0
+        ? doc.keyFields
+        : newPageInput.keyFields?.length
+        ? newPageInput.keyFields
+        : [],
+    actionItems:
+      doc.actionItems.length > 0
+        ? doc.actionItems
+        : newPageInput.actionItems?.length
+        ? newPageInput.actionItems
+        : [],
+    sizeBytes: totalSize || doc.sizeBytes,
+    updatedAt: nextUpdatedAt,
+  };
+}
+

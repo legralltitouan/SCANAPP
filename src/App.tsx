@@ -47,6 +47,7 @@ import {
   clearPendingDriveSync,
   computeDocsSyncSignature,
   getLastSyncedAccountUid,
+  getMonotonicIsoTimestamp,
   hasLocalLibraryEdits,
   hasPendingDriveSync,
   loadDriveSyncState,
@@ -145,8 +146,35 @@ function FolioScanApp() {
   const [syncStatus, setSyncStatus] = useState<DriveSyncStatus>('idle');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [cloudHydratedUid, setCloudHydratedUid] = useState<string | null>(null);
+  const [hydrationRetryTick, setHydrationRetryTick] = useState(0);
   const [hasPendingSync, setHasPendingSync] = useState(false);
   const lastRemoteCheckRef = useRef(0);
+  const lastLocalMutationSeqRef = useRef(0);
+  const lastLocalMutationAtRef = useRef(0);
+  const lastUploadSuccessAtRef = useRef(0);
+  const dirtyDocIdsRef = useRef<Set<string>>(new Set());
+  const pendingThemeDirtyRef = useRef(false);
+  const pendingOrderDirtyRef = useRef(false);
+  const themeUpdatedAtRef = useRef<string>('');
+  const themeUpdatedAtInitRef = useRef(false);
+  if (!themeUpdatedAtInitRef.current) {
+    themeUpdatedAtInitRef.current = true;
+    try {
+      themeUpdatedAtRef.current = localStorage.getItem('folioscan_theme_updated_at_v1') || '';
+    } catch {
+      themeUpdatedAtRef.current = '';
+    }
+  }
+  const orderUpdatedAtRef = useRef<string>('');
+  const orderUpdatedAtInitRef = useRef(false);
+  if (!orderUpdatedAtInitRef.current) {
+    orderUpdatedAtInitRef.current = true;
+    try {
+      orderUpdatedAtRef.current = localStorage.getItem('folioscan_order_updated_at_v1') || '';
+    } catch {
+      orderUpdatedAtRef.current = '';
+    }
+  }
 
   const docsRef = useRef(docs);
   docsRef.current = docs;
@@ -233,9 +261,19 @@ function FolioScanApp() {
     try {
       localStorage.setItem('folioscan_docs_v3', JSON.stringify([]));
       localStorage.removeItem('folioscan_theme_v1');
+      localStorage.removeItem('folioscan_theme_updated_at_v1');
+      localStorage.removeItem('folioscan_order_updated_at_v1');
     } catch {
       // Ignore storage errors
     }
+    dirtyDocIdsRef.current.clear();
+    pendingThemeDirtyRef.current = false;
+    pendingOrderDirtyRef.current = false;
+    themeUpdatedAtRef.current = '';
+    orderUpdatedAtRef.current = '';
+    lastLocalMutationSeqRef.current += 1;
+    lastLocalMutationAtRef.current = 0;
+    lastUploadSuccessAtRef.current = 0;
     void clearDocumentsFromIdb();
     docsRef.current = [];
     themeRef.current = 'light';
@@ -324,67 +362,172 @@ function FolioScanApp() {
     (
       uid: string,
       token: string,
-      nextTheme: 'light' | 'dark',
-      nextDocs: ScannedDocument[],
-      nextPrefs: LocalAiPreferences
+      _nextTheme?: 'light' | 'dark',
+      _nextDocs?: ScannedDocument[],
+      _nextPrefs?: LocalAiPreferences,
+      options?: { keepalive?: boolean; skipPreRead?: boolean }
     ): Promise<void> => {
       const run = async () => {
         if (userRef.current?.uid !== uid || !accessTokenRef.current) return;
+        const activeToken = accessTokenRef.current || token;
         setSyncStatus('syncing');
         try {
-          // Read-merge-write: preserve any scans pushed from another device (e.g. mobile -> PC)
-          // while honoring explicit deletions tracked via tombstones.
+          // Always capture fresh live state from refs — never trust stale closure snapshots!
+          let seqAtStart = lastLocalMutationSeqRef.current;
           let localTombstones = loadLocalDeletedTombstones();
-          let mergedDocs = nextDocs;
-          let resolvedTheme = nextTheme;
-          let resolvedPrefs = nextPrefs;
+          let remote: Awaited<ReturnType<typeof loadDriveSyncState>> = null;
 
-          const remote = await loadDriveSyncState(token).catch((err) => {
-            if (err instanceof Error && err.message === 'AUTH_EXPIRED') throw err;
-            return null;
-          });
+          if (!options?.skipPreRead) {
+            remote = await loadDriveSyncState(activeToken).catch((err) => {
+              if (err instanceof Error && err.message === 'AUTH_EXPIRED') throw err;
+              return null;
+            });
+          }
+
+          // Re-read fresh refs AFTER the async Drive read so concurrent local/AI edits are NEVER clobbered!
+          const curDocs = docsRef.current;
+          const curTheme = themeRef.current;
+          const curThemeTs = themeUpdatedAtRef.current;
+          const curOrderTs = orderUpdatedAtRef.current;
+          const curPrefs = aiPrefsRef.current;
+          const mutationOccurredDuringRead = lastLocalMutationSeqRef.current !== seqAtStart;
+
+          let mergedDocs = curDocs;
+          let resolvedTheme = curTheme;
+          let resolvedThemeTs = curThemeTs;
+          let resolvedOrderTs = curOrderTs;
+          let resolvedOrderIds = curDocs.map((d) => d.id);
+          let resolvedPrefs = curPrefs;
 
           if (remote) {
             localTombstones = mergeDeletedTombstones(localTombstones, remote.deletedDocIds);
             saveLocalDeletedTombstones(localTombstones);
+
+            const localOrderMs = Date.parse(curOrderTs || '') || 0;
+            const remoteOrderMs = Date.parse(remote.orderUpdatedAt || '') || 0;
+            const useLocalOrder =
+              pendingOrderDirtyRef.current ||
+              (localOrderMs > 0 && localOrderMs >= remoteOrderMs);
+            const preferredOrderIds = useLocalOrder
+              ? curDocs.map((d) => d.id)
+              : Array.isArray(remote.galleryOrder) && remote.galleryOrder.length > 0
+              ? remote.galleryOrder
+              : undefined;
+
             mergedDocs = mergeDocumentsForAccount(
-              nextDocs,
+              curDocs,
               Array.isArray(remote.documents) ? remote.documents : [],
               true,
-              localTombstones
+              localTombstones,
+              {
+                preferredOrderIds,
+                protectedLocalIds: dirtyDocIdsRef.current,
+              }
             );
-            const curSig = computeDocsSyncSignature(nextDocs);
-            const mergedSig = computeDocsSyncSignature(mergedDocs);
-            if (curSig !== mergedSig && userRef.current?.uid === uid) {
-              idbMutationSeqRef.current += 1;
-              docsRef.current = mergedDocs;
-              setDocs(mergedDocs);
+            resolvedOrderIds = mergedDocs.map((d) => d.id);
+            resolvedOrderTs = useLocalOrder
+              ? curOrderTs
+              : remote.orderUpdatedAt || curOrderTs;
+
+            // Only push remote merges back into React state if NO new local mutation happened during fetch
+            if (!mutationOccurredDuringRead) {
+              const curSig = computeDocsSyncSignature(curDocs);
+              const mergedSig = computeDocsSyncSignature(mergedDocs);
+              if (curSig !== mergedSig && userRef.current?.uid === uid) {
+                idbMutationSeqRef.current += 1;
+                docsRef.current = mergedDocs;
+                setDocs(mergedDocs);
+              }
+              if (!useLocalOrder && remote.orderUpdatedAt) {
+                orderUpdatedAtRef.current = remote.orderUpdatedAt;
+                try {
+                  localStorage.setItem('folioscan_order_updated_at_v1', remote.orderUpdatedAt);
+                } catch {
+                  // Ignore
+                }
+              }
             }
-            resolvedPrefs = await resolveSyncedAiPreferences(remote.aiConfig, nextPrefs, uid);
+
+            // Never let a stale remote theme clobber a local theme toggle
+            const localThemeMs = Date.parse(curThemeTs || '') || 0;
+            const remoteThemeMs = Date.parse(remote.themeUpdatedAt || '') || 0;
+            if (
+              !pendingThemeDirtyRef.current &&
+              (remote.theme === 'dark' || remote.theme === 'light') &&
+              remoteThemeMs > localThemeMs &&
+              !mutationOccurredDuringRead
+            ) {
+              resolvedTheme = remote.theme;
+              resolvedThemeTs = remote.themeUpdatedAt || '';
+              themeRef.current = resolvedTheme;
+              themeUpdatedAtRef.current = resolvedThemeTs;
+              try {
+                localStorage.setItem('folioscan_theme_updated_at_v1', resolvedThemeTs);
+              } catch {
+                // Ignore
+              }
+              setTheme(resolvedTheme);
+            }
+
+            resolvedPrefs = await resolveSyncedAiPreferences(remote.aiConfig, curPrefs, uid);
             const remoteAiTs = Date.parse(remote.aiConfig?.updatedAt || '') || 0;
-            const localAiTs = Date.parse(nextPrefs.updatedAt || '') || 0;
-            if (remoteAiTs > localAiTs && userRef.current?.uid === uid) {
+            const localAiTs = Date.parse(curPrefs.updatedAt || '') || 0;
+            if (remoteAiTs > localAiTs && !mutationOccurredDuringRead && userRef.current?.uid === uid) {
               aiPrefsRef.current = resolvedPrefs;
               setAiPrefs(resolvedPrefs);
             }
           }
 
-          const targetSig = computeDocsSyncSignature(mergedDocs);
+          // Snapshot exactly what we are uploading so we only clear dirty flags for acknowledged versions
+          const uploadedUpdatedAtById = new Map(
+            mergedDocs.map((d) => [d.id, d.updatedAt || d.createdAt || ''])
+          );
+          const uploadedOrderSig = resolvedOrderIds.join(',');
           const payload = await buildCloudSyncPayload({
             uid,
             theme: resolvedTheme,
+            themeUpdatedAt: resolvedThemeTs || undefined,
+            galleryOrder: resolvedOrderIds,
+            orderUpdatedAt: resolvedOrderTs || undefined,
             documents: mergedDocs,
             deletedDocIds: localTombstones,
             aiPrefs: resolvedPrefs,
           });
-          await saveDriveSyncState(token, payload);
+          await saveDriveSyncState(activeToken, payload, { keepalive: options?.keepalive });
+          lastUploadSuccessAtRef.current = Date.now();
           lastRemoteCheckRef.current = Date.now();
           setSyncStatus('synced');
           setLastSyncedAt(payload.updatedAt);
 
-          // Only clear pending flag if no further local edits arrived while Drive upload was in flight
-          const postSig = computeDocsSyncSignature(docsRef.current);
-          if (postSig === targetSig) {
+          // Clear dirty tracking ONLY for items whose exact version we just uploaded
+          for (const dirtyId of Array.from(dirtyDocIdsRef.current)) {
+            const liveDoc = docsRef.current.find((d) => d.id === dirtyId);
+            const uploadedTs = uploadedUpdatedAtById.get(dirtyId);
+            if (!liveDoc) {
+              // Deleted doc was acknowledged when tombstone uploaded
+              if (localTombstones.some((t) => t.id === dirtyId)) {
+                dirtyDocIdsRef.current.delete(dirtyId);
+              }
+            } else if ((liveDoc.updatedAt || liveDoc.createdAt || '') === uploadedTs) {
+              dirtyDocIdsRef.current.delete(dirtyId);
+            }
+          }
+          if (
+            themeRef.current === resolvedTheme &&
+            themeUpdatedAtRef.current === resolvedThemeTs
+          ) {
+            pendingThemeDirtyRef.current = false;
+          }
+          if (docsRef.current.map((d) => d.id).join(',') === uploadedOrderSig) {
+            pendingOrderDirtyRef.current = false;
+          }
+
+          const stillDirty =
+            dirtyDocIdsRef.current.size > 0 ||
+            pendingThemeDirtyRef.current ||
+            pendingOrderDirtyRef.current;
+
+          if (!stillDirty) {
             clearPendingDriveSync(uid);
             setHasPendingSync(false);
           } else if (userRef.current?.uid === uid && accessTokenRef.current && navigator.onLine) {
@@ -392,9 +535,9 @@ function FolioScanApp() {
               const u = userRef.current;
               const t = accessTokenRef.current;
               if (u && u.uid === uid && t && navigator.onLine) {
-                void syncNowToDrive(uid, t, themeRef.current, docsRef.current, aiPrefsRef.current);
+                void syncNowToDrive(uid, t);
               }
-            }, 60);
+            }, 80);
           }
         } catch (err) {
           setPendingDriveSync(uid);
@@ -408,9 +551,9 @@ function FolioScanApp() {
                 setAccessToken(refreshed);
                 window.setTimeout(() => {
                   if (userRef.current?.uid === uid && navigator.onLine) {
-                    void syncNowToDrive(uid, refreshed, themeRef.current, docsRef.current, aiPrefsRef.current);
+                    void syncNowToDrive(uid, refreshed);
                   }
-                }, 60);
+                }, 80);
                 return;
               }
             }
@@ -427,7 +570,7 @@ function FolioScanApp() {
   );
 
   const scheduleImmediateSync = useCallback(
-    (nextDocsOverride?: ScannedDocument[]) => {
+    (_nextDocsOverride?: ScannedDocument[]) => {
       if (immediateSyncTimerRef.current) {
         window.clearTimeout(immediateSyncTimerRef.current);
       }
@@ -437,14 +580,8 @@ function FolioScanApp() {
         const curToken = accessTokenRef.current;
         if (!curUser || !curToken || !navigator.onLine) return;
         if (cloudHydratedUidRef.current !== curUser.uid) return;
-        void syncNowToDrive(
-          curUser.uid,
-          curToken,
-          themeRef.current,
-          nextDocsOverride ?? docsRef.current,
-          aiPrefsRef.current
-        );
-      }, 30);
+        void syncNowToDrive(curUser.uid, curToken);
+      }, 60);
     },
     [syncNowToDrive]
   );
@@ -519,14 +656,46 @@ function FolioScanApp() {
           const cloudDocs = Array.isArray(cloud.documents) ? cloud.documents : [];
           tombstones = mergeDeletedTombstones(tombstones, cloud.deletedDocIds);
           saveLocalDeletedTombstones(tombstones);
+          const localOrderMs = Date.parse(orderUpdatedAtRef.current || '') || 0;
+          const remoteOrderMs = Date.parse(cloud.orderUpdatedAt || '') || 0;
+          const useLocalOrder =
+            pendingOrderDirtyRef.current || (localOrderMs > 0 && localOrderMs >= remoteOrderMs);
           resolvedDocs = mergeDocumentsForAccount(
             docsRef.current,
             cloudDocs,
             localEdited,
-            tombstones
+            tombstones,
+            {
+              preferredOrderIds: useLocalOrder
+                ? docsRef.current.map((d) => d.id)
+                : Array.isArray(cloud.galleryOrder) && cloud.galleryOrder.length > 0
+                ? cloud.galleryOrder
+                : undefined,
+              protectedLocalIds: dirtyDocIdsRef.current,
+            }
           );
-          if (cloud.theme === 'dark' || cloud.theme === 'light') {
+          const localThemeMs = Date.parse(themeUpdatedAtRef.current || '') || 0;
+          const remoteThemeMs = Date.parse(cloud.themeUpdatedAt || cloud.updatedAt || '') || 0;
+          if (
+            !pendingThemeDirtyRef.current &&
+            (cloud.theme === 'dark' || cloud.theme === 'light') &&
+            remoteThemeMs > localThemeMs
+          ) {
             resolvedTheme = cloud.theme;
+            themeUpdatedAtRef.current = cloud.themeUpdatedAt || cloud.updatedAt || '';
+            try {
+              localStorage.setItem('folioscan_theme_updated_at_v1', themeUpdatedAtRef.current);
+            } catch {
+              // Ignore
+            }
+          }
+          if (!useLocalOrder && cloud.orderUpdatedAt) {
+            orderUpdatedAtRef.current = cloud.orderUpdatedAt;
+            try {
+              localStorage.setItem('folioscan_order_updated_at_v1', cloud.orderUpdatedAt);
+            } catch {
+              // Ignore
+            }
           }
           resolvedPrefs = await resolveSyncedAiPreferences(
             cloud.aiConfig,
@@ -537,26 +706,35 @@ function FolioScanApp() {
 
           docsRef.current = resolvedDocs;
           setDocs(resolvedDocs);
+          themeRef.current = resolvedTheme;
           setTheme(resolvedTheme);
+          aiPrefsRef.current = resolvedPrefs;
           setAiPrefs(resolvedPrefs);
           setLastSyncedAt(cloud.updatedAt || new Date().toISOString());
 
           // Immediately flush back to Drive if local scans, deletes, or multi-folder merge changed documents
           const cloudSig = computeDocsSyncSignature(cloudDocs);
           const resolvedSig = computeDocsSyncSignature(resolvedDocs);
-          if (localEdited || cloudSig !== resolvedSig) {
+          if (localEdited || pendingThemeDirtyRef.current || pendingOrderDirtyRef.current || cloudSig !== resolvedSig) {
             const mergedPayload = await buildCloudSyncPayload({
               uid: user.uid,
               theme: resolvedTheme,
+              themeUpdatedAt: themeUpdatedAtRef.current || undefined,
+              galleryOrder: resolvedDocs.map((d) => d.id),
+              orderUpdatedAt: orderUpdatedAtRef.current || undefined,
               documents: resolvedDocs,
               deletedDocIds: tombstones,
               aiPrefs: resolvedPrefs,
             });
             await saveDriveSyncState(accessToken, mergedPayload);
+            lastUploadSuccessAtRef.current = Date.now();
             if (!cancelled) {
               setLastSyncedAt(mergedPayload.updatedAt);
             }
           }
+          dirtyDocIdsRef.current.clear();
+          pendingThemeDirtyRef.current = false;
+          pendingOrderDirtyRef.current = false;
           clearPendingDriveSync(user.uid);
           setHasPendingSync(false);
         } else {
@@ -566,12 +744,19 @@ function FolioScanApp() {
           const initialPayload = await buildCloudSyncPayload({
             uid: user.uid,
             theme: resolvedTheme,
+            themeUpdatedAt: themeUpdatedAtRef.current || undefined,
+            galleryOrder: resolvedDocs.map((d) => d.id),
+            orderUpdatedAt: orderUpdatedAtRef.current || undefined,
             documents: resolvedDocs,
             deletedDocIds: tombstones,
             aiPrefs: resolvedPrefs,
           });
           await saveDriveSyncState(accessToken, initialPayload);
+          lastUploadSuccessAtRef.current = Date.now();
           if (!cancelled) {
+            dirtyDocIdsRef.current.clear();
+            pendingThemeDirtyRef.current = false;
+            pendingOrderDirtyRef.current = false;
             clearPendingDriveSync(user.uid);
             setHasPendingSync(false);
             setLastSyncedAt(initialPayload.updatedAt);
@@ -584,7 +769,7 @@ function FolioScanApp() {
           setCloudHydratedUid(user.uid);
           setSyncStatus('synced');
           if (hasPendingDriveSync(user.uid)) {
-            scheduleImmediateSync(docsRef.current);
+            scheduleImmediateSync();
           }
         }
       } catch (err) {
@@ -600,22 +785,46 @@ function FolioScanApp() {
     return () => {
       cancelled = true;
     };
-  }, [idbLoaded, user, accessToken, isOnline, cloudHydratedUid, wipeLocalSessionState, scheduleImmediateSync]);
+  }, [idbLoaded, user, accessToken, isOnline, cloudHydratedUid, hydrationRetryTick, wipeLocalSessionState, scheduleImmediateSync]);
+
+  // Retry initial Drive hydration automatically on mobile if the first network read failed
+  useEffect(() => {
+    if (!idbLoaded || !user || !accessToken || !isOnline) return;
+    if (cloudHydratedUid === user.uid) return;
+    const retry = () => setHydrationRetryTick((t) => t + 1);
+    const timer = window.setTimeout(retry, 15_000);
+    window.addEventListener('online', retry);
+    window.addEventListener('focus', retry);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('online', retry);
+      window.removeEventListener('focus', retry);
+    };
+  }, [idbLoaded, user, accessToken, isOnline, cloudHydratedUid, hydrationRetryTick]);
 
   // Background sync to Google Drive whenever docs, theme, or encrypted AI config changes
   useEffect(() => {
     if (!user) return;
     if (!accessToken || !isOnline) {
-      if (hasLocalLibraryEdits()) {
+      if (hasLocalLibraryEdits() || dirtyDocIdsRef.current.size > 0 || pendingThemeDirtyRef.current) {
         setPendingDriveSync(user.uid);
         setHasPendingSync(true);
       }
       return;
     }
     if (cloudHydratedUid !== user.uid) return;
+    // Only auto-push when something was actually mutated locally
+    if (
+      dirtyDocIdsRef.current.size === 0 &&
+      !pendingThemeDirtyRef.current &&
+      !pendingOrderDirtyRef.current &&
+      !hasPendingDriveSync(user.uid)
+    ) {
+      return;
+    }
 
     const timer = window.setTimeout(() => {
-      void syncNowToDrive(user.uid, accessToken, theme, docs, aiPrefs);
+      void syncNowToDrive(user.uid, accessToken);
     }, 450);
 
     return () => window.clearTimeout(timer);
@@ -627,61 +836,116 @@ function FolioScanApp() {
 
     const pullRemoteUpdates = (force = false) => {
       if (document.visibilityState === 'hidden') return;
+      const uid = user.uid;
+      // Never fight active local edits or eventual-consistency lag right after uploading to Drive!
+      if (
+        dirtyDocIdsRef.current.size > 0 ||
+        pendingThemeDirtyRef.current ||
+        pendingOrderDirtyRef.current ||
+        hasPendingDriveSync(uid)
+      ) {
+        if (accessTokenRef.current && navigator.onLine) {
+          void syncNowToDrive(uid, accessTokenRef.current);
+        }
+        return;
+      }
+      if (!force && Date.now() - lastLocalMutationAtRef.current < 10_000) return;
+      if (!force && Date.now() - lastUploadSuccessAtRef.current < 8_000) return;
       if (!force && Date.now() - lastRemoteCheckRef.current < 5_000) return;
       lastRemoteCheckRef.current = Date.now();
-      const uid = user.uid;
+      const seqBeforePull = lastLocalMutationSeqRef.current;
+
       const runPull = async () => {
         if (userRef.current?.uid !== uid || !accessTokenRef.current) return;
+        // Re-check dirty flags inside the serialized queue before touching Drive
+        if (
+          dirtyDocIdsRef.current.size > 0 ||
+          pendingThemeDirtyRef.current ||
+          pendingOrderDirtyRef.current ||
+          lastLocalMutationSeqRef.current !== seqBeforePull
+        ) {
+          return;
+        }
         const curToken = accessTokenRef.current;
         try {
           const cloud = await loadDriveSyncState(curToken);
-          if (!cloud || !Array.isArray(cloud.documents)) return;
+          // Abort apply if ANY local edit happened while Drive was responding!
+          if (
+            !cloud ||
+            !Array.isArray(cloud.documents) ||
+            lastLocalMutationSeqRef.current !== seqBeforePull ||
+            dirtyDocIdsRef.current.size > 0 ||
+            pendingThemeDirtyRef.current ||
+            pendingOrderDirtyRef.current
+          ) {
+            return;
+          }
+
           const tombstones = mergeDeletedTombstones(loadLocalDeletedTombstones(), cloud.deletedDocIds);
           saveLocalDeletedTombstones(tombstones);
-          const localHasEdits = hasLocalLibraryEdits() || hasPendingDriveSync(uid);
+
+          const localOrderMs = Date.parse(orderUpdatedAtRef.current || '') || 0;
+          const remoteOrderMs = Date.parse(cloud.orderUpdatedAt || '') || 0;
+          const useRemoteOrder =
+            Array.isArray(cloud.galleryOrder) &&
+            cloud.galleryOrder.length > 0 &&
+            remoteOrderMs > localOrderMs;
           const merged = mergeDocumentsForAccount(
             docsRef.current,
             cloud.documents,
-            localHasEdits,
-            tombstones
+            hasLocalLibraryEdits(),
+            tombstones,
+            {
+              preferredOrderIds: useRemoteOrder
+                ? cloud.galleryOrder
+                : localOrderMs > 0
+                ? docsRef.current.map((d) => d.id)
+                : undefined,
+              protectedLocalIds: dirtyDocIdsRef.current,
+            }
           );
+
           const curSig = computeDocsSyncSignature(docsRef.current);
           const nextSig = computeDocsSyncSignature(merged);
-          const cloudSig = computeDocsSyncSignature(cloud.documents);
           if (curSig !== nextSig && userRef.current?.uid === uid) {
             idbMutationSeqRef.current += 1;
             docsRef.current = merged;
             setDocs(merged);
             setLastSyncedAt(cloud.updatedAt || new Date().toISOString());
-          }
-          if ((cloud.theme === 'dark' || cloud.theme === 'light') && cloud.theme !== themeRef.current) {
-            const remoteTs = Date.parse(cloud.updatedAt || '') || 0;
-            if (remoteTs > lastRemoteCheckRef.current - 60_000 && !hasPendingDriveSync(uid)) {
-              themeRef.current = cloud.theme;
-              setTheme(cloud.theme);
+            if (useRemoteOrder && cloud.orderUpdatedAt) {
+              orderUpdatedAtRef.current = cloud.orderUpdatedAt;
+              try {
+                localStorage.setItem('folioscan_order_updated_at_v1', cloud.orderUpdatedAt);
+              } catch {
+                // Ignore
+              }
             }
           }
+
+          // Only apply remote theme when remote has a strictly newer themeUpdatedAt timestamp
+          const localThemeMs = Date.parse(themeUpdatedAtRef.current || '') || 0;
+          const remoteThemeMs = Date.parse(cloud.themeUpdatedAt || '') || 0;
+          if (
+            (cloud.theme === 'dark' || cloud.theme === 'light') &&
+            cloud.theme !== themeRef.current &&
+            remoteThemeMs > localThemeMs
+          ) {
+            themeRef.current = cloud.theme;
+            themeUpdatedAtRef.current = cloud.themeUpdatedAt || '';
+            try {
+              localStorage.setItem('folioscan_theme_updated_at_v1', themeUpdatedAtRef.current);
+            } catch {
+              // Ignore
+            }
+            setTheme(cloud.theme);
+          }
+
           const resolvedPrefs = await resolveSyncedAiPreferences(cloud.aiConfig, aiPrefsRef.current, uid);
           const remoteAiTs = Date.parse(cloud.aiConfig?.updatedAt || '') || 0;
           const localAiTs = Date.parse(aiPrefsRef.current.updatedAt || '') || 0;
           if (remoteAiTs > localAiTs && userRef.current?.uid === uid) {
             aiPrefsRef.current = resolvedPrefs;
             setAiPrefs(resolvedPrefs);
-          }
-          // If local had pending changes or merged result differs from Drive, write unified copy back
-          if (hasPendingDriveSync(uid) || cloudSig !== nextSig) {
-            const unifiedPayload = await buildCloudSyncPayload({
-              uid,
-              theme: themeRef.current,
-              documents: merged,
-              deletedDocIds: tombstones,
-              aiPrefs: resolvedPrefs,
-            });
-            await saveDriveSyncState(curToken, unifiedPayload);
-            clearPendingDriveSync(uid);
-            setHasPendingSync(false);
-            setLastSyncedAt(unifiedPayload.updatedAt);
-            setSyncStatus('synced');
           }
         } catch (err) {
           if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
@@ -698,22 +962,32 @@ function FolioScanApp() {
       syncChainRef.current = syncChainRef.current.then(runPull, runPull);
     };
 
+    const flushBeforeHide = () => {
+      if (
+        hasPendingDriveSync(user.uid) ||
+        dirtyDocIdsRef.current.size > 0 ||
+        pendingThemeDirtyRef.current ||
+        pendingOrderDirtyRef.current
+      ) {
+        const activeTok = accessTokenRef.current || accessToken;
+        if (activeTok) {
+          void syncNowToDrive(user.uid, activeTok, undefined, undefined, undefined, {
+            keepalive: true,
+            skipPreRead: true,
+          });
+        }
+      }
+    };
+
     const onVisibilityOrHide = () => {
       if (document.visibilityState === 'hidden') {
-        if (hasLocalLibraryEdits() || hasPendingDriveSync(user.uid)) {
-          void syncNowToDrive(user.uid, accessToken, themeRef.current, docsRef.current, aiPrefsRef.current);
-        }
+        flushBeforeHide();
       } else {
         pullRemoteUpdates(true);
       }
     };
 
-    const onPageHide = () => {
-      if (hasLocalLibraryEdits() || hasPendingDriveSync(user.uid)) {
-        void syncNowToDrive(user.uid, accessToken, themeRef.current, docsRef.current, aiPrefsRef.current);
-      }
-    };
-
+    const onPageHide = () => flushBeforeHide();
     const onFocusOrOnline = () => pullRemoteUpdates(true);
     const pollInterval = window.setInterval(() => pullRemoteUpdates(false), 15_000);
 
@@ -875,36 +1149,10 @@ function FolioScanApp() {
     if (!accessToken) {
       const freshToken = await handleSignIn();
       if (!freshToken) return;
-      await syncNowToDrive(user.uid, freshToken, theme, docs, aiPrefs);
+      await syncNowToDrive(user.uid, freshToken, themeRef.current, docsRef.current, aiPrefsRef.current);
       return;
     }
-    // Pull and merge remote changes with tombstones before pushing local state
-    try {
-      setSyncStatus('syncing');
-      const cloud = await loadDriveSyncState(accessToken);
-      const tombstones = mergeDeletedTombstones(loadLocalDeletedTombstones(), cloud?.deletedDocIds);
-      saveLocalDeletedTombstones(tombstones);
-      const merged = cloud && Array.isArray(cloud.documents)
-        ? mergeDocumentsForAccount(
-            docsRef.current,
-            cloud.documents,
-            hasLocalLibraryEdits() || hasPendingDriveSync(user.uid),
-            tombstones
-          )
-        : docsRef.current;
-      if (merged !== docsRef.current) {
-        idbMutationSeqRef.current += 1;
-        docsRef.current = merged;
-        setDocs(merged);
-      }
-      await syncNowToDrive(user.uid, accessToken, theme, merged, aiPrefs);
-    } catch (err) {
-      if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
-        clearCachedWorkspaceToken();
-        setAccessToken(null);
-      }
-      setSyncStatus('error');
-    }
+    await syncNowToDrive(user.uid, accessToken, themeRef.current, docsRef.current, aiPrefsRef.current);
   };
 
   const handleConfirmPurgeAllData = async () => {
@@ -943,11 +1191,31 @@ function FolioScanApp() {
   };
 
   const markUserPendingSync = useCallback(() => {
+    lastLocalMutationSeqRef.current += 1;
+    lastLocalMutationAtRef.current = Date.now();
     const uid = userRef.current?.uid;
     if (!uid) return;
     setPendingDriveSync(uid);
     setHasPendingSync(true);
   }, []);
+
+  const applyThemeChange = useCallback(
+    (nextTheme: 'light' | 'dark') => {
+      const nextTs = getMonotonicIsoTimestamp(themeUpdatedAtRef.current);
+      themeUpdatedAtRef.current = nextTs;
+      pendingThemeDirtyRef.current = true;
+      try {
+        localStorage.setItem('folioscan_theme_updated_at_v1', nextTs);
+      } catch {
+        // Ignore
+      }
+      themeRef.current = nextTheme;
+      markUserPendingSync();
+      setTheme(nextTheme);
+      scheduleImmediateSync();
+    },
+    [markUserPendingSync, scheduleImmediateSync]
+  );
 
   const applyPromotedCategories = (rawCategory: string, promotedIds: string[]) => {
     const targetCat = normalizeCategoryTag(rawCategory);
@@ -956,14 +1224,16 @@ function FolioScanApp() {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     markUserPendingSync();
-    const nextDocs = docsRef.current.map((d) =>
-      promotedSet.has(d.id) && d.category === 'Autre'
-        ? { ...d, category: targetCat, updatedAt: new Date().toISOString() }
-        : d
-    );
+    const nextDocs = docsRef.current.map((d) => {
+      if (promotedSet.has(d.id) && d.category === 'Autre') {
+        dirtyDocIdsRef.current.add(d.id);
+        return { ...d, category: targetCat, updatedAt: getMonotonicIsoTimestamp(d.updatedAt) };
+      }
+      return d;
+    });
     docsRef.current = nextDocs;
     setDocs(nextDocs);
-    scheduleImmediateSync(nextDocs);
+    scheduleImmediateSync();
   };
 
   // Automatic emergent AI clustering: whenever >= 2 documents sit in 'Autre', check if they form a shared theme
@@ -1043,29 +1313,31 @@ function FolioScanApp() {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     markUserPendingSync();
-    const nextDocs = [doc, ...docsRef.current];
+    dirtyDocIdsRef.current.add(doc.id);
+    const stampedDoc = { ...doc, updatedAt: getMonotonicIsoTimestamp(doc.updatedAt) };
+    const nextDocs = [stampedDoc, ...docsRef.current];
     docsRef.current = nextDocs;
     // Mount DocumentEditorModal immediately underneath ScannerView so the crossfade never flashes the home screen
     setDocs(nextDocs);
     setEditorFromScanner(true);
-    setActiveDocId(doc.id);
+    setActiveDocId(stampedDoc.id);
     setPendingImportFiles([]);
-    scheduleImmediateSync(nextDocs);
+    scheduleImmediateSync();
     window.requestAnimationFrame(() => {
       setScannerOpen(false);
     });
     const needsReconnectHint = Boolean(userRef.current && (!accessTokenRef.current || !isOnline));
     const hasText =
-      Boolean(doc.ocrText?.trim()) ||
-      doc.pages.some((p) => Array.isArray(p.ocrBlocks) && p.ocrBlocks.length > 0);
+      Boolean(stampedDoc.ocrText?.trim()) ||
+      stampedDoc.pages.some((p) => Array.isArray(p.ocrBlocks) && p.ocrBlocks.length > 0);
     showToast(
       needsReconnectHint
         ? 'Enregistré localement — touchez « Synchroniser » pour envoyer sur Drive.'
         : hasText
-        ? doc.sourceType === 'upload'
+        ? stampedDoc.sourceType === 'upload'
           ? 'Image prête et enregistrée.'
           : 'Document scanné et enregistré.'
-        : 'Enregistré — analyse du texte en attente.'
+        : 'Enregistré — analyse du texte en cours en arrière-plan…'
     );
   };
 
@@ -1073,20 +1345,34 @@ function FolioScanApp() {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     markUserPendingSync();
-    const nextDocs = docsRef.current.map((d) => (d.id === updated.id ? updated : d));
+    dirtyDocIdsRef.current.add(updated.id);
+    const existing = docsRef.current.find((d) => d.id === updated.id);
+    const stamped = {
+      ...updated,
+      updatedAt: getMonotonicIsoTimestamp(existing?.updatedAt, updated.updatedAt),
+    };
+    const nextDocs = docsRef.current.map((d) => (d.id === stamped.id ? stamped : d));
     docsRef.current = nextDocs;
     setDocs(nextDocs);
-    scheduleImmediateSync(nextDocs);
+    scheduleImmediateSync();
   };
 
   const handlePatchDoc = (docId: string, updater: (prev: ScannedDocument) => ScannedDocument) => {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     markUserPendingSync();
-    const nextDocs = docsRef.current.map((d) => (d.id === docId ? updater(d) : d));
+    dirtyDocIdsRef.current.add(docId);
+    const nextDocs = docsRef.current.map((d) => {
+      if (d.id !== docId) return d;
+      const patched = updater(d);
+      return {
+        ...patched,
+        updatedAt: getMonotonicIsoTimestamp(d.updatedAt, patched.updatedAt),
+      };
+    });
     docsRef.current = nextDocs;
     setDocs(nextDocs);
-    scheduleImmediateSync(nextDocs);
+    scheduleImmediateSync();
   };
 
   const handleToggleStar = (docId: string) => {
@@ -1096,7 +1382,7 @@ function FolioScanApp() {
     handlePatchDoc(docId, (prev) => ({
       ...prev,
       starred: nextStarred,
-      updatedAt: new Date().toISOString(),
+      updatedAt: getMonotonicIsoTimestamp(prev.updatedAt),
     }));
     showToast(nextStarred ? 'Ajouté aux favoris.' : 'Retiré des favoris.');
   };
@@ -1112,6 +1398,7 @@ function FolioScanApp() {
 
     const removedDocs = prevDocs.filter((d) => !nextIds.has(d.id));
     for (const removed of removedDocs) {
+      dirtyDocIdsRef.current.add(removed.id);
       recordLocalDeletedTombstone(removed.id);
     }
     if (removedDocs.length > 0) {
@@ -1123,14 +1410,9 @@ function FolioScanApp() {
     }
 
     const restoredIds = rawNext.filter((d) => !prevById.has(d.id)).map((d) => d.id);
-    let normalizedNext = rawNext;
+    const restoredSet = new Set(restoredIds);
     if (restoredIds.length > 0) {
       removeLocalDeletedTombstone(restoredIds);
-      const restoredSet = new Set(restoredIds);
-      const restoredAt = new Date().toISOString();
-      normalizedNext = rawNext.map((d) =>
-        restoredSet.has(d.id) ? { ...d, updatedAt: restoredAt } : d
-      );
       setRecentDeletion((cur) => {
         if (!cur) return null;
         const remaining = cur.docs.filter((d) => !restoredSet.has(d.id));
@@ -1138,9 +1420,32 @@ function FolioScanApp() {
       });
     }
 
+    const normalizedNext = rawNext.map((d) => {
+      const prev = prevById.get(d.id);
+      if (!prev || restoredSet.has(d.id) || prev !== d) {
+        dirtyDocIdsRef.current.add(d.id);
+        return { ...d, updatedAt: getMonotonicIsoTimestamp(prev?.updatedAt, d.updatedAt) };
+      }
+      return d;
+    });
+
+    // Track explicit gallery order changes (e.g. move_document_position / sort_gallery)
+    const prevOrder = prevDocs.filter((d) => nextIds.has(d.id)).map((d) => d.id).join(',');
+    const nextOrder = normalizedNext.filter((d) => prevById.has(d.id)).map((d) => d.id).join(',');
+    if (prevOrder !== nextOrder) {
+      const nextOrderTs = getMonotonicIsoTimestamp(orderUpdatedAtRef.current);
+      orderUpdatedAtRef.current = nextOrderTs;
+      pendingOrderDirtyRef.current = true;
+      try {
+        localStorage.setItem('folioscan_order_updated_at_v1', nextOrderTs);
+      } catch {
+        // Ignore
+      }
+    }
+
     docsRef.current = normalizedNext;
     setDocs(normalizedNext);
-    scheduleImmediateSync(normalizedNext);
+    scheduleImmediateSync();
   };
 
   const handleDeleteDoc = (id: string) => {
@@ -1148,12 +1453,13 @@ function FolioScanApp() {
     idbMutationSeqRef.current += 1;
     markLocalLibraryTouched();
     markUserPendingSync();
+    dirtyDocIdsRef.current.add(id);
     recordLocalDeletedTombstone(id);
     const nextDocs = docsRef.current.filter((d) => d.id !== id);
     docsRef.current = nextDocs;
     setDocs(nextDocs);
     setActiveDocId(null);
-    scheduleImmediateSync(nextDocs);
+    scheduleImmediateSync();
     if (deletedDoc) {
       setRecentDeletion({
         id: `del-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1181,13 +1487,17 @@ function FolioScanApp() {
     }
     const restoredIds = restoredDocs.map((d) => d.id);
     removeLocalDeletedTombstone(restoredIds);
-    const nowIso = new Date().toISOString();
     const existingIds = new Set(docsRef.current.map((d) => d.id));
     const toInsert = restoredDocs
       .filter((d) => !existingIds.has(d.id))
-      .map((d) => ({ ...d, updatedAt: nowIso }));
+      .map((d) => ({ ...d, updatedAt: getMonotonicIsoTimestamp(d.updatedAt) }));
     if (toInsert.length > 0) {
       idbMutationSeqRef.current += 1;
+      lastLocalMutationSeqRef.current += 1;
+      lastLocalMutationAtRef.current = Date.now();
+      for (const d of toInsert) {
+        dirtyDocIdsRef.current.add(d.id);
+      }
       markLocalLibraryTouched();
       markUserPendingSync();
       const nextDocs = [...toInsert, ...docsRef.current];
@@ -1419,8 +1729,7 @@ function FolioScanApp() {
             lastSyncedAt={lastSyncedAt}
             aiPrefs={aiPrefs}
             onToggleTheme={() => {
-              markUserPendingSync();
-              setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+              applyThemeChange(themeRef.current === 'dark' ? 'light' : 'dark');
             }}
             onSignIn={handleSignIn}
             onSignOut={handleSignOut}
@@ -1797,8 +2106,7 @@ function FolioScanApp() {
             recentDeletion={recentDeletion}
             onRestoreRecentDeletion={handleRestoreRecentDeletion}
             onSetTheme={(nextTheme) => {
-              markUserPendingSync();
-              setTheme(nextTheme);
+              applyThemeChange(nextTheme);
             }}
             onFilterGallery={({ category: nextCat, searchQuery }) => {
               if (nextCat) {
@@ -1835,8 +2143,7 @@ function FolioScanApp() {
         onPromotedDocs={applyPromotedCategories}
         onPatchDocument={handlePatchDoc}
         onSetTheme={(nextTheme) => {
-          markUserPendingSync();
-          setTheme(nextTheme);
+          applyThemeChange(nextTheme);
         }}
         onFilterGallery={({ category: nextCat, searchQuery }) => {
           if (nextCat) {

@@ -47,7 +47,7 @@ import { IMAGE_ACCEPT_ATTR } from '../utils/fileFormats';
 import { clamp, normalizeCategoryTag, orderQuadPoints } from '../utils/scannerMath';
 import { SAMPLE_SCAN_SOURCES } from '../utils/storage';
 import { removePageAtIndex } from '../utils/touchGestures';
-import type { GalleryDocSummary } from '../context/DocumentTasksContext';
+import { useDocumentTasks, type GalleryDocSummary } from '../context/DocumentTasksContext';
 import { PageStripBar } from './PageStripBar';
 import { ScanRevealSequence } from './ScanRevealSequence';
 import { ZoomablePageStage } from './ZoomablePageStage';
@@ -110,6 +110,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   appendTargetDocId,
   onAppendPages,
 }) => {
+  const { startBackgroundPageOcr, bindPageOcrToDoc, isPageOcrRunning } = useDocumentTasks();
   const initialFiles = React.useMemo(
     () =>
       initialImportFiles.length > 0
@@ -190,7 +191,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setTorchSupported(false);
   }, []);
 
-  // Fast background OCR layout extraction (with raw-image fallback if whiteout hid faint ink)
+  // Persistent background OCR owned by DocumentTasksContext so it finishes seamlessly
+  // even if the user taps "Terminer" before analysis returns.
   const runBackgroundOcr = useCallback(
     async (pageId: string, processedDataUrl: string, rawFallbackUrl?: string) => {
       if (!isOnline) {
@@ -200,99 +202,60 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
       setOcrStatus('running');
       setOcrErrorMsg(null);
-      try {
-        const robust = await runRobustPageOcr({
-          imageUrl: processedDataUrl,
-          rawFallbackUrl,
-          existingCategories,
-          galleryContext,
-        });
-        const r = robust.result ?? {};
-        const blocks: OcrBlock[] = robust.blocks;
-        const hasExtractedText = robust.hasExtractedText;
+      const outcome = await startBackgroundPageOcr({
+        pageId,
+        imageUrl: processedDataUrl,
+        rawFallbackUrl,
+        existingCategories,
+        galleryContext,
+        initialDocId: savedDocIdRef.current,
+        onPatchDocument,
+        onPromotedDocs,
+      });
 
-        if (!robust.result && !hasExtractedText) {
+      if (savedDocIdRef.current) {
+        if (outcome.error) {
           setOcrStatus('error');
-          setOcrErrorMsg('Texte non récupéré. Touchez pour réessayer.');
-          return;
+          setOcrErrorMsg(outcome.error);
+        } else {
+          setOcrStatus(outcome.hasExtractedText ? 'done' : 'empty');
         }
-
-        const detectedCat = normalizeCategoryTag(r.category);
-        const promotedIds: string[] = Array.isArray(r.promotedDocIds) ? r.promotedDocIds : [];
-        if (promotedIds.length > 0 && detectedCat !== 'Autre') {
-          onPromotedDocs?.(detectedCat, promotedIds);
-        }
-
-        if (savedDocIdRef.current) {
-          const targetId = savedDocIdRef.current;
-          onPatchDocument(targetId, (prev) => ({
-            ...prev,
-            title:
-              (prev.title.startsWith('Scan du ') || prev.sourceType === 'upload') && r.title
-                ? String(r.title)
-                : prev.title,
-            category:
-              prev.category === 'Autre' || prev.category === 'Documents'
-                ? detectedCat
-                : prev.category,
-            language: r.language || prev.language,
-            summary: prev.summary || r.summary || '',
-            ocrText: hasExtractedText
-              ? [prev.ocrText, robust.ocrText].filter(Boolean).join('\n\n')
-              : prev.ocrText,
-            keyFields: prev.keyFields.length ? prev.keyFields : r.keyFields || [],
-            actionItems: prev.actionItems.length ? prev.actionItems : r.actionItems || [],
-            tags: prev.tags.length ? prev.tags : r.tags || [],
-            pages: prev.pages.map((p) =>
-              p.id === pageId
-                ? {
-                    ...p,
-                    ocrBlocks: blocks,
-                    ...(hasExtractedText ? { ocrSource: 'ai' as const } : { ocrSource: undefined }),
-                  }
-                : p
-            ),
-            updatedAt: new Date().toISOString(),
-          }));
-          setOcrStatus(hasExtractedText ? 'done' : 'empty');
-          return;
-        }
-
-        setPages((prev) =>
-          prev.map((p) =>
-            p.id === pageId
-              ? {
-                  ...p,
-                  ocrBlocks: blocks,
-                  ...(hasExtractedText ? { ocrSource: 'ai' as const } : { ocrSource: undefined }),
-                }
-              : p
-          )
-        );
-        setOcrMeta((prev) => ({
-          title: prev?.title || r.title || 'Document scanné',
-          category: prev?.category && prev.category !== 'Autre' ? prev.category : detectedCat,
-          language: prev?.language || r.language || 'Français',
-          summary: prev?.summary || r.summary || '',
-          ocrText: hasExtractedText
-            ? [prev?.ocrText, robust.ocrText].filter(Boolean).join('\n\n')
-            : prev?.ocrText || '',
-          keyFields: prev?.keyFields?.length ? prev.keyFields : r.keyFields || [],
-          actionItems: prev?.actionItems?.length ? prev.actionItems : r.actionItems || [],
-          tags: prev?.tags?.length ? prev.tags : r.tags || [],
-        }));
-        setRevealOcrBlocks(blocks);
-        setOcrStatus(hasExtractedText ? 'done' : 'empty');
-      } catch (err) {
-        setOcrStatus('error');
-        setOcrErrorMsg(
-          err instanceof Error && err.message.trim()
-            ? err.message.trim()
-            : 'Lecture du texte impossible. Touchez pour réessayer.'
-        );
+        return;
       }
+
+      if (outcome.error) {
+        setOcrStatus('error');
+        setOcrErrorMsg(outcome.error);
+        return;
+      }
+
+      setPages((prev) =>
+        prev.map((p) =>
+          p.id === pageId
+            ? {
+                ...p,
+                ocrBlocks: outcome.blocks,
+                ...(outcome.hasExtractedText ? { ocrSource: 'ai' as const } : { ocrSource: undefined }),
+              }
+            : p
+        )
+      );
+      setOcrMeta((prev) => ({
+        title: prev?.title || outcome.title || 'Document scanné',
+        category: prev?.category && prev.category !== 'Autre' ? prev.category : outcome.category,
+        language: prev?.language || outcome.language || 'Français',
+        summary: prev?.summary || outcome.summary || '',
+        ocrText: outcome.hasExtractedText
+          ? [prev?.ocrText, outcome.ocrText].filter(Boolean).join('\n\n')
+          : prev?.ocrText || '',
+        keyFields: prev?.keyFields?.length ? prev.keyFields : outcome.keyFields || [],
+        actionItems: prev?.actionItems?.length ? prev.actionItems : outcome.actionItems || [],
+        tags: prev?.tags?.length ? prev.tags : outcome.tags || [],
+      }));
+      setRevealOcrBlocks(outcome.blocks);
+      setOcrStatus(outcome.hasExtractedText ? 'done' : 'empty');
     },
-    [existingCategories, galleryContext, isOnline, onPatchDocument, onPromotedDocs]
+    [existingCategories, galleryContext, isOnline, onPatchDocument, onPromotedDocs, startBackgroundPageOcr]
   );
 
   const finalizeRevealIntoReview = useCallback(() => {
@@ -971,6 +934,27 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       .join('\n')
       .trim();
 
+    const handOffPendingOcr = (targetDocId: string) => {
+      if (!isOnline) return;
+      for (const page of pages) {
+        if (page.ocrSource === 'ai' && page.ocrBlocks.length > 0) continue;
+        if (isPageOcrRunning(page.id)) {
+          bindPageOcrToDoc(page.id, targetDocId, onPatchDocument, onPromotedDocs);
+        } else {
+          void startBackgroundPageOcr({
+            pageId: page.id,
+            imageUrl: page.processedDataUrl || page.rawDataUrl,
+            rawFallbackUrl: page.rawDataUrl,
+            existingCategories,
+            galleryContext,
+            initialDocId: targetDocId,
+            onPatchDocument,
+            onPromotedDocs,
+          });
+        }
+      }
+    };
+
     if (appendMode && onAppendPages) {
       if (appendTargetDocId) {
         savedDocIdRef.current = appendTargetDocId;
@@ -981,6 +965,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         keyFields: ocrMeta?.keyFields || [],
         actionItems: ocrMeta?.actionItems || [],
       });
+      if (appendTargetDocId) {
+        handOffPendingOcr(appendTargetDocId);
+      }
       return;
     }
 
@@ -1014,6 +1001,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       tags: ocrMeta?.tags || [],
     };
     onSaveDocument?.(doc);
+    handOffPendingOcr(docId);
   };
 
   const isLocked = confidence >= 0.52;
